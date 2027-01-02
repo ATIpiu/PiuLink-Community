@@ -62,7 +62,14 @@ public final class SettingsPanel extends LinearLayout {
             Button textBack = new Button(activity);
             textBack.setText(R.string.navigate_back);
             textBack.setAllCaps(false);
-            header.addView(textBack);
+            textBack.setTextSize(14);
+            textBack.setTextColor(ContextCompat.getColor(activity, R.color.home_ink));
+            textBack.setBackgroundResource(R.drawable.bg_home_add);
+            textBack.setMinHeight(dp(44));
+            textBack.setMinimumHeight(dp(44));
+            textBack.setPaddingRelative(dp(16), 0, dp(16), 0);
+            textBack.setStateListAnimator(null);
+            header.addView(textBack, new LayoutParams(-2, -2));
             back = textBack;
         }
         back.setOnClickListener(v -> back());

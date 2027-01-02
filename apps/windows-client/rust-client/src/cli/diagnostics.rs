@@ -219,7 +219,7 @@ pub(super) fn execute_consent_upload(
         }
         return Ok(0);
     }
-    let receipt = settings::upload_diagnostics(&preview)?;
+    let receipt = settings::upload_diagnostics_cli(&preview)?;
     if json_output {
         write_result(json!({ "uploaded": true, "receipt": receipt }))?;
     } else {

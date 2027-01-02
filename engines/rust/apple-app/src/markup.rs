@@ -921,16 +921,9 @@ mod tests {
             !html.contains("state.isMac ? 'mac-arm64'"),
             "MatteWorkspace.html must not hardcode mac-arm64 fallback for Intel Macs"
         );
-        let official_pos = html
-            .find("https://piulink.atipiu.org:8443/updates/channels.json")
-            .expect("official channels.json mirror");
-        let raw_pos = html
-            .find("https://raw.githubusercontent.com/ATIpiu/PiuLink-Community/main/updates/channels.json")
-            .expect("github raw channels.json mirror");
-        assert!(
-            official_pos < raw_pos,
-            "official mirror must be tried before raw.githubusercontent.com"
-        );
+        assert!(!html.contains("channels.json"), "WebView must use signed native offers");
+        assert!(html.contains("offer.offeredSha256"));
+        assert!(html.contains("reset-host-settings"));
         for v67 in [
             "控制别人的电脑",
             "让别人控制本机",

@@ -3,6 +3,13 @@ const term = new Terminal({cursorBlink:true,fontSize:15,scrollback:3000,theme:{b
 const fit = new FitAddon.FitAddon();
 term.loadAddon(fit);
 term.open(document.getElementById('terminal'));
+if (term.textarea) {
+  term.textarea.setAttribute('autocorrect', 'off');
+  term.textarea.setAttribute('autocapitalize', 'off');
+  term.textarea.setAttribute('autocomplete', 'off');
+  term.textarea.setAttribute('spellcheck', 'false');
+  term.textarea.setAttribute('inputmode', 'text');
+}
 term.onData(data => PiuTerminal.input(data));
 term.onBinary(data => PiuTerminal.binaryInput(data));
 term.onResize(size => PiuTerminal.resize(size.cols,size.rows));

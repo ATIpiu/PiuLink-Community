@@ -24,6 +24,14 @@ pub(super) fn handle_ui_event(
     auto_receiver_attempted: &mut bool,
 ) {
                     match ev {
+                        UiEvent::ExitFromTray => {
+                            let mut s = state.write();
+                            s.cancel_active_work();
+                            s.stop_receiver();
+                            s.disconnect_ssh();
+                            drop(s);
+                            dioxus::desktop::window().close();
+                        }
                         UiEvent::OpenHostAccess => {
                             let mut s = state.write();
                             // A pending authentication choice must stay visible until the user answers it.
@@ -46,6 +54,7 @@ pub(super) fn handle_ui_event(
                             {
                                 let defaults = crate::devices::load_default_stream_settings();
                                 s.draft_settings.display_mode = defaults.display_mode;
+                                s.draft_settings.extras.capture_system_keys = defaults.extras.capture_system_keys.clone();
                                 s.draft_settings.extras.last_active_hud_mode =
                                     defaults.extras.last_active_hud_mode.clone();
                                 s.draft_settings
@@ -57,6 +66,7 @@ pub(super) fn handle_ui_event(
                             target,
                             device_id,
                             display_mode,
+                            key_mode,
                             hud_mode,
                         } => {
                             let mut s = state.write();
@@ -66,6 +76,9 @@ pub(super) fn handle_ui_event(
                                 .find(|d| d.id.as_deref() == Some(device_id.as_str()))
                             {
                                 if let Some(ref mut stgs) = entry.stream_settings {
+                                    if let Some(ref mode) = key_mode {
+                                        stgs.extras.capture_system_keys = mode.clone();
+                                    }
                                     if let Some(ref dm) = display_mode {
                                         stgs.display_mode = dm.clone();
                                     }
@@ -75,6 +88,9 @@ pub(super) fn handle_ui_event(
                                 } else {
                                     let mut stgs = crate::devices::load_default_stream_settings();
                                     stgs.display_uninitialized = true;
+                                    if let Some(ref mode) = key_mode {
+                                        stgs.extras.capture_system_keys = mode.clone();
+                                    }
                                     if let Some(ref dm) = display_mode {
                                         stgs.display_mode = dm.clone();
                                     }
@@ -88,6 +104,9 @@ pub(super) fn handle_ui_event(
                                 d.target() == target || d.id.as_deref() == Some(device_id.as_str())
                             });
                             if is_settings_target && !s.draft_dirty {
+                                if let Some(mode) = key_mode {
+                                    s.draft_settings.extras.capture_system_keys = mode;
+                                }
                                 if let Some(dm) = display_mode {
                                     s.draft_settings.display_mode = dm;
                                 }
@@ -336,7 +355,7 @@ pub(super) fn handle_ui_event(
                                         hwnd,
                                         prompt.sequence,
                                         incoming.as_deref(),
-                                        true,
+                                        prompt.clipboard_privacy_filter.unwrap_or(true),
                                     )
                                 } {
                                     answer.sequence = Some(snap.sequence);
@@ -349,7 +368,7 @@ pub(super) fn handle_ui_event(
                                 if pending.prompt.kind == "authorize"
                                     && !pending.prompt.status.starts_with("PasswordRejected")
                                 {
-                                    let host_key = pending.prompt.host.clone();
+                                    let host_key = s.prompt_password_key(pending.serial, &pending.prompt.host);
                                     let target_matches = s
                                         .hero_pending_target
                                         .as_deref()
@@ -393,7 +412,7 @@ pub(super) fn handle_ui_event(
                                         }
                                     }
                                 } else if pending.prompt.kind == "authorize" {
-                                    let host_key = pending.prompt.host.clone();
+                                    let host_key = s.prompt_password_key(pending.serial, &pending.prompt.host);
                                     let active_target = s
                                         .active_stream_dest
                                         .as_ref()
@@ -462,12 +481,19 @@ pub(super) fn handle_ui_event(
                                 s.active_cancel = None;
                             }
                             if let Some(id) = updated.id.as_deref() {
+                                let restart_receiver = s.receiver.as_ref().is_some_and(|rx| {
+                                    rx.target == id && rx.route.as_ref().is_some_and(crate::invite::Route::disconnected)
+                                });
                                 if let Some(existing) =
                                     s.devices.iter_mut().find(|d| d.id.as_deref() == Some(id))
                                 {
                                     existing.last_connected_at = updated.last_connected_at;
                                     existing.recent_applications = updated.recent_applications;
                                     existing.recent_apps = updated.recent_apps;
+                                }
+                                if restart_receiver {
+                                    drop(s);
+                                    spawn_background_receiver(state, id.to_owned(), updated.name);
                                 }
                             }
                         }
@@ -1217,9 +1243,11 @@ pub(super) fn handle_ui_event(
                                         .find(|d| d.target() == device_key)
                                     {
                                         let current_name = entry.name.trim().to_owned();
-                                        let is_placeholder = !entry.custom_name
-                                            && crate::devices::is_placeholder_device_name(&current_name);
-                                        if is_placeholder {
+                                        let repair_alias = p2p_card_alias(
+                                            entry, &std::env::var("COMPUTERNAME").unwrap_or_default()
+                                        ).is_some() && !real_name.eq_ignore_ascii_case(&current_name);
+                                        if !entry.custom_name && (repair_alias
+                                            || crate::devices::is_placeholder_device_name(&current_name)) {
                                             entry.name = real_name.to_owned();
                                             if let Some(id) = entry.id.clone() {
                                                 rename_job = Some((
@@ -1572,6 +1600,11 @@ pub(super) fn handle_ui_event(
                             }
                         }
                         UiEvent::AiCommandExecuted { msg_id, cmd, result } => {
+                            if !state.read().ai_messages.iter().any(|m| {
+                                m.id == msg_id && m.command_state == crate::ai_assist::CommandCardState::Running
+                            }) {
+                                return;
+                            }
                             let should_continue = {
                                 let mut s = state.write();
                                 if let Some(m) = s.ai_messages.iter_mut().find(|m| m.id == msg_id) {

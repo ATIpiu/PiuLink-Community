@@ -104,6 +104,24 @@ pub fn resolve_clipboard_status(
     has_xclip: bool,
     has_xsel: bool,
 ) -> ClipboardStatus {
+    resolve_clipboard_status_with_gtk(
+        is_wayland,
+        has_x11_display,
+        has_wl_clipboard,
+        has_xclip,
+        has_xsel,
+        false,
+    )
+}
+
+pub fn resolve_clipboard_status_with_gtk(
+    is_wayland: bool,
+    has_x11_display: bool,
+    has_wl_clipboard: bool,
+    has_xclip: bool,
+    has_xsel: bool,
+    has_gtk3: bool,
+) -> ClipboardStatus {
     let session_type = if is_wayland {
         "wayland"
     } else if has_x11_display {
@@ -144,12 +162,20 @@ pub fn resolve_clipboard_status(
                 ),
             };
         }
+        if has_gtk3 {
+            return ClipboardStatus {
+                backend: "gtk3".to_string(),
+                available: true,
+                session_type,
+                warning: None,
+            };
+        }
         return ClipboardStatus {
             backend: "none".to_string(),
             available: false,
             session_type,
             warning: Some(
-                "Wayland session detected without wl-clipboard (wl-copy/wl-paste) or X11 xclip/xsel; install wl-clipboard for clipboard sync"
+                "Wayland session detected without wl-clipboard (wl-copy/wl-paste), X11 xclip/xsel, or GTK3 runtime; install wl-clipboard for clipboard sync"
                     .to_string(),
             ),
         };
@@ -171,13 +197,21 @@ pub fn resolve_clipboard_status(
             warning: None,
         };
     }
+    if has_x11_display && has_gtk3 {
+        return ClipboardStatus {
+            backend: "gtk3".to_string(),
+            available: true,
+            session_type,
+            warning: None,
+        };
+    }
 
     ClipboardStatus {
         backend: "none".to_string(),
         available: false,
         session_type,
         warning: Some(if has_x11_display {
-            "X11 session detected without xclip or xsel; install xclip or xsel for clipboard sync"
+            "X11 session detected without xclip, xsel, or GTK3; install xclip or xsel for clipboard sync"
                 .to_string()
         } else {
             "No graphical Wayland/X11 display session detected for clipboard sync".to_string()
@@ -187,14 +221,25 @@ pub fn resolve_clipboard_status(
 
 pub fn detect_clipboard_backend() -> ClipboardStatus {
     let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-    let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .is_some_and(|d| {
+                std::fs::read_dir(d)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|e| e.file_name().to_string_lossy().starts_with(".mutter-Xwaylandauth."))
+            });
 
     #[cfg(unix)]
     {
         let has_wl = which_exists("wl-copy") && which_exists("wl-paste");
         let has_xclip = which_exists("xclip");
         let has_xsel = which_exists("xsel");
-        resolve_clipboard_status(is_wayland, has_x11, has_wl, has_xclip, has_xsel)
+        let has_gtk3 = (is_wayland || has_x11) && crate::gtk_webview::probe_runtime().gtk_available;
+        resolve_clipboard_status_with_gtk(is_wayland, has_x11, has_wl, has_xclip, has_xsel, has_gtk3)
     }
     #[cfg(not(unix))]
     {
@@ -329,20 +374,24 @@ pub fn read_clipboard_text() -> Result<String> {
     match status.backend.as_str() {
         "wl-clipboard" => match read_wl_clipboard_text() {
             Ok(text) => Ok(text),
-            Err(err) if is_not_found_err(&err) => {
-                read_xclip_text().or_else(|_| read_xsel_text()).or(Err(err))
-            }
-            Err(err) => Err(err),
+            Err(err) if is_not_found_err(&err) => read_xclip_text()
+                .or_else(|_| read_xsel_text())
+                .or_else(|_| crate::gtk_webview::get_clipboard_text())
+                .or(Err(err)),
+            Err(err) => crate::gtk_webview::get_clipboard_text().or(Err(err)),
         },
-        "xclip" => read_xclip_text(),
-        "xsel" => read_xsel_text(),
-        _ => bail!(
-            "{}",
-            status.warning.unwrap_or_else(|| {
-                "no supported Linux clipboard utility found (install wl-clipboard, xclip, or xsel)"
-                    .to_string()
-            })
-        ),
+        "xclip" => read_xclip_text().or_else(|e| crate::gtk_webview::get_clipboard_text().or(Err(e))),
+        "xsel" => read_xsel_text().or_else(|e| crate::gtk_webview::get_clipboard_text().or(Err(e))),
+        "gtk3" => crate::gtk_webview::get_clipboard_text(),
+        _ => crate::gtk_webview::get_clipboard_text().map_err(|_| {
+            anyhow::anyhow!(
+                "{}",
+                status.warning.unwrap_or_else(|| {
+                    "no supported Linux clipboard utility found (install wl-clipboard, xclip, xsel, or libgtk-3-0)"
+                        .to_string()
+                })
+            )
+        }),
     }
 }
 
@@ -399,27 +448,125 @@ pub fn write_clipboard_text(text: &str) -> Result<()> {
             .or_else(|_| {
                 write_x11_clipboard_text("xsel", &["--clipboard", "--input"], safe_text)
             })
+            .or_else(|_| crate::gtk_webview::set_clipboard_text(safe_text))
             .or(Err(err)),
-            Err(err) => Err(err),
+            Err(err) => crate::gtk_webview::set_clipboard_text(safe_text).or(Err(err)),
         };
     }
 
-    let (program, args): (&str, &[&str]) = match status.backend.as_str() {
-        "xclip" => ("xclip", &["-selection", "clipboard", "-i"]),
-        "xsel" => ("xsel", &["--clipboard", "--input"]),
-        _ => bail!(
-            "{}",
-            status.warning.unwrap_or_else(|| {
-                "no supported Linux clipboard utility found (install wl-clipboard, xclip, or xsel)"
-                    .to_string()
-            })
-        ),
-    };
-    write_x11_clipboard_text(program, args, safe_text)
+    match status.backend.as_str() {
+        "xclip" => write_x11_clipboard_text("xclip", &["-selection", "clipboard", "-i"], safe_text)
+            .or_else(|e| crate::gtk_webview::set_clipboard_text(safe_text).or(Err(e))),
+        "xsel" => write_x11_clipboard_text("xsel", &["--clipboard", "--input"], safe_text)
+            .or_else(|e| crate::gtk_webview::set_clipboard_text(safe_text).or(Err(e))),
+        "gtk3" => crate::gtk_webview::set_clipboard_text(safe_text),
+        _ => crate::gtk_webview::set_clipboard_text(safe_text).map_err(|_| {
+            anyhow::anyhow!(
+                "{}",
+                status.warning.unwrap_or_else(|| {
+                    "no supported Linux clipboard utility found (install wl-clipboard, xclip, xsel, or libgtk-3-0)"
+                        .to_string()
+                })
+            )
+        }),
+    }
+}
+
+/// Synchronize changes only. Neither side's pre-session clipboard is replayed
+/// on connect, after an error, or after concurrent streams become ambiguous.
+#[derive(Debug, PartialEq, Eq)]
+enum Change {
+    None,
+    Upload,
+    Download,
+}
+
+fn clipboard_change(previous: Option<&(String, u64)>, local: &str, sequence: u64) -> Change {
+    match previous {
+        Some((text, seq)) if text != local && *seq == sequence && !local.is_empty() => Change::Upload,
+        Some((text, seq)) if text == local && *seq != sequence => Change::Download,
+        _ => Change::None,
+    }
+}
+
+pub(crate) fn sync_active_session(
+    players: std::sync::Weak<crate::player::PlayerManager>,
+    session: String,
+    paths: crate::ClientPaths,
+    host: String,
+    port: u16,
+    identity: crate::gamestream::ClientIdentity,
+    pin: [u8; 32],
+) {
+    let _ = std::thread::Builder::new().name("piulink-clipboard".into()).spawn(move || {
+        let mut previous = None;
+        let active = || {
+            let live: Vec<_> = players.upgrade()?.list().into_iter().filter(|s| s.running).collect();
+            let current = live.iter().find(|s| s.session_id == session)?;
+            if !crate::load_ui_prefs(&paths).sync_clipboard { return None; }
+            let playing = current.telemetry.as_ref().is_some_and(|v| v["firstFrame"] == true);
+            Some(live.len() == 1 && playing)
+        };
+        let request = |body: Option<&[u8]>| -> Option<serde_json::Value> {
+            let (status, _, bytes) = crate::companion::mtls_http_request(
+                &host, port, &identity, pin, if body.is_some() { "POST" } else { "GET" },
+                "/v1/displays/clipboard", body, Duration::from_secs(2),
+            ).ok()?;
+            if status != 200 { return None; }
+            serde_json::from_slice(&bytes).ok()
+        };
+        loop {
+            std::thread::sleep(Duration::from_millis(600));
+            match active() {
+                None => break,
+                Some(false) => { previous = None; continue; }
+                Some(true) => {}
+            }
+            previous = (|| {
+                let remote = request(None)?;
+                if remote["available"] == false || remote["files"].as_array().is_some_and(|a| !a.is_empty()) {
+                    return None;
+                }
+                let sequence = remote["sequence"].as_u64()?;
+                let local = read_clipboard_text().ok()?;
+                if active() != Some(true) { return None; }
+                match clipboard_change(previous.as_ref(), &local, sequence) {
+                    Change::None => Some((local, sequence)),
+                    Change::Download => {
+                        let text = remote["text"].as_str()?;
+                        if !text.is_empty() && text != local && text.len() <= MAX_CLIPBOARD_BYTES {
+                            write_clipboard_text(text).ok()?;
+                            Some((text.to_string(), sequence))
+                        } else { Some((local, sequence)) }
+                    }
+                    Change::Upload => {
+                        let body = serde_json::to_vec(&serde_json::json!({
+                            "text":local, "sequence":sequence,
+                        })).ok()?;
+                        let ack = request(Some(&body))?;
+                        if ack["applied"] != true { return None; }
+                        Some((local, ack["sequence"].as_u64()?))
+                    }
+                }
+            })();
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clipboard_changes_exclude_old_contents_simultaneous_changes_and_echoes() {
+        use super::{clipboard_change, Change};
+        let last = Some(("before".into(), 42));
+        assert_eq!(clipboard_change(None, "before", 42), Change::None);
+        assert_eq!(clipboard_change(last.as_ref(), "new", 42), Change::Upload);
+        assert_eq!(clipboard_change(last.as_ref(), "before", 43), Change::Download);
+        assert_eq!(clipboard_change(last.as_ref(), "new", 43), Change::None);
+        assert_eq!(clipboard_change(last.as_ref(), "before", 42), Change::None);
+        assert_eq!(clipboard_change(last.as_ref(), "", 42), Change::None);
+    }
+
     use super::*;
 
     #[test]
@@ -495,5 +642,17 @@ mod tests {
         let x11_ok = resolve_clipboard_status(false, true, false, true, false);
         assert_eq!(x11_ok.backend, "xclip");
         assert!(x11_ok.available);
+
+        // GNOME Wayland or X11 without wl-clipboard/xclip/xsel falls back to built-in GTK3
+        let wl_gtk = resolve_clipboard_status_with_gtk(true, true, false, false, false, true);
+        assert_eq!(wl_gtk.session_type, "wayland");
+        assert_eq!(wl_gtk.backend, "gtk3");
+        assert!(wl_gtk.available);
+        assert!(wl_gtk.warning.is_none());
+
+        let x11_gtk = resolve_clipboard_status_with_gtk(false, true, false, false, false, true);
+        assert_eq!(x11_gtk.session_type, "x11");
+        assert_eq!(x11_gtk.backend, "gtk3");
+        assert!(x11_gtk.available);
     }
 }

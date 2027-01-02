@@ -732,6 +732,9 @@ mod tests {
 
     #[test]
     fn interrupt_cancels_a_stalled_handshake_and_next_start_uses_new_callbacks() {
+        let _test_guard = crate::session::ENGINE_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("rtsp://{}", server.local_addr().unwrap());
         let (requests, request_received) = mpsc::channel();

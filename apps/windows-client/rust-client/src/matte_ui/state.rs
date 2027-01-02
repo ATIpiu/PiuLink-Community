@@ -151,6 +151,7 @@ pub(super) struct MatteUiState {
     pub(super) ssh_lines: Vec<String>,
     pub(super) ssh_cmd: String,
     pub(super) ssh_pending_trust: Option<(SshProfile, HostKeyPin)>,
+    pub(super) ssh_pending_forget: Option<(SshProfile, HostKeyPin)>,
     pub(super) ssh_input_tx: Option<SshInputChannel>,
     pub(super) ssh_cancel: Option<Arc<AtomicBool>>,
 
@@ -610,6 +611,7 @@ impl MatteUiState {
             ],
             ssh_cmd: String::new(),
             ssh_pending_trust: None,
+            ssh_pending_forget: None,
             ssh_input_tx: None,
             ssh_cancel: None,
             settings_scope: if open_host_on_start {
@@ -754,6 +756,7 @@ impl MatteUiState {
         }
         self.ssh_input_tx = None;
         self.ssh_pending_trust = None;
+        self.ssh_pending_forget = None;
         self.ssh_connected = false;
         self.ssh_connecting = false;
     }
@@ -817,6 +820,9 @@ impl MatteUiState {
         self.settings_menu_open = false;
         if self.modal == next {
             return;
+        }
+        if self.modal == ModalKind::Ssh {
+            self.disconnect_ssh();
         }
         if next == ModalKind::NewConnection && self.modal != ModalKind::Discovered {
             self.new_invite_input.clear();
@@ -985,6 +991,12 @@ impl MatteUiState {
 
     pub(super) fn is_current_receiver(&self, request: &Arc<AtomicBool>) -> bool {
         self.receiver_request.as_ref().is_some_and(|current| Arc::ptr_eq(current, request))
+    }
+
+    pub(super) fn prompt_password_key(&self, serial: u64, fallback: &str) -> String {
+        self.live_streams.iter().find(|stream| stream.serial == serial)
+            .map(|stream| stream.dest.target.clone())
+            .unwrap_or_else(|| fallback.to_owned())
     }
 
     pub(super) fn live_stream_for_target(&self, target: &str) -> Option<&ConcurrentStream> {

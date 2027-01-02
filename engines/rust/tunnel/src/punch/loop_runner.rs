@@ -2213,9 +2213,10 @@ tokio::task::yield_now().await;
                                                 .is_some_and(|h| h.nat.upnp_mapped);
                                         if both_v6 && score < 140 {
                                             150
-                                        } else if (plausible_lan && score < 900)
-                                            || (has_upnp && score < 200)
-                                        {
+                                        } else if plausible_lan && score < 900 {
+                                            // Allow another LAN probe before accepting NAT hairpin.
+                                            150
+                                        } else if has_upnp && score < 200 {
                                             45
                                         } else {
                                             0

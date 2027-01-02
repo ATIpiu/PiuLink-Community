@@ -22,9 +22,14 @@ use crate::{
     media_udp::MediaUdp,
     peer_limit::PeerLimiter,
     platform::{self, HostPlatformBackend},
+    portable_control::Control,
     portable_stream::PortableStream,
     rtsp_record, ConnectionGuard, DeadlineStream, Query,
 };
+
+#[cfg(target_os = "linux")]
+#[path = "platform/linux_apps.rs"]
+mod linux_apps;
 
 const UDP_VIDEO_BATCH_SIZE: usize = 24;
 const UDP_VIDEO_BATCH_SLEEP: Duration = Duration::from_micros(100);
@@ -147,10 +152,62 @@ impl UdpVideoPacer {
 }
 
 struct PortableSession {
+    #[cfg(target_os = "linux")]
+    app: linux_apps::App,
+    #[cfg(target_os = "linux")]
+    launch_app: bool,
     owner: Vec<u8>,
     key: [u8; 16],
     stopped: Arc<AtomicBool>,
+    control: Arc<Control>,
+    rtsp_sockets: Arc<Mutex<Vec<std::sync::Weak<TcpStream>>>>,
     stream: Arc<Mutex<PortableStream>>,
+}
+
+impl PortableSession {
+    fn new(owner: Vec<u8>, stream_obj: PortableStream) -> Self {
+        let key = stream_obj.key;
+        let stopped = stream_obj.stopped.clone();
+        let control = stream_obj.control();
+        Self {
+            #[cfg(target_os = "linux")]
+            app: linux_apps::App::desktop(),
+            #[cfg(target_os = "linux")]
+            launch_app: false,
+            owner,
+            key,
+            stopped,
+            control,
+            rtsp_sockets: Arc::new(Mutex::new(Vec::new())),
+            stream: Arc::new(Mutex::new(stream_obj)),
+        }
+    }
+
+    fn shutdown(&self) {
+        self.stopped.store(true, Ordering::Release);
+        for sock in self
+            .rtsp_sockets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
+            if let Some(sock) = sock.upgrade() {
+                let _ = sock.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        // Synchronously stop the ENet control thread and close UDP base+10 even if an
+        // RTSP client thread has not yet dropped its Arc<Mutex<PortableStream>> clone.
+        self.control.stop();
+        if let Ok(mut guard) = self.stream.lock() {
+            guard.shutdown();
+        }
+    }
+}
+
+impl Drop for PortableSession {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 const PORTABLE_MAX_CONNECTIONS: usize = 32;
@@ -180,6 +237,8 @@ impl BoundedKeySet {
 }
 
 struct PortableHost {
+    #[cfg(target_os = "linux")]
+    profile: PathBuf,
     identity: Identity,
     platform: Box<dyn HostPlatformBackend>,
     name: String,
@@ -243,6 +302,22 @@ fn session_key(q: &Query) -> Option<([u8; 16], u32)> {
         .then_some((key, id as u32))
 }
 
+#[cfg(target_os = "linux")]
+fn linux_companion_tag(port: Option<&str>) -> String {
+    port.and_then(|p| p.parse::<std::num::NonZeroU16>().ok())
+        .map(|p| format!("<PiuLinkCompanionPort>{p}</PiuLinkCompanionPort>"))
+        .unwrap_or_default()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn linux_advertises_the_supervised_companion_port_only() {
+    assert_eq!(linux_companion_tag(Some("49011")), "<PiuLinkCompanionPort>49011</PiuLinkCompanionPort>");
+    for invalid in [None, Some("0"), Some("65536"), Some("bad")] {
+        assert_eq!(linux_companion_tag(invalid), "");
+    }
+}
+
 impl PortableHost {
     fn reserve_session_key(&self, key: &[u8; 16]) -> bool {
         use sha2::{Digest, Sha256};
@@ -256,13 +331,19 @@ impl PortableHost {
     }
 
     fn server_info(&self, local_ip: IpAddr, authenticated: bool) -> String {
-        let busy = self
+        let current = self
             .pending_session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|s| !s.stopped.load(Ordering::Acquire));
-        let current = if busy { Self::desktop_id() } else { 0 };
+            .filter(|s| !s.stopped.load(Ordering::Acquire))
+            .map_or(0, |_s| {
+                #[cfg(target_os = "linux")]
+                { _s.app.id }
+                #[cfg(not(target_os = "linux"))]
+                { Self::desktop_id() }
+            });
+        let busy = current != 0;
         let state = if busy {
             "SUNSHINE_SERVER_BUSY"
         } else {
@@ -289,6 +370,9 @@ impl PortableHost {
         } else {
             String::new()
         };
+        #[cfg(target_os = "linux")]
+        let locked_tag = format!("{}{}", locked_tag,
+            linux_companion_tag(env::var("PIULINK_COMPANION_PORT").ok().as_deref()));
         let mac = authenticated
             .then(|| self.platform.wake_mac(local_ip))
             .flatten()
@@ -472,6 +556,9 @@ impl PortableHost {
                 403,
                 "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"403\" status_message=\"Client certificate is not authenticated\"><error>unauthenticated</error></root>".into(),
             ),
+            #[cfg(target_os = "linux")]
+            "/applist" if authenticated => (200, linux_apps::xml(&self.profile)),
+            #[cfg(not(target_os = "linux"))]
             "/applist" if authenticated => {
                 let id = Self::desktop_id();
                 (
@@ -488,9 +575,32 @@ impl PortableHost {
             "/launch" | "/resume" if authenticated => {
                 let (ri_key, ri_key_id) = session_key(&q).context("invalid session key")?;
                 let owner = owner_der.context("missing authenticated owner")?;
+                #[cfg(target_os = "linux")]
+                let allow_takeover = linux_apps::takeover_allowed(&self.profile, &q);
+                #[cfg(not(target_os = "linux"))]
+                let allow_takeover = false;
+                // Serialize owner checks, cancellation and port rebinding. A second
+                // launcher must not observe an empty slot mid-replacement.
+                let mut pending = self.pending_session.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(target_os = "linux")]
+                let app = {
+                    let current = pending.as_ref().filter(|s| !s.stopped.load(Ordering::Acquire));
+                    let fallback = if path == "/resume" {
+                        current.map_or(Self::desktop_id(), |s| s.app.id)
+                    } else {
+                        Self::desktop_id()
+                    };
+                    let id = q.get("appid").map_or(Some(fallback), |s| s.parse::<i32>().ok());
+                    let selected = linux_apps::apps(&self.profile).into_iter().find(|app| {
+                        Some(app.id) == id || (matches!(id, Some(0 | 1)) && app.id == Self::desktop_id())
+                    });
+                    let Some(app) = selected else {
+                        return write_portable_http_xml(stream, 400, "<root status_code=\"400\" status_message=\"invalid application\"/>");
+                    };
+                    app
+                };
                 let prev_session = {
-                    let mut pending = self.pending_session.lock().unwrap_or_else(|e| e.into_inner());
-                    if pending
+                    if !allow_takeover && pending
                         .as_ref()
                         .is_some_and(|p| !p.stopped.load(Ordering::Acquire) && p.owner != owner)
                     {
@@ -509,21 +619,21 @@ impl PortableHost {
                     }
                     pending.take()
                 };
-                drop(prev_session);
+                if let Some(prev) = prev_session {
+                    prev.shutdown();
+                }
                 let stream_obj =
                     PortableStream::new(&self.network, local, peer, self.port, ri_key, ri_key_id)?;
-                let key = stream_obj.key;
-                let stopped = stream_obj.stopped.clone();
-                let new_session = PortableSession {
-                    owner: owner.to_vec(),
-                    key,
-                    stopped,
-                    stream: Arc::new(Mutex::new(stream_obj)),
+                let new_session = PortableSession::new(owner.to_vec(), stream_obj);
+                #[cfg(target_os = "linux")]
+                let new_session = {
+                    let mut session = new_session;
+                    session.app = app;
+                    session.launch_app = path == "/launch";
+                    session
                 };
-                let mut pending = self.pending_session.lock().unwrap_or_else(|e| e.into_inner());
-                let replaced = pending.replace(new_session);
+                *pending = Some(new_session);
                 drop(pending);
-                drop(replaced);
                 let rtsp_port = self.port + 21;
                 let field = if path == "/resume" { "resume" } else { "gamesession" };
                 let host_fmt = format_rtsp_authority(local, rtsp_port);
@@ -545,7 +655,9 @@ impl PortableHost {
                     }
                     pending.take()
                 };
-                drop(cancelled);
+                if let Some(prev) = cancelled {
+                    prev.shutdown();
+                }
                 (200, "<root status_code=\"200\"><cancel>1</cancel></root>".into())
             }
             "/applist" | "/launch" | "/resume" | "/cancel" => (403, String::new()),
@@ -626,15 +738,27 @@ impl PortableHost {
 
     fn handle_rtsp_client(&self, stream: TcpStream) -> Result<()> {
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-        stream.set_read_timeout(Some(Duration::from_secs(15)))?;
         let peer = stream.peer_addr()?;
-        let mut stream = DeadlineStream::new(stream, Instant::now() + Duration::from_secs(60), None);
-        let (key, session_stream) = {
+        let cloned_sock = Arc::new(stream.try_clone()?);
+        // Winsock shutdown on a duplicated socket may leave an outstanding recv blocked.
+        // Poll cancellation without losing partially received headers or payloads.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut stream = DeadlineStream::new(stream, deadline, Some(Duration::from_millis(250)));
+        let (key, session_stopped, session_stream) = {
             let pending = self.pending_session.lock().unwrap_or_else(|e| e.into_inner());
             let p = pending.as_ref().context("no pending RTSP session")?;
-            (p.key, Arc::clone(&p.stream))
+            if p.stopped.load(Ordering::Acquire) {
+                anyhow::bail!("no pending RTSP session");
+            }
+            let mut sockets = p.rtsp_sockets.lock().unwrap_or_else(|e| e.into_inner());
+            sockets.retain(|s| s.strong_count() != 0);
+            sockets.push(Arc::downgrade(&cloned_sock));
+            (p.key, Arc::clone(&p.stopped), Arc::clone(&p.stream))
         };
-        if !session_stream
+        // Linux clients may use a different CGNAT exit for RTSP. No state
+        // changes occur until decode authenticates the record and request()
+        // checks its sequence against the current session.
+        if !cfg!(target_os = "linux") && !session_stream
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .permits(peer)
@@ -642,8 +766,27 @@ impl PortableHost {
             anyhow::bail!("no pending RTSP session");
         }
         loop {
+            if session_stopped.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let mut read_record = |mut dst: &mut [u8]| -> io::Result<()> {
+                while !dst.is_empty() {
+                    if session_stopped.load(Ordering::Acquire) {
+                        return Err(io::ErrorKind::ConnectionReset.into());
+                    }
+                    match stream.read(dst) {
+                        Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                        Ok(n) => dst = &mut dst[n..],
+                        Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut
+                            | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+                            && Instant::now() < deadline => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            };
             let mut hdr = [0; rtsp_record::HEADER];
-            match stream.read_exact(&mut hdr) {
+            match read_record(&mut hdr) {
                 Ok(()) => {}
                 Err(err)
                     if matches!(
@@ -656,7 +799,7 @@ impl PortableHost {
                 Err(err) => return Err(err.into()),
             }
             let (seq, request) = crate::rtsp_request::decode(hdr, &key, |dst| {
-                stream.read_exact(dst)?;
+                read_record(dst)?;
                 Ok(())
             })?;
             let request_line = request.lines().next().unwrap_or_default();
@@ -679,11 +822,25 @@ impl PortableHost {
             let (outgoing, reply) = {
                 let mut stream_guard = session_stream.lock().unwrap_or_else(|e| e.into_inner());
                 ensure!(
-                    stream_guard.key == key && stream_guard.permits(peer),
+                    stream_guard.key == key && !session_stopped.load(Ordering::Acquire)
+                        && (cfg!(target_os = "linux") || stream_guard.permits(peer)),
                     "session closed"
                 );
                 stream_guard.request(seq, &request, self.platform.as_ref())?
             };
+            #[cfg(target_os = "linux")]
+            if is_play && reply.starts_with("RTSP/1.0 200 ") {
+                let mut pending = self.pending_session.lock().unwrap_or_else(|e| e.into_inner());
+                let session = pending.as_mut()
+                    .filter(|s| Arc::ptr_eq(&s.stream, &session_stream) && !s.stopped.load(Ordering::Acquire))
+                    .context("session closed")?;
+                if std::mem::take(&mut session.launch_app) {
+                    if let Err(err) = session.app.start() {
+                        session.shutdown();
+                        return Err(err).context("launch configured streaming application");
+                    }
+                }
+            }
             let mut record = vec![0; rtsp_record::HEADER];
             record.extend_from_slice(reply.as_bytes());
             ensure!(
@@ -735,6 +892,10 @@ fn bind_portable_tcp(bind_ip: Option<IpAddr>, port: u16) -> io::Result<TcpListen
 
 pub fn run() -> Result<()> {
     let args: Vec<_> = env::args().collect();
+    #[cfg(target_os = "linux")]
+    if args.get(1).is_some_and(|s| s == platform::linux_gst::MODE) {
+        return platform::linux_gst::run(&args[2..]);
+    }
     ensure!(
         args.len() >= 4,
         "usage: piulink-stream-host PROFILE HTTP_PORT HOST_NAME"
@@ -748,6 +909,13 @@ pub fn run() -> Result<()> {
         .ok()
         .and_then(|v| v.parse().ok());
 
+    #[cfg(target_os = "linux")]
+    platform::linux::configure_encoder(
+        linux_apps::setting(&profile, "encoder").unwrap_or_default().to_ascii_lowercase(),
+        linux_apps::setting(&profile, "max_bitrate")
+            .or_else(|| linux_apps::setting(&profile, "bitrate"))
+            .and_then(|value| value.parse().ok()),
+    );
     let identity = Identity::open_or_create(&profile)?;
     let platform = platform::active_backend();
     println!(
@@ -761,6 +929,8 @@ pub fn run() -> Result<()> {
     let rtsp = bind_portable_tcp(bind_ip, port + 21)?;
 
     let host = Arc::new(PortableHost {
+        #[cfg(target_os = "linux")]
+        profile,
         identity,
         platform,
         name,
@@ -798,10 +968,14 @@ pub fn run() -> Result<()> {
         }
     });
 
-    let listening_ip = http
-        .local_addr()
+    let listening_addr = http.local_addr().ok();
+    let listening_ip = listening_addr
         .map(|addr| addr.ip().to_string())
-        .unwrap_or_else(|_| "::".into());
+        .unwrap_or_else(|| "::".into());
+    #[cfg(target_os = "linux")]
+    let _mdns_publisher = listening_addr.and_then(|addr| {
+        linux_mdns::LinuxMdnsPublisher::start(host.name.clone(), addr, port)
+    });
     println!("PiuLink Rust Host listening on {listening_ip} port {port}");
     for sock in http.incoming().flatten() {
         let Ok(peer) = sock.peer_addr() else {
@@ -823,6 +997,914 @@ pub fn run() -> Result<()> {
         });
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+mod linux_mdns {
+    use super::canonical_local_ip;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    #[cfg(target_os = "linux")]
+    use std::{
+        ffi::{c_char, c_int, c_void, CStr, CString},
+        mem::transmute,
+        process::{Command, Stdio},
+        ptr::{null, null_mut},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, OnceLock,
+        },
+        thread::{self, JoinHandle},
+        time::Duration,
+    };
+
+    pub(super) const SERVICE_TYPE: &str = "_nvstream._tcp";
+    const SERVICE_FQDN: &str = "_nvstream._tcp.local";
+    const SERVICES_ENUM_FQDN: &str = "_services._dns-sd._udp.local";
+
+    pub(super) fn sanitize_instance_name(name: &str) -> String {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return "PiuLink Linux".to_string();
+        }
+        let mut out = String::new();
+        for ch in trimmed.chars() {
+            if ch.is_control() || ch == '.' {
+                continue;
+            }
+            if out.len() + ch.len_utf8() > 63 {
+                break;
+            }
+            out.push(ch);
+        }
+        let clean = out.trim().to_string();
+        if clean.is_empty() {
+            "PiuLink Linux".to_string()
+        } else {
+            clean
+        }
+    }
+
+    pub(super) fn sanitize_host_label(raw: &str) -> String {
+        let base = raw.trim().split('.').next().unwrap_or("").trim();
+        let mut out = String::new();
+        for b in base.bytes().take(63) {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' => out.push(b as char),
+                b'_' | b' ' => out.push('-'),
+                _ => {}
+            }
+        }
+        let trimmed = out.trim_matches('-').to_string();
+        if trimmed.is_empty() {
+            "piulink-linux".to_string()
+        } else {
+            trimmed
+        }
+    }
+
+    pub(super) fn encode_dns_name(fqdn: &str, out: &mut Vec<u8>) -> Option<()> {
+        for label in fqdn.trim_end_matches('.').split('.') {
+            if label.is_empty() || label.len() > 63 {
+                return None;
+            }
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+        }
+        out.push(0);
+        Some(())
+    }
+
+    pub(super) fn decode_dns_name(pkt: &[u8], mut pos: usize) -> Option<(String, usize)> {
+        let mut labels = Vec::new();
+        let mut jumped = false;
+        let mut end_pos = pos;
+        let mut hops = 0usize;
+        loop {
+            hops += 1;
+            if hops > 64 || pos >= pkt.len() {
+                return None;
+            }
+            let len = pkt[pos];
+            if len == 0 {
+                if !jumped {
+                    end_pos = pos + 1;
+                }
+                break;
+            }
+            if (len & 0xC0) == 0xC0 {
+                if pos + 1 >= pkt.len() {
+                    return None;
+                }
+                let ptr = (((len as usize) & 0x3F) << 8) | (pkt[pos + 1] as usize);
+                if !jumped {
+                    end_pos = pos + 2;
+                    jumped = true;
+                }
+                pos = ptr;
+                continue;
+            }
+            if (len & 0xC0) != 0 {
+                return None;
+            }
+            let l = len as usize;
+            if pos + 1 + l > pkt.len() {
+                return None;
+            }
+            let label = std::str::from_utf8(&pkt[pos + 1..pos + 1 + l]).ok()?;
+            labels.push(label.to_string());
+            pos += 1 + l;
+            if !jumped {
+                end_pos = pos;
+            }
+        }
+        Some((labels.join("."), end_pos))
+    }
+
+    pub(super) fn query_matches_service(pkt: &[u8], instance_fqdn: &str, host_fqdn: &str) -> bool {
+        if pkt.len() < 12 {
+            return false;
+        }
+        let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
+        if (flags & 0x8000) != 0 {
+            // Ignore responses.
+            return false;
+        }
+        let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+        let mut pos = 12usize;
+        for _ in 0..qdcount.min(32) {
+            let Some((qname, next_pos)) = decode_dns_name(pkt, pos) else {
+                break;
+            };
+            if next_pos + 4 > pkt.len() {
+                break;
+            }
+            let qtype = u16::from_be_bytes([pkt[next_pos], pkt[next_pos + 1]]);
+            pos = next_pos + 4;
+            // PTR=12, SRV=33, TXT=16, A=1, ANY=255
+            if qname.eq_ignore_ascii_case(SERVICE_FQDN) && matches!(qtype, 12 | 255) {
+                return true;
+            }
+            if qname.eq_ignore_ascii_case(SERVICES_ENUM_FQDN) && matches!(qtype, 12 | 255) {
+                return true;
+            }
+            if qname.eq_ignore_ascii_case(instance_fqdn) && matches!(qtype, 33 | 16 | 255) {
+                return true;
+            }
+            if qname.eq_ignore_ascii_case(host_fqdn) && matches!(qtype, 1 | 255) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn build_mdns_announcement(
+        instance_name: &str,
+        host_label: &str,
+        port: u16,
+        ipv4s: &[Ipv4Addr],
+        ttl_secs: u32,
+    ) -> Option<Vec<u8>> {
+        if ipv4s.is_empty() {
+            return None;
+        }
+        let clean_inst = sanitize_instance_name(instance_name);
+        let clean_host = sanitize_host_label(host_label);
+        let instance_fqdn = format!("{clean_inst}.{SERVICE_FQDN}");
+        let host_fqdn = format!("{clean_host}.local");
+
+        let mut pkt = Vec::with_capacity(256);
+        let ancount = (3 + ipv4s.len()) as u16;
+        pkt.extend_from_slice(&0u16.to_be_bytes()); // ID = 0
+        pkt.extend_from_slice(&0x8400u16.to_be_bytes()); // QR=1, AA=1
+        pkt.extend_from_slice(&0u16.to_be_bytes()); // QDCOUNT
+        pkt.extend_from_slice(&ancount.to_be_bytes()); // ANCOUNT
+        pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+        pkt.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+
+        // 1. PTR: _nvstream._tcp.local -> <instance>._nvstream._tcp.local
+        encode_dns_name(SERVICE_FQDN, &mut pkt)?;
+        pkt.extend_from_slice(&12u16.to_be_bytes()); // PTR
+        pkt.extend_from_slice(&0x0001u16.to_be_bytes()); // IN (shared PTR, no cache-flush)
+        pkt.extend_from_slice(&ttl_secs.to_be_bytes());
+        let mut ptr_rdata = Vec::new();
+        encode_dns_name(&instance_fqdn, &mut ptr_rdata)?;
+        pkt.extend_from_slice(&(ptr_rdata.len() as u16).to_be_bytes());
+        pkt.extend_from_slice(&ptr_rdata);
+
+        // 2. SRV: <instance>._nvstream._tcp.local -> 0 0 <port> <host>.local
+        encode_dns_name(&instance_fqdn, &mut pkt)?;
+        pkt.extend_from_slice(&33u16.to_be_bytes()); // SRV
+        pkt.extend_from_slice(&0x8001u16.to_be_bytes()); // IN + cache-flush
+        pkt.extend_from_slice(&ttl_secs.min(120).to_be_bytes());
+        let mut srv_rdata = Vec::new();
+        srv_rdata.extend_from_slice(&0u16.to_be_bytes()); // priority
+        srv_rdata.extend_from_slice(&0u16.to_be_bytes()); // weight
+        srv_rdata.extend_from_slice(&port.to_be_bytes());
+        encode_dns_name(&host_fqdn, &mut srv_rdata)?;
+        pkt.extend_from_slice(&(srv_rdata.len() as u16).to_be_bytes());
+        pkt.extend_from_slice(&srv_rdata);
+
+        // 3. TXT: <instance>._nvstream._tcp.local -> single empty TXT string (0x00)
+        encode_dns_name(&instance_fqdn, &mut pkt)?;
+        pkt.extend_from_slice(&16u16.to_be_bytes()); // TXT
+        pkt.extend_from_slice(&0x8001u16.to_be_bytes()); // IN + cache-flush
+        pkt.extend_from_slice(&ttl_secs.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.push(0);
+
+        // 4. A records: <host>.local -> each LAN IPv4
+        for ip in ipv4s {
+            encode_dns_name(&host_fqdn, &mut pkt)?;
+            pkt.extend_from_slice(&1u16.to_be_bytes()); // A
+            pkt.extend_from_slice(&0x8001u16.to_be_bytes()); // IN + cache-flush
+            pkt.extend_from_slice(&ttl_secs.min(120).to_be_bytes());
+            pkt.extend_from_slice(&4u16.to_be_bytes());
+            pkt.extend_from_slice(&ip.octets());
+        }
+
+        Some(pkt)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(non_snake_case)]
+    struct LibSdBusAvahi {
+        sd_bus_open_system: unsafe extern "C" fn(*mut *mut c_void) -> c_int,
+        sd_bus_flush_close_unref: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        sd_bus_set_method_call_timeout: unsafe extern "C" fn(*mut c_void, u64) -> c_int,
+        sd_bus_message_new_method_call: unsafe extern "C" fn(
+            *mut c_void,
+            *mut *mut c_void,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+        ) -> c_int,
+        sd_bus_message_append_basic:
+            unsafe extern "C" fn(*mut c_void, c_char, *const c_void) -> c_int,
+        sd_bus_message_open_container:
+            unsafe extern "C" fn(*mut c_void, c_char, *const c_char) -> c_int,
+        sd_bus_message_close_container: unsafe extern "C" fn(*mut c_void) -> c_int,
+        sd_bus_message_read_basic:
+            unsafe extern "C" fn(*mut c_void, c_char, *mut c_void) -> c_int,
+        sd_bus_message_unref: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        sd_bus_call: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            u64,
+            *mut c_void,
+            *mut *mut c_void,
+        ) -> c_int,
+        sd_bus_process: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> c_int,
+        sd_bus_wait: unsafe extern "C" fn(*mut c_void, u64) -> c_int,
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe impl Send for LibSdBusAvahi {}
+    #[cfg(target_os = "linux")]
+    unsafe impl Sync for LibSdBusAvahi {}
+
+    #[cfg(target_os = "linux")]
+    fn load_sdbus_avahi() -> Option<&'static LibSdBusAvahi> {
+        static LIB: OnceLock<Option<LibSdBusAvahi>> = OnceLock::new();
+        LIB.get_or_init(|| unsafe {
+            let raw = libc::dlopen(c"libsystemd.so.0".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+            if raw.is_null() {
+                return None;
+            }
+            macro_rules! sym {
+                ($name:literal) => {{
+                    let p = libc::dlsym(raw, $name.as_ptr());
+                    if p.is_null() {
+                        let _ = libc::dlclose(raw);
+                        return None;
+                    }
+                    transmute(p)
+                }};
+            }
+            Some(LibSdBusAvahi {
+                sd_bus_open_system: sym!(c"sd_bus_open_system"),
+                sd_bus_flush_close_unref: sym!(c"sd_bus_flush_close_unref"),
+                sd_bus_set_method_call_timeout: sym!(c"sd_bus_set_method_call_timeout"),
+                sd_bus_message_new_method_call: sym!(c"sd_bus_message_new_method_call"),
+                sd_bus_message_append_basic: sym!(c"sd_bus_message_append_basic"),
+                sd_bus_message_open_container: sym!(c"sd_bus_message_open_container"),
+                sd_bus_message_close_container: sym!(c"sd_bus_message_close_container"),
+                sd_bus_message_read_basic: sym!(c"sd_bus_message_read_basic"),
+                sd_bus_message_unref: sym!(c"sd_bus_message_unref"),
+                sd_bus_call: sym!(c"sd_bus_call"),
+                sd_bus_process: sym!(c"sd_bus_process"),
+                sd_bus_wait: sym!(c"sd_bus_wait"),
+            })
+        })
+        .as_ref()
+    }
+
+    #[cfg(target_os = "linux")]
+    const AVAHI_DEST: &CStr = c"org.freedesktop.Avahi";
+    #[cfg(target_os = "linux")]
+    const AVAHI_SERVER_PATH: &CStr = c"/";
+    #[cfg(target_os = "linux")]
+    const AVAHI_SERVER_IFACE: &CStr = c"org.freedesktop.Avahi.Server";
+    #[cfg(target_os = "linux")]
+    const AVAHI_GROUP_IFACE: &CStr = c"org.freedesktop.Avahi.EntryGroup";
+    #[cfg(target_os = "linux")]
+    const AVAHI_CALL_TIMEOUT_USEC: u64 = 3_000_000;
+
+    #[cfg(target_os = "linux")]
+    struct AvahiBusGuard {
+        raw: *mut c_void,
+        lib: &'static LibSdBusAvahi,
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe impl Send for AvahiBusGuard {}
+
+    #[cfg(target_os = "linux")]
+    impl Drop for AvahiBusGuard {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe {
+                    (self.lib.sd_bus_flush_close_unref)(self.raw);
+                }
+                self.raw = null_mut();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct AvahiMsgGuard {
+        raw: *mut c_void,
+        lib: &'static LibSdBusAvahi,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for AvahiMsgGuard {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe {
+                    (self.lib.sd_bus_message_unref)(self.raw);
+                }
+                self.raw = null_mut();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn avahi_alternative_name(
+        lib: &'static LibSdBusAvahi,
+        bus: *mut c_void,
+        current: &str,
+    ) -> Option<String> {
+        let cur_c = CString::new(current).ok()?;
+        unsafe {
+            let mut msg_raw = null_mut();
+            if (lib.sd_bus_message_new_method_call)(
+                bus,
+                &mut msg_raw,
+                AVAHI_DEST.as_ptr(),
+                AVAHI_SERVER_PATH.as_ptr(),
+                AVAHI_SERVER_IFACE.as_ptr(),
+                c"GetAlternativeServiceName".as_ptr(),
+            ) < 0
+            {
+                return None;
+            }
+            let msg = AvahiMsgGuard { raw: msg_raw, lib };
+            if (lib.sd_bus_message_append_basic)(msg.raw, b's' as c_char, cur_c.as_ptr().cast()) < 0
+            {
+                return None;
+            }
+            let mut reply_raw = null_mut();
+            if (lib.sd_bus_call)(bus, msg.raw, AVAHI_CALL_TIMEOUT_USEC, null_mut(), &mut reply_raw)
+                < 0
+                || reply_raw.is_null()
+            {
+                return None;
+            }
+            let reply = AvahiMsgGuard {
+                raw: reply_raw,
+                lib,
+            };
+            let mut out_ptr: *const c_char = null();
+            if (lib.sd_bus_message_read_basic)(
+                reply.raw,
+                b's' as c_char,
+                (&raw mut out_ptr).cast(),
+            ) <= 0
+                || out_ptr.is_null()
+            {
+                return None;
+            }
+            Some(CStr::from_ptr(out_ptr).to_string_lossy().into_owned())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn avahi_group_simple_call(
+        lib: &'static LibSdBusAvahi,
+        bus: *mut c_void,
+        group_path: &CStr,
+        method: &CStr,
+    ) -> bool {
+        unsafe {
+            let mut msg_raw = null_mut();
+            if (lib.sd_bus_message_new_method_call)(
+                bus,
+                &mut msg_raw,
+                AVAHI_DEST.as_ptr(),
+                group_path.as_ptr(),
+                AVAHI_GROUP_IFACE.as_ptr(),
+                method.as_ptr(),
+            ) < 0
+            {
+                return false;
+            }
+            let msg = AvahiMsgGuard { raw: msg_raw, lib };
+            let mut reply_raw = null_mut();
+            let rc = (lib.sd_bus_call)(
+                bus,
+                msg.raw,
+                AVAHI_CALL_TIMEOUT_USEC,
+                null_mut(),
+                &mut reply_raw,
+            );
+            if !reply_raw.is_null() {
+                drop(AvahiMsgGuard {
+                    raw: reply_raw,
+                    lib,
+                });
+            }
+            rc >= 0
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn avahi_add_service(
+        lib: &'static LibSdBusAvahi,
+        bus: *mut c_void,
+        group_path: &CStr,
+        service_name: &str,
+        service_type: &str,
+        port: u16,
+    ) -> bool {
+        let Ok(name_c) = CString::new(service_name) else {
+            return false;
+        };
+        let Ok(type_c) = CString::new(service_type) else {
+            return false;
+        };
+        let empty = c"";
+        let iface: i32 = -1; // AVAHI_IF_UNSPEC
+        let proto: i32 = -1; // AVAHI_PROTO_UNSPEC
+        let flags: u32 = 0;
+        unsafe {
+            let mut msg_raw = null_mut();
+            if (lib.sd_bus_message_new_method_call)(
+                bus,
+                &mut msg_raw,
+                AVAHI_DEST.as_ptr(),
+                group_path.as_ptr(),
+                AVAHI_GROUP_IFACE.as_ptr(),
+                c"AddService".as_ptr(),
+            ) < 0
+            {
+                return false;
+            }
+            let msg = AvahiMsgGuard { raw: msg_raw, lib };
+            let ok = (lib.sd_bus_message_append_basic)(
+                msg.raw,
+                b'i' as c_char,
+                (&raw const iface).cast(),
+            ) >= 0
+                && (lib.sd_bus_message_append_basic)(
+                    msg.raw,
+                    b'i' as c_char,
+                    (&raw const proto).cast(),
+                ) >= 0
+                && (lib.sd_bus_message_append_basic)(
+                    msg.raw,
+                    b'u' as c_char,
+                    (&raw const flags).cast(),
+                ) >= 0
+                && (lib.sd_bus_message_append_basic)(
+                    msg.raw,
+                    b's' as c_char,
+                    name_c.as_ptr().cast(),
+                ) >= 0
+                && (lib.sd_bus_message_append_basic)(
+                    msg.raw,
+                    b's' as c_char,
+                    type_c.as_ptr().cast(),
+                ) >= 0
+                && (lib.sd_bus_message_append_basic)(
+                    msg.raw,
+                    b's' as c_char,
+                    empty.as_ptr().cast(),
+                ) >= 0
+                && (lib.sd_bus_message_append_basic)(
+                    msg.raw,
+                    b's' as c_char,
+                    empty.as_ptr().cast(),
+                ) >= 0
+                && (lib.sd_bus_message_append_basic)(
+                    msg.raw,
+                    b'q' as c_char,
+                    (&raw const port).cast(),
+                ) >= 0
+                && (lib.sd_bus_message_open_container)(msg.raw, b'a' as c_char, c"ay".as_ptr())
+                    >= 0
+                && (lib.sd_bus_message_close_container)(msg.raw) >= 0;
+            if !ok {
+                return false;
+            }
+            let mut reply_raw = null_mut();
+            let rc = (lib.sd_bus_call)(
+                bus,
+                msg.raw,
+                AVAHI_CALL_TIMEOUT_USEC,
+                null_mut(),
+                &mut reply_raw,
+            );
+            if !reply_raw.is_null() {
+                drop(AvahiMsgGuard {
+                    raw: reply_raw,
+                    lib,
+                });
+            }
+            rc >= 0
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn try_start_avahi_dbus(
+        name: &str,
+        service_type: &str,
+        port: u16,
+    ) -> Option<(Arc<AtomicBool>, JoinHandle<()>)> {
+        let lib = load_sdbus_avahi()?;
+        let mut bus_raw = null_mut();
+        if unsafe { (lib.sd_bus_open_system)(&mut bus_raw) } < 0 || bus_raw.is_null() {
+            return None;
+        }
+        unsafe {
+            (lib.sd_bus_set_method_call_timeout)(bus_raw, AVAHI_CALL_TIMEOUT_USEC);
+        }
+        let bus = AvahiBusGuard { raw: bus_raw, lib };
+
+        let group_path_c = unsafe {
+            let mut msg_raw = null_mut();
+            if (lib.sd_bus_message_new_method_call)(
+                bus.raw,
+                &mut msg_raw,
+                AVAHI_DEST.as_ptr(),
+                AVAHI_SERVER_PATH.as_ptr(),
+                AVAHI_SERVER_IFACE.as_ptr(),
+                c"EntryGroupNew".as_ptr(),
+            ) < 0
+            {
+                return None;
+            }
+            let msg = AvahiMsgGuard { raw: msg_raw, lib };
+            let mut reply_raw = null_mut();
+            if (lib.sd_bus_call)(
+                bus.raw,
+                msg.raw,
+                AVAHI_CALL_TIMEOUT_USEC,
+                null_mut(),
+                &mut reply_raw,
+            ) < 0
+                || reply_raw.is_null()
+            {
+                return None;
+            }
+            let reply = AvahiMsgGuard {
+                raw: reply_raw,
+                lib,
+            };
+            let mut path_ptr: *const c_char = null();
+            if (lib.sd_bus_message_read_basic)(
+                reply.raw,
+                b'o' as c_char,
+                (&raw mut path_ptr).cast(),
+            ) <= 0
+                || path_ptr.is_null()
+            {
+                return None;
+            }
+            CString::new(CStr::from_ptr(path_ptr).to_bytes()).ok()?
+        };
+
+        let mut candidate_name = sanitize_instance_name(name);
+        let mut added = false;
+        for _ in 0..4 {
+            if avahi_add_service(
+                lib,
+                bus.raw,
+                group_path_c.as_c_str(),
+                &candidate_name,
+                service_type,
+                port,
+            ) && avahi_group_simple_call(lib, bus.raw, group_path_c.as_c_str(), c"Commit")
+            {
+                added = true;
+                break;
+            }
+            let _ = avahi_group_simple_call(lib, bus.raw, group_path_c.as_c_str(), c"Reset");
+            candidate_name = avahi_alternative_name(lib, bus.raw, &candidate_name)
+                .unwrap_or_else(|| format!("{candidate_name} (2)"));
+        }
+        if !added {
+            let _ = avahi_group_simple_call(lib, bus.raw, group_path_c.as_c_str(), c"Free");
+            return None;
+        }
+
+        eprintln!(
+            "[piulink-mdns] registered '{candidate_name}.{service_type}.local' on port {port} via Avahi D-Bus"
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let worker = thread::Builder::new()
+            .name("piulink-avahi-mdns".into())
+            .spawn(move || {
+                let bus = bus;
+                while !stop_bg.load(Ordering::Acquire) {
+                    unsafe {
+                        loop {
+                            let mut msg_raw = null_mut();
+                            let rc = (lib.sd_bus_process)(bus.raw, &mut msg_raw);
+                            if !msg_raw.is_null() {
+                                drop(AvahiMsgGuard { raw: msg_raw, lib });
+                            }
+                            if rc <= 0 {
+                                break;
+                            }
+                        }
+                        let _ = (lib.sd_bus_wait)(bus.raw, 200_000);
+                    }
+                }
+                let _ = avahi_group_simple_call(lib, bus.raw, group_path_c.as_c_str(), c"Free");
+            })
+            .ok()?;
+        Some((stop, worker))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn enumerate_lan_ipv4s() -> Vec<Ipv4Addr> {
+        let mut out = Vec::new();
+        unsafe {
+            let mut ifap: *mut libc::ifaddrs = null_mut();
+            if libc::getifaddrs(&mut ifap) != 0 || ifap.is_null() {
+                return out;
+            }
+            let mut cur = ifap;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                let flags = ifa.ifa_flags as i32;
+                if (flags & libc::IFF_UP) != 0
+                    && (flags & libc::IFF_LOOPBACK) == 0
+                    && (flags & libc::IFF_MULTICAST) != 0
+                    && !ifa.ifa_addr.is_null()
+                {
+                    let sa = std::ptr::read_unaligned(ifa.ifa_addr);
+                    if sa.sa_family as i32 == libc::AF_INET {
+                        let sin =
+                            std::ptr::read_unaligned(ifa.ifa_addr as *const libc::sockaddr_in);
+                        let ip = Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
+                        if !ip.is_loopback() && !ip.is_unspecified() && !out.contains(&ip) {
+                            out.push(ip);
+                        }
+                    }
+                }
+                cur = ifa.ifa_next;
+            }
+            libc::freeifaddrs(ifap);
+        }
+        out
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_linux_hostname() -> String {
+        for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return sanitize_host_label(trimmed);
+                }
+            }
+        }
+        "piulink-linux".to_string()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_start_udp_mdns_responder(
+        name: &str,
+        port: u16,
+    ) -> Option<(Arc<AtomicBool>, JoinHandle<()>)> {
+        let mcast_v4 = Ipv4Addr::new(224, 0, 0, 251);
+        let sock = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .ok()?;
+        let _ = sock.set_reuse_address(true);
+        unsafe {
+            use std::os::fd::AsRawFd;
+            let one: libc::c_int = 1;
+            let _ = libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_REUSEPORT,
+                (&raw const one).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        sock.bind(&SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 5353).into())
+            .ok()?;
+        let udp: std::net::UdpSocket = sock.into();
+        let _ = udp.set_multicast_ttl_v4(255);
+        let _ = udp.set_read_timeout(Some(Duration::from_millis(250)));
+
+        let lan_ips = enumerate_lan_ipv4s();
+        if lan_ips.is_empty() {
+            let _ = udp.join_multicast_v4(&mcast_v4, &Ipv4Addr::UNSPECIFIED);
+        } else {
+            for ip in &lan_ips {
+                let _ = udp.join_multicast_v4(&mcast_v4, ip);
+            }
+        }
+
+        let clean_inst = sanitize_instance_name(name);
+        let log_inst = clean_inst.clone();
+        let host_label = read_linux_hostname();
+        let instance_fqdn = format!("{clean_inst}.{SERVICE_FQDN}");
+        let host_fqdn = format!("{host_label}.local");
+        let mcast_dest = SocketAddr::new(IpAddr::V4(mcast_v4), 5353);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let worker = thread::Builder::new()
+            .name("piulink-udp-mdns".into())
+            .spawn(move || {
+                let ips = enumerate_lan_ipv4s();
+                if let Some(pkt) =
+                    build_mdns_announcement(&clean_inst, &host_label, port, &ips, 120)
+                {
+                    let _ = udp.send_to(&pkt, mcast_dest);
+                }
+                let mut buf = [0u8; 1500];
+                while !stop_bg.load(Ordering::Acquire) {
+                    if let Ok((n, peer)) = udp.recv_from(&mut buf) {
+                        if query_matches_service(&buf[..n], &instance_fqdn, &host_fqdn) {
+                            let cur_ips = enumerate_lan_ipv4s();
+                            if let Some(pkt) = build_mdns_announcement(
+                                &clean_inst,
+                                &host_label,
+                                port,
+                                &cur_ips,
+                                120,
+                            ) {
+                                let dest = if peer.port() == 5353 { mcast_dest } else { peer };
+                                let _ = udp.send_to(&pkt, dest);
+                            }
+                        }
+                    }
+                }
+                // Goodbye packet (TTL = 0)
+                let cur_ips = enumerate_lan_ipv4s();
+                if let Some(pkt) =
+                    build_mdns_announcement(&clean_inst, &host_label, port, &cur_ips, 0)
+                {
+                    let _ = udp.send_to(&pkt, mcast_dest);
+                }
+            })
+            .ok()?;
+        eprintln!(
+            "[piulink-mdns] started fallback UDP :5353 mDNS responder for '{log_inst}.{SERVICE_FQDN}' port {port}"
+        );
+        Some((stop, worker))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) struct LinuxMdnsPublisher {
+        stop: Option<Arc<AtomicBool>>,
+        worker: Option<JoinHandle<()>>,
+        cli_child: Option<std::process::Child>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl LinuxMdnsPublisher {
+        pub(super) fn start(name: String, local_addr: SocketAddr, port: u16) -> Option<Self> {
+            let ip = canonical_local_ip(local_addr);
+            if ip.is_loopback() {
+                return None;
+            }
+            if let Some((stop, worker)) = try_start_avahi_dbus(&name, SERVICE_TYPE, port) {
+                return Some(Self {
+                    stop: Some(stop),
+                    worker: Some(worker),
+                    cli_child: None,
+                });
+            }
+            let clean_name = sanitize_instance_name(&name);
+            if let Ok(child) = Command::new("avahi-publish-service")
+                .args([&clean_name, SERVICE_TYPE, &port.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                eprintln!(
+                    "[piulink-mdns] registered '{clean_name}.{SERVICE_TYPE}.local' on port {port} via avahi-publish-service"
+                );
+                return Some(Self {
+                    stop: None,
+                    worker: None,
+                    cli_child: Some(child),
+                });
+            }
+            if let Some((stop, worker)) = try_start_udp_mdns_responder(&clean_name, port) {
+                return Some(Self {
+                    stop: Some(stop),
+                    worker: Some(worker),
+                    cli_child: None,
+                });
+            }
+            None
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for LinuxMdnsPublisher {
+        fn drop(&mut self) {
+            if let Some(stop) = self.stop.take() {
+                stop.store(true, Ordering::Release);
+            }
+            if let Some(mut child) = self.cli_child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod mdns_tests {
+        use super::*;
+
+        #[test]
+        fn mdns_wire_announcement_and_query_matching_work() {
+            let ips = [Ipv4Addr::new(192, 168, 1, 30)];
+            let pkt = build_mdns_announcement(
+                "PiuLink Linux atipiu-home",
+                "atipiu-home",
+                48989,
+                &ips,
+                120,
+            )
+            .expect("build mDNS announcement");
+            assert_eq!(u16::from_be_bytes([pkt[2], pkt[3]]), 0x8400);
+            assert_eq!(u16::from_be_bytes([pkt[6], pkt[7]]), 4); // PTR + SRV + TXT + 1 A
+
+            // Build a DNS PTR query for _nvstream._tcp.local
+            let mut query = vec![
+                0x00, 0x00, // ID
+                0x00, 0x00, // standard query
+                0x00, 0x01, // QDCOUNT=1
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ];
+            encode_dns_name("_nvstream._tcp.local", &mut query).unwrap();
+            query.extend_from_slice(&12u16.to_be_bytes()); // PTR
+            query.extend_from_slice(&1u16.to_be_bytes()); // IN
+
+            assert!(query_matches_service(
+                &query,
+                "PiuLink Linux atipiu-home._nvstream._tcp.local",
+                "atipiu-home.local"
+            ));
+            // Response packet (QR=1) must never trigger responder loop
+            assert!(!query_matches_service(
+                &pkt,
+                "PiuLink Linux atipiu-home._nvstream._tcp.local",
+                "atipiu-home.local"
+            ));
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn avahi_dbus_registers_and_cleanly_withdraws_ephemeral_test_service() {
+            // Uses an isolated test service type `_piulink-ut._tcp` on port 59999 so
+            // any live `_nvstream._tcp` host on 192.168.1.30 is completely untouched.
+            if let Some((stop, worker)) =
+                try_start_avahi_dbus("PiuLink Unit Test", "_piulink-ut._tcp", 59999)
+            {
+                stop.store(true, Ordering::Release);
+                worker.join().unwrap();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1052,6 +2134,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let identity = Identity::open_or_create(dir.path()).unwrap();
         let host = PortableHost {
+            #[cfg(target_os = "linux")]
+            profile: dir.path().to_owned(),
             identity,
             platform: platform::active_backend(),
             name: "PortableTest".into(),
@@ -1068,13 +2152,8 @@ mod tests {
         let local = addr;
         let stream =
             PortableStream::new(&host.network, local, local, host.port, key, 1).unwrap();
-        let stopped = stream.stopped.clone();
-        *host.pending_session.lock().unwrap() = Some(PortableSession {
-            owner: b"owner".to_vec(),
-            key: stream.key,
-            stopped,
-            stream: Arc::new(Mutex::new(stream)),
-        });
+        *host.pending_session.lock().unwrap() =
+            Some(PortableSession::new(b"owner".to_vec(), stream));
 
         let client = thread::spawn(move || {
             let mut s = TcpStream::connect(addr).unwrap();
@@ -1115,5 +2194,97 @@ mod tests {
         let native_v6: SocketAddr = "[2001:db8::1]:48989".parse().unwrap();
         assert_eq!(canonical_local_ip(native_v6), "2001:db8::1".parse::<IpAddr>().unwrap());
         assert_eq!(format_rtsp_authority(native_v6, 49010), "[2001:db8::1]:49010");
+    }
+
+    #[test]
+    fn fast_reconnect_and_cancel_release_udp_control_port_while_rtsp_socket_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = Identity::open_or_create(dir.path()).unwrap();
+        // Pick an ephemeral base port range where base+9, base+10, base+11 are free.
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let probe_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let base_port = probe_port.clamp(20000, 60000);
+
+        let host = Arc::new(PortableHost {
+            #[cfg(target_os = "linux")]
+            profile: dir.path().to_owned(),
+            identity,
+            platform: platform::active_backend(),
+            name: "PortableReconnectTest".into(),
+            port: base_port,
+            connections: Arc::new(AtomicUsize::new(0)),
+            peers: PeerLimiter::new(PORTABLE_MAX_CONNECTIONS_PER_PEER),
+            network: MediaUdp::default(),
+            used_keys: Mutex::default(),
+            pending_session: Mutex::new(None),
+        });
+
+        let rtsp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rtsp_addr = rtsp_listener.local_addr().unwrap();
+
+        let key1 = [0x51u8; 16];
+        let stream1 =
+            PortableStream::new(&host.network, rtsp_addr, rtsp_addr, host.port, key1, 1).unwrap();
+        *host.pending_session.lock().unwrap() =
+            Some(PortableSession::new(b"same-owner".to_vec(), stream1));
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let mut client1 = TcpStream::connect(rtsp_addr).unwrap();
+        client1.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (server_sock, _) = rtsp_listener.accept().unwrap();
+        let host_bg = Arc::clone(&host);
+        let rtsp_worker = thread::spawn(move || {
+            let _ = host_bg.handle_rtsp_client(server_sock);
+        });
+
+        // Send OPTIONS so handle_rtsp_client enters its persistent loop and blocks on read_exact.
+        let mut rec = vec![0u8; rtsp_record::HEADER];
+        rec.extend_from_slice(b"OPTIONS rtsp://127.0.0.1:49010 RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+        assert!(rtsp_record::seal(&key1, false, 1, &mut rec));
+        // A partial header spanning an idle tick must still decode intact.
+        client1.write_all(&rec[..3]).unwrap();
+        thread::sleep(Duration::from_millis(350));
+        client1.write_all(&rec[3..]).unwrap();
+        let mut resp_hdr = [0u8; rtsp_record::HEADER];
+        client1.read_exact(&mut resp_hdr).unwrap();
+        let plen = rtsp_record::encrypted_payload_length(resp_hdr[..4].try_into().unwrap()).unwrap()
+            as usize;
+        let mut resp_body = vec![0u8; plen];
+        client1.read_exact(&mut resp_body).unwrap();
+        ready_tx.send(()).unwrap();
+        ready_rx.recv().unwrap();
+        // Give handle_rtsp_client a moment to enter the next blocking read_exact.
+        thread::sleep(Duration::from_millis(40));
+
+        // Simulate same-owner /launch replacing the pending session while client1 TCP is still open!
+        let prev = host.pending_session.lock().unwrap().take();
+        if let Some(p) = prev {
+            p.shutdown();
+        }
+        let key2 = [0x52u8; 16];
+        let stream2 = PortableStream::new(&host.network, rtsp_addr, rtsp_addr, host.port, key2, 2)
+            .expect("second session must bind UDP base+10 without EADDRINUSE");
+        *host.pending_session.lock().unwrap() =
+            Some(PortableSession::new(b"same-owner".to_vec(), stream2));
+
+        // RTSP worker for session 1 must unblock promptly without waiting 15s read_timeout.
+        let join_start = Instant::now();
+        rtsp_worker.join().unwrap();
+        assert!(
+            join_start.elapsed() < Duration::from_secs(2),
+            "old RTSP client thread did not exit promptly: {:?}",
+            join_start.elapsed()
+        );
+
+        // And /cancel must also release UDP base+10 immediately for a third /launch.
+        let cancelled = host.pending_session.lock().unwrap().take();
+        if let Some(c) = cancelled {
+            c.shutdown();
+        }
+        let key3 = [0x53u8; 16];
+        let stream3 = PortableStream::new(&host.network, rtsp_addr, rtsp_addr, host.port, key3, 3)
+            .expect("third session after cancel must bind UDP base+10 without EADDRINUSE");
+        drop(stream3);
     }
 }

@@ -150,6 +150,17 @@ impl Host {
         let mut resize_kind: Option<&'static str> = None;
         let mut pending_remote_scale: Option<u16> = None;
         let mut virtual_resize_rollback = VirtualResizeRollback::new(&self.virtual_displays);
+        let is_av1_session = self
+            .sessions
+            .active_session_codec(certificate, channel, id)
+            == Some(crate::video::Codec::Av1);
+        let clamp_av1 = |w: u32, h: u32, f: u32| -> (u32, u32, u32) {
+            if is_av1_session {
+                crate::session::clamp_mode_for_av1(w, h, f)
+            } else {
+                (w, h, f)
+            }
+        };
         let (target, changing_mode, update) = match action {
             SessionAction::List => {
                 let desktop = describe(&inventory, current);
@@ -202,9 +213,11 @@ impl Host {
                 return Ok(render(&after, switched, desktop));
             }
             SessionAction::EnterSuperScreen { width, height, fps } => {
-                let req_width = width.unwrap_or(current.width);
-                let req_height = height.unwrap_or(current.height);
-                let req_fps = fps.unwrap_or(current.fps);
+                let (req_width, req_height, req_fps) = clamp_av1(
+                    width.unwrap_or(current.width),
+                    height.unwrap_or(current.height),
+                    fps.unwrap_or(current.fps),
+                );
                 let (after, virtual_id) = match self.ensure_session_virtual_display(
                     &inventory,
                     req_width,
@@ -367,6 +380,7 @@ impl Host {
             SessionAction::StreamMode {
                 width, height, fps, ..
             } if inventory.contains(current.display) => {
+                let (width, height, fps) = clamp_av1(width, height, fps);
                 let target = SessionDisplay {
                     width,
                     height,
@@ -388,10 +402,12 @@ impl Host {
                 }
                 // Never mutate the user's physical Mac monitor (e.g. 5K Studio Display) when
                 // a mobile client changes stream resolution; resize only the encoded video stream.
+                let (width, height, target_fps) =
+                    clamp_av1(width, height, fps.unwrap_or(current.fps));
                 let target = SessionDisplay {
                     width,
                     height,
-                    fps: fps.unwrap_or(current.fps),
+                    fps: target_fps,
                     ..current
                 };
                 (
@@ -404,10 +420,13 @@ impl Host {
                 if !inventory.contains(current.display) {
                     return Ok(error(409, "outputs_changed"));
                 }
+                let raw_fps = fps.unwrap_or(current.fps);
+                let (width, height, clamped_fps) = clamp_av1(width, height, raw_fps);
+                let fps = fps.map(|_| clamped_fps).or_else(|| is_av1_session.then_some(clamped_fps));
                 let target = SessionDisplay {
                     width,
                     height,
-                    fps: fps.unwrap_or(current.fps),
+                    fps: clamped_fps,
                     ..current
                 };
                 let is_virtual = desktop_kind(&inventory, current.display) == Some(DisplayKind::Virtual);
@@ -497,9 +516,10 @@ impl Host {
                 if !inventory.contains(current.display) {
                     return Ok(error(409, "outputs_changed"));
                 }
-                let aligned_w = (width & !1).clamp(320, 8192);
-                let aligned_h = (height & !1).clamp(240, 8192);
-                let target_fps = fps.unwrap_or(current.fps).clamp(15, 240);
+                let raw_w = (width & !1).clamp(320, 8192);
+                let raw_h = (height & !1).clamp(240, 8192);
+                let raw_fps = fps.unwrap_or(current.fps).clamp(15, 240);
+                let (aligned_w, aligned_h, target_fps) = clamp_av1(raw_w, raw_h, raw_fps);
                 let override_scale = self.remote_scale_percent.load(Ordering::Acquire);
                 let effective_scale = if override_scale >= 100 {
                     override_scale

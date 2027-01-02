@@ -296,6 +296,25 @@ async fn bind_source_forwarder_ports(
         }
     }
 
+    // macOS normally exposes only 127.0.0.1 on lo0. Keep the standard ports
+    // together on IPv6 loopback if none of the IPv4 aliases can be bound.
+    // Source clients learn the actual address from the ready event.
+    #[cfg(target_os = "macos")]
+    if listen_ip.is_loopback() {
+        if let Ok(bound) = try_bind_source_ports_on_ip(
+            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            tcp_ports,
+            udp_ports,
+            ephemeral_file_port,
+            reverse_file_target_port,
+            allow_ephemeral_port_fallback,
+        )
+        .await
+        {
+            return Ok(bound);
+        }
+    }
+
     Err(first_err)
 }
 
@@ -968,7 +987,7 @@ mod tests {
             false,
         )
         .await
-        .expect("should automatically retry on a fresh 127.x.y.z loopback IP");
+        .expect("should automatically retry on another loopback address");
         assert!(bound.listen_ip.is_loopback());
         assert_ne!(bound.listen_ip, primary_ip);
         assert_eq!(bound.tcp_port_map.get(&busy_tcp_port), Some(&busy_tcp_port));

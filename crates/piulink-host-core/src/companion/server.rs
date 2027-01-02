@@ -18,7 +18,7 @@ pub struct DisplayCompanionServer {
     thread: Option<JoinHandle<()>>,
 }
 
-fn bind_companion_listener(bind_addr: SocketAddr) -> Result<TcpListener> {
+pub(crate) fn bind_companion_listener(bind_addr: SocketAddr) -> Result<TcpListener> {
     #[cfg(windows)]
     if bind_addr.is_ipv4() && bind_addr.ip() == IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED) {
         use std::os::windows::io::FromRawSocket;
@@ -239,6 +239,44 @@ impl TerminalHttpStream for StreamOwned<ServerConnection, PrefixedStream> {
     }
 }
 
+struct PrefixedAppStream<'a, S> {
+    prefix: Option<u8>,
+    inner: &'a mut S,
+}
+
+impl<S: Read> Read for PrefixedAppStream<'_, S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Some(b) = self.prefix.take() {
+            buf[0] = b;
+            return Ok(1);
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl<S: Write> Write for PrefixedAppStream<'_, S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<S: TerminalHttpStream> TerminalHttpStream for PrefixedAppStream<'_, S> {
+    fn set_terminal_streaming_mode(&mut self) -> std::io::Result<()> {
+        self.inner.set_terminal_streaming_mode()
+    }
+
+    fn set_microphone_streaming_mode(&mut self) -> std::io::Result<()> {
+        self.inner.set_microphone_streaming_mode()
+    }
+}
+
 fn complete_tls_handshake_with_deadline<S: Read + Write>(
     tls_stream: &mut StreamOwned<ServerConnection, S>,
     set_timeouts: impl Fn(&mut S, Duration) -> std::io::Result<()>,
@@ -305,18 +343,9 @@ fn handle_connection(
                 stream.flush()?;
             }
         }
-        3 => {
-            if !canonical_peer_ip(peer_ip).is_loopback() {
-                return Ok(());
-            }
-            let payload = super::inventory::build_inventory_with_context(ctx, None);
-            if let Ok(json) = serde_json::to_vec(&payload) {
-                let len_bytes = (json.len() as u32).to_be_bytes();
-                stream.write_all(&len_bytes)?;
-                stream.write_all(&json)?;
-                stream.flush()?;
-            }
-        }
+        // A tunnel can forward untrusted traffic from a loopback source.
+        // Display inventory is only available inside the paired TLS branch below.
+        3 => return Ok(()),
         0x16 => {
             let (tls_config, _) = ctx.live_tls_and_fingerprint();
             let Some(tls_config) = tls_config else {
@@ -351,7 +380,47 @@ fn handle_connection(
                 .and_then(|certs| certs.first())
                 .map(compute_cert_sha256_upper);
             let paired = peer_fp.as_deref().is_some_and(|fp| ctx.is_paired_peer(fp));
-            handle_http_request(&mut tls_stream, peer_ip, peer_fp.as_deref(), paired, ctx)?;
+            let mut first_app_byte = [0u8; 1];
+            match tls_stream.read(&mut first_app_byte) {
+                Ok(0) => return Ok(()),
+                Ok(_) => {}
+                Err(err) => return Err(err),
+            }
+            let res = if first_app_byte[0] == 2 {
+                // Match the 64-byte fingerprint probe for already paired TLS peers.
+                let (_, fingerprint) = ctx.live_tls_and_fingerprint();
+                if paired && fingerprint.len() == 64 {
+                    tls_stream.write_all(fingerprint.as_bytes())
+                } else {
+                    Ok(())
+                }
+            } else if first_app_byte[0] == 3 {
+                // Compatibility with cross-platform (e.g. Linux) paired mTLS clients that probe
+                // display inventory by sending marker byte 0x03 over the mTLS session.
+                if paired {
+                    let payload = super::inventory::build_inventory_with_context(ctx, None);
+                    if let Ok(json) = serde_json::to_vec(&payload) {
+                        let len_bytes = (json.len() as u32).to_be_bytes();
+                        tls_stream
+                            .write_all(&len_bytes)
+                            .and_then(|_| tls_stream.write_all(&json))
+                            .and_then(|_| tls_stream.flush())
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    Ok(())
+                }
+            } else {
+                let mut app_stream = PrefixedAppStream {
+                    prefix: Some(first_app_byte[0]),
+                    inner: &mut tls_stream,
+                };
+                handle_http_request(&mut app_stream, peer_ip, peer_fp.as_deref(), paired, ctx)
+            };
+            tls_stream.conn.send_close_notify();
+            let _ = tls_stream.flush();
+            res?;
         }
         b'G' | b'P' | b'D' => {
             if !canonical_peer_ip(peer_ip).is_loopback() {

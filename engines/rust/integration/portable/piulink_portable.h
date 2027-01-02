@@ -35,6 +35,9 @@ PLMobileSession *pl_tunnel_start_invite(const char *invite, const uint8_t *cert_
 int32_t pl_tunnel_alive(const PLMobileSession *session);
 char *pl_tunnel_peer_address(const PLMobileSession *session);
 int32_t pl_tunnel_file_transfer_port(const PLMobileSession *session);
+/* Live sessions include listenHost, tcpPortMap and udpPortMap. Each map
+ * uses decimal virtual-port keys and numeric bound ports. Free the result
+ * with pl_tunnel_free_string. Ended sessions omit the binding fields. */
 char *pl_tunnel_stats_json(const PLMobileSession *session);
 void pl_tunnel_stop(PLMobileSession *session);
 

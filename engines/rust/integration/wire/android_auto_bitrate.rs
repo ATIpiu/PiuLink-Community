@@ -219,15 +219,51 @@ fn feedback_step(
         s.probing_startup = false;
         return 0;
     }
-    if (frames < 8 && !sparse_loss && !severe_stall)
-        || lost < 0
-        || lost > frames
-        || (received <= 0 && !severe_stall)
-    {
+    if lost < 0 || lost > frames || frames <= 0 || (received <= 0 && !severe_stall) {
         s.lossy_windows = 0;
         s.clean_windows = 0;
         s.delayed_windows = 0;
         s.clear_windows = 0;
+        return 0;
+    }
+    if frames < 8 && !sparse_loss && !severe_stall {
+        s.lossy_windows = 0;
+        if lost > 0 {
+            s.clean_windows = 0;
+            return 0;
+        }
+        if s.clean_samples_needed > 0 {
+            s.clean_samples_needed = s.clean_samples_needed.wrapping_sub(1);
+            return 0;
+        }
+        let elevated = sustained_queue_delay(s, rtt_ms, false);
+        if elevated {
+            s.clean_windows = 0;
+            return 0;
+        }
+        // Static desktop on-demand encoding (<8 fps, 0 loss, >0 received kbps):
+        // never wipe accumulated clean_windows, and allow controlled low-motion
+        // recovery back toward encoder_ceiling once startup probing has finished.
+        if !s.probing_startup && applied < s.encoder_ceiling && frames >= 2 {
+            s.clean_windows = s.clean_windows.wrapping_add(1);
+            let recovery_windows = if rtt_ms >= 200 { 18 } else { 10 };
+            if now_ms >= s.next_change_ms
+                && s.clean_windows >= recovery_windows + s.recovery_delay
+            {
+                let target = s
+                    .encoder_ceiling
+                    .min(applied.wrapping_add(200.max(applied / 4)));
+                if target > applied {
+                    if s.last_increase_ms >= 0 {
+                        s.recovery_delay = s.recovery_delay.wrapping_sub(4).max(0);
+                    }
+                    s.last_increase_ms = now_ms;
+                    s.next_change_ms = now_ms.wrapping_add(4000);
+                    s.clean_windows = 0;
+                    return target;
+                }
+            }
+        }
         return 0;
     }
     let loss = lost as f32 / frames as f32;
@@ -254,9 +290,12 @@ fn feedback_step(
     } else {
         10
     };
+    let low_motion_recovery = !s.probing_startup && applied < s.encoder_ceiling && received > 0;
     let can_recover_clean = (lost == 0 || loss < 0.005)
         && !elevated
-        && (carrying_video || (low_rtt_lan && !s.watch_vpn_delay && received > 0));
+        && (carrying_video
+            || (low_rtt_lan && !s.watch_vpn_delay && received > 0)
+            || low_motion_recovery);
     s.clean_windows = if can_recover_clean {
         s.clean_windows.wrapping_add(1)
     } else {
@@ -481,6 +520,64 @@ mod feedback_tests {
         };
         sustained_queue_delay(&mut state, 60, true);
         assert_eq!(state.baseline_rtt, 31.0);
+    }
+
+    #[test]
+    fn non_lan_low_motion_desktop_recovers_after_burst_loss() {
+        // Reproduces non-LAN (RTT >= 40ms, local_lan = false) burst loss drop from 16_000 kbps
+        // followed by low-motion desktop traffic (1_500 kbps < 55% of target, 0 loss, 60 fps).
+        let mut s = make_state(false, 16_000, 16_000, false);
+        let mut applied = 16_000;
+        for sec in 0..12 {
+            let target = observe(&mut s, applied, 4_000, 20, 60, 45, sec * 1_000);
+            if target > 0 {
+                applied = target;
+            }
+        }
+        assert!(
+            applied <= 6_750,
+            "expected burst loss to step down bitrate, got {applied} kbps"
+        );
+
+        for sec in 12..120 {
+            let target = observe(&mut s, applied, 1_500, 0, 60, 45, sec * 1_000);
+            if target > 0 {
+                applied = target;
+            }
+        }
+        assert_eq!(
+            applied, 16_000,
+            "non-LAN low-motion desktop failed to recover to ceiling: stuck at {applied} kbps"
+        );
+    }
+
+    #[test]
+    fn vpn_and_static_low_fps_desktop_recover_without_clean_window_reset() {
+        // VPN route (watch_vpn_delay = true) + static on-demand desktop (<8 fps keepalive frames
+        // interleaved with normal desktop windows) must recover cleanly after transient loss.
+        let mut s = make_state(true, 12_000, 12_000, false);
+        let mut applied = 12_000;
+        for sec in 0..8 {
+            let target = observe(&mut s, applied, 3_000, 18, 60, 55, sec * 1_000);
+            if target > 0 {
+                applied = target;
+            }
+        }
+        assert!(applied < 12_000);
+        let degraded = applied;
+
+        for sec in 8..130 {
+            // Alternate static <8 fps desktop frames (4 fps, 350 kbps) and light UI frames (60 fps, 900 kbps).
+            let (frames, kbps) = if sec % 3 == 0 { (4, 350) } else { (60, 900) };
+            let target = observe(&mut s, applied, kbps, 0, frames, 52, sec * 1_000);
+            if target > 0 {
+                applied = target;
+            }
+        }
+        assert!(
+            applied > degraded && applied == 12_000,
+            "VPN static/low-motion desktop stuck at {applied} kbps (degraded={degraded})"
+        );
     }
 }
 

@@ -58,6 +58,9 @@ impl DropExtensionV2 {
     }
 
     pub fn for_drop(drop_nx: f32, drop_ny: f32, transfer_id: [u8; 16]) -> Self {
+        if (drop_nx == -1.0 && drop_ny == -1.0) || !drop_nx.is_finite() || !drop_ny.is_finite() {
+            return Self::inbox_default(transfer_id);
+        }
         Self {
             drop_nx: drop_nx.clamp(0.0, 1.0),
             drop_ny: drop_ny.clamp(0.0, 1.0),
@@ -558,6 +561,7 @@ mod tests {
         assert_ne!(decoded.flags & DROP_FLAG_CLIPBOARD_FALLBACK, 0);
 
         let inbox = DropExtensionV2::inbox_default(id);
+        assert_eq!(DropExtensionV2::for_drop(-1.0, -1.0, id).encode(), inbox.encode());
         assert!(!inbox.has_drop_coords());
     }
 

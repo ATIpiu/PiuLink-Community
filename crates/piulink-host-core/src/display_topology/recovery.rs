@@ -386,6 +386,24 @@ fn baseline_matches(
         && primary.is_none_or(|p| actual_primary.is_some_and(|a| a.eq_ignore_ascii_case(p)))
 }
 
+#[cfg(any(windows, test))]
+fn attached_restore_paths<'a>(expected: &[&'a str], available: &[String]) -> Vec<&'a str> {
+    let attached: Vec<_> = expected.iter().copied()
+        .filter(|p| available.iter().any(|a| a.eq_ignore_ascii_case(p)))
+        .collect();
+    // Empty enumeration can be transient during a driver reset. Keep the journal.
+    if attached.is_empty() { expected.to_vec() } else { attached }
+}
+
+#[test]
+fn unplugged_primary_does_not_block_remaining_monitor_recovery() {
+    let required = attached_restore_paths(&["A", "B"], &["b".into()]);
+    assert_eq!(required, vec!["B"]);
+    assert!(baseline_matches(&required, &["B".into()], None, Some("B")));
+    assert_eq!(attached_restore_paths(&["A", "B"], &[]), vec!["A", "B"]);
+    assert_eq!(attached_restore_paths(&["A"], &["C".into()]), vec!["A"]);
+}
+
 #[cfg(test)]
 #[test]
 fn recovery_rejects_partial_or_wrong_primary_and_respects_new_hardware() {
@@ -472,13 +490,21 @@ pub fn restore_primary_scales_and_windows_verified(entry: &DisplayRecoveryEntry)
             }
         }
 
+        let required_expected_paths = attached_restore_paths(
+            &expected_paths, &win32_dc::available_physical_monitor_paths_impl(),
+        );
+        let required = |path: &str| path.trim().is_empty()
+            || required_expected_paths.iter().any(|p| p.eq_ignore_ascii_case(path.trim()));
+        let modes: Vec<_> = entry.monitor_modes.iter()
+            .filter(|m| required(&m.monitor_device_path)).cloned().collect();
+
         // Restore each saved physical monitor's original (width, height, refresh_rate) FIRST,
         // matching by immutable monitor_device_path before windows_name fallback, BEFORE
         // restoring primary monitor and DPI scales.
         let mut modes_restored = if entry.monitor_modes.is_empty() {
             true
         } else {
-            restore_saved_monitor_modes_impl(&entry.monitor_modes)
+            restore_saved_monitor_modes_impl(&modes)
         };
 
         let mut primary_intentionally_skipped = false;
@@ -494,6 +520,9 @@ pub fn restore_primary_scales_and_windows_verified(entry: &DisplayRecoveryEntry)
                 }
             }
             if let Some(ref primary_path) = entry.primary_monitor_path {
+                if !required(primary_path) {
+                    return (false, true);
+                }
                 for attempt in 0..6 {
                     if let Some(current_win_name) =
                         win32_dc::windows_name_for_monitor_path_impl(primary_path)
@@ -522,6 +551,9 @@ pub fn restore_primary_scales_and_windows_verified(entry: &DisplayRecoveryEntry)
             let mut all_ok = true;
             if !entry.monitor_scales.is_empty() {
                 for (monitor_path, scale) in &entry.monitor_scales {
+                    if !required(monitor_path) {
+                        continue;
+                    }
                     let mut applied = false;
                     for attempt in 0..6 {
                         if let Some(current_win_name) =
@@ -581,7 +613,7 @@ pub fn restore_primary_scales_and_windows_verified(entry: &DisplayRecoveryEntry)
                 std::thread::sleep(std::time::Duration::from_millis(300));
             }
             if !entry.monitor_modes.is_empty() {
-                modes_restored = restore_saved_monitor_modes_impl(&entry.monitor_modes);
+                modes_restored = restore_saved_monitor_modes_impl(&modes);
             }
             let (late_primary, late_skipped) = apply_primary();
             if late_primary {
@@ -593,19 +625,7 @@ pub fn restore_primary_scales_and_windows_verified(entry: &DisplayRecoveryEntry)
             scales_restored = apply_scales();
         }
 
-        let available_phys = win32_dc::available_physical_monitor_paths_impl();
-        let required_expected_paths: Vec<&str> = {
-            let attached: Vec<&str> = expected_paths
-                .iter()
-                .copied()
-                .filter(|p| available_phys.iter().any(|a| a.eq_ignore_ascii_case(p)))
-                .collect();
-            if attached.is_empty() {
-                expected_paths.clone()
-            } else {
-                attached
-            }
-        };
+
         let all_expected_online = required_expected_paths.is_empty()
             || required_expected_paths
                 .iter()
@@ -751,19 +771,7 @@ pub fn restore_from_journal_entry(entry: &DisplayRecoveryEntry) -> JournalRestor
             physical_restored || primary_restored
         };
         let expected = expected_restore_monitor_paths(entry);
-        let available_phys = win32_dc::available_physical_monitor_paths_impl();
-        let required_expected: Vec<&str> = {
-            let attached: Vec<&str> = expected
-                .iter()
-                .copied()
-                .filter(|p| available_phys.iter().any(|a| a.eq_ignore_ascii_case(p)))
-                .collect();
-            if attached.is_empty() {
-                expected.clone()
-            } else {
-                attached
-            }
-        };
+        let required_expected = attached_restore_paths(&expected, &win32_dc::available_physical_monitor_paths_impl());
         let actual_physical_restored = actual_physical_restored && (entry.virtual_was_preexisting
             || required_expected.is_empty() || {
                 let actual_primary = enumerate_displays().iter()
@@ -772,7 +780,8 @@ pub fn restore_from_journal_entry(entry: &DisplayRecoveryEntry) -> JournalRestor
                 baseline_matches(
                     &required_expected,
                     &win32_dc::active_physical_monitor_paths_impl(),
-                    entry.primary_monitor_path.as_deref(),
+                    entry.primary_monitor_path.as_deref().filter(|p|
+                        required_expected.iter().any(|a| a.eq_ignore_ascii_case(p))),
                     actual_primary.as_deref(),
                 )
             });

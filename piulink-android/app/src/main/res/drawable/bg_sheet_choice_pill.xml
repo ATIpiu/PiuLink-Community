@@ -1,5 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_focused="true">
+        <shape android:shape="rectangle">
+            <solid android:color="@color/piulink_surface_pressed" />
+            <stroke android:width="3dp" android:color="#AEE3EC" />
+            <corners android:radius="14dp" />
+        </shape>
+    </item>
     <item android:state_checked="true">
         <shape android:shape="rectangle">
             <solid android:color="#262933" />

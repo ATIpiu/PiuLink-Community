@@ -2,7 +2,7 @@ use std::{
     cell::UnsafeCell,
     ffi::c_void,
     io, mem,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     ptr,
     sync::{mpsc, Arc, OnceLock},
     thread,
@@ -10,14 +10,20 @@ use std::{
 };
 use windows_sys::core::PWSTR;
 use windows_sys::Win32::{
-    Foundation::{FreeLibrary, DNS_REQUEST_PENDING},
+    Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS, FreeLibrary, DNS_REQUEST_PENDING},
     NetworkManagement::{
         Dns::{
             DNS_QUERY_REQUEST_VERSION1, DNS_SERVICE_CANCEL, DNS_SERVICE_INSTANCE,
             DNS_SERVICE_REGISTER_REQUEST, IP6_ADDRESS,
         },
+        IpHelper::{
+            GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
+            GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IF_TYPE_SOFTWARE_LOOPBACK,
+            IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH,
+        },
+        Ndis::IfOperStatusUp,
     },
-    Networking::WinSock::{GetHostNameW, AF_INET, AF_INET6, SOCKET_ERROR},
+    Networking::WinSock::{GetHostNameW, AF_INET, AF_INET6, SOCKADDR_IN, SOCKET_ERROR},
     System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
 };
 
@@ -103,6 +109,201 @@ fn publication_address(addr: SocketAddr) -> io::Result<(Option<IpAddr>, u32)> {
             io::ErrorKind::AddrNotAvailable,
             "no unique mDNS interface for the bind address",
         )),
+    }
+}
+
+fn is_rfc1918_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+}
+
+fn has_word_token(haystack_lower: &str, token: &str) -> bool {
+    haystack_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == token)
+}
+
+pub(crate) fn is_virtual_or_vpn_adapter(
+    if_type: u32,
+    friendly_name: &str,
+    description: &str,
+    ipv4: Ipv4Addr,
+) -> bool {
+    if if_type == IF_TYPE_SOFTWARE_LOOPBACK || if_type == IF_TYPE_TUNNEL {
+        return true;
+    }
+    let octets = ipv4.octets();
+    if ipv4.is_loopback()
+        || ipv4.is_unspecified()
+        || ipv4.is_broadcast()
+        || ipv4.is_link_local()
+        || ipv4.is_multicast()
+        // RFC 6598 CGNAT / Tailscale (100.64.0.0/10)
+        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+        // RFC 2544 benchmark / Clash Meta TUN fake-IP subnet (198.18.0.0/15)
+        || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+    {
+        return true;
+    }
+
+    let combined = format!("{friendly_name} {description}").to_ascii_lowercase();
+    if has_word_token(&combined, "tun")
+        || has_word_token(&combined, "tap")
+        || has_word_token(&combined, "meta")
+        || has_word_token(&combined, "wsl")
+    {
+        return true;
+    }
+    const VIRTUAL_SUBSTRINGS: &[&str] = &[
+        "clash",
+        "mihomo",
+        "sing-box",
+        "nekobox",
+        "v2ray",
+        "xray",
+        "wintun",
+        "wireguard",
+        "tailscale",
+        "zerotier",
+        "starvpn",
+        "openvpn",
+        "anyconnect",
+        "fortinet",
+        "vpn",
+        "tunnel",
+        "tap-windows",
+        "vethernet",
+        "hyper-v",
+        "vmware",
+        "virtualbox",
+        "vbox",
+        "virtual adapter",
+        "virtual ethernet",
+        "virtual network",
+        "docker",
+        "loopback",
+        "radmin",
+        "hamachi",
+        "npcap",
+        "bluetooth",
+    ];
+    VIRTUAL_SUBSTRINGS.iter().any(|kw| combined.contains(kw))
+}
+
+unsafe fn pwstr_to_string(ptr: PWSTR) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let len = (0..).find(|&i| unsafe { *ptr.add(i) } == 0).unwrap_or(0);
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+/// Enumerates active physical LAN IPv4 `(IpAddr, if_index)` publication targets so a wildcard
+/// listener (`[::]:48989` / `0.0.0.0:48989`) registers directly on real LAN NICs instead of
+/// timing out inside Windows `DnsServiceRegister(InterfaceIndex=0)` across TUN/VPN/WSL virtual NICs.
+fn enumerate_physical_lan_targets() -> Vec<(IpAddr, u32)> {
+    physical_lan_targets(false, |_, _| true).into_iter().take(4).collect()
+}
+
+/// UPnP needs a gateway and must skip non-source aliases *before* deduplication.
+pub(crate) fn physical_lan_targets(
+    require_gateway: bool,
+    eligible: impl Fn(Ipv4Addr, u32) -> bool,
+) -> Vec<(IpAddr, u32)> {
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS
+        | GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size: u32 = 32 * 1024;
+    let mut buffer: Vec<u8> = vec![0u8; size as usize];
+    loop {
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                flags,
+                ptr::null(),
+                buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut size,
+            )
+        };
+        if rc == ERROR_BUFFER_OVERFLOW {
+            if size > 2 * 1024 * 1024 {
+                return Vec::new();
+            }
+            buffer.resize(size as usize, 0);
+            continue;
+        }
+        if rc != ERROR_SUCCESS {
+            return Vec::new();
+        }
+        break;
+    }
+
+    #[derive(Clone)]
+    struct Candidate {
+        ip: Ipv4Addr,
+        if_index: u32,
+        has_gateway: bool,
+        rfc1918: bool,
+    }
+
+    let mut candidates = Vec::new();
+    let mut cur = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !cur.is_null() {
+        let adapter = unsafe { &*cur };
+        if adapter.OperStatus == IfOperStatusUp {
+            let if_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
+            if if_index != 0 {
+                let friendly = unsafe { pwstr_to_string(adapter.FriendlyName) };
+                let desc = unsafe { pwstr_to_string(adapter.Description) };
+                let has_gateway = !adapter.FirstGatewayAddress.is_null();
+                let mut unicast = adapter.FirstUnicastAddress;
+                while !unicast.is_null() {
+                    let ua = unsafe { &*unicast };
+                    let sa = ua.Address.lpSockaddr;
+                    if !sa.is_null() && unsafe { (*sa).sa_family } == AF_INET {
+                        let sin = unsafe { &*sa.cast::<SOCKADDR_IN>() };
+                        let ipv4 = Ipv4Addr::from(unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes());
+                        if (!require_gateway || has_gateway)
+                            && eligible(ipv4, if_index)
+                            && !is_virtual_or_vpn_adapter(adapter.IfType, &friendly, &desc, ipv4)
+                            && !candidates.iter().any(|c: &Candidate| c.if_index == if_index)
+                        {
+                            candidates.push(Candidate {
+                                ip: ipv4,
+                                if_index,
+                                has_gateway,
+                                rfc1918: is_rfc1918_ipv4(ipv4),
+                            });
+                            break;
+                        }
+                    }
+                    unicast = ua.Next;
+                }
+            }
+        }
+        cur = adapter.Next;
+    }
+
+    candidates.sort_by_key(|c| (!c.has_gateway, !c.rfc1918, c.if_index));
+    candidates
+        .into_iter()
+        .map(|c| (IpAddr::V4(c.ip), c.if_index))
+        .collect()
+}
+
+fn publication_targets(addr: SocketAddr) -> io::Result<Vec<(Option<IpAddr>, u32)>> {
+    if !socket_ip(addr).is_unspecified() {
+        return Ok(vec![publication_address(addr)?]);
+    }
+    let physical = enumerate_physical_lan_targets();
+    if physical.is_empty() {
+        Ok(vec![publication_address(addr)?])
+    } else {
+        Ok(physical
+            .into_iter()
+            .map(|(ip, idx)| (Some(ip), idx))
+            .collect())
     }
 }
 
@@ -330,6 +531,7 @@ fn submit(api: Api, mut input: Input, index: u32) -> io::Result<Pending> {
     })
 }
 
+#[cfg(test)]
 fn wait_registration(
     api: Api,
     pending: Pending,
@@ -385,6 +587,72 @@ fn remove(api: Api, instance: Registered, index: u32) -> io::Result<()> {
     Ok(())
 }
 
+fn wait_registrations(
+    api: Api,
+    mut pendings: Vec<(Pending, u32)>,
+    stop: &mpsc::Receiver<()>,
+) -> io::Result<Vec<(Registered, u32)>> {
+    let deadline = Instant::now() + REGISTRATION_TIMEOUT;
+    let mut registered = Vec::with_capacity(pendings.len());
+    let mut last_err: Option<io::Error> = None;
+
+    while !pendings.is_empty() {
+        let mut idx = 0;
+        while idx < pendings.len() {
+            match pendings[idx].0.completion.try_recv() {
+                Ok(completion) => {
+                    let (_, if_index) = pendings.swap_remove(idx);
+                    if completion.status != 0 {
+                        last_err = Some(io::Error::from_raw_os_error(completion.status as i32));
+                    } else if let Some(inst) = completion.instance {
+                        registered.push((inst, if_index));
+                    } else {
+                        last_err = Some(io::Error::other("DNS-SD returned no registered instance"));
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    pendings.swap_remove(idx);
+                    last_err = Some(io::Error::other(
+                        "DNS-SD registration completion was disconnected",
+                    ));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    idx += 1;
+                }
+            }
+        }
+        if pendings.is_empty() {
+            break;
+        }
+        let stopping = !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty));
+        if stopping || Instant::now() >= deadline {
+            for (pending, _) in pendings {
+                unsafe { (api.cancel)(pending.request.cancel.get()) };
+            }
+            if stopping {
+                for (inst, if_index) in registered {
+                    let _ = remove(api, inst, if_index);
+                }
+                return Ok(Vec::new());
+            }
+            if registered.is_empty() {
+                return Err(last_err.unwrap_or_else(|| {
+                    io::Error::new(io::ErrorKind::TimedOut, "DNS-SD registration timed out")
+                }));
+            }
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    if registered.is_empty() {
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+    }
+    Ok(registered)
+}
+
 pub struct Publisher {
     stop: mpsc::Sender<()>,
     done: mpsc::Receiver<()>,
@@ -406,13 +674,37 @@ impl Publisher {
             .spawn(move || {
                 let result = (|| -> io::Result<()> {
                     let api = system_api()?;
-                    let (ip, index) = publication_address(local)?;
-                    let description =
-                        Description::new(&name, &machine_dns_name(), local.port(), ip);
-                    let pending = submit(api, Input::New(description), index)?;
-                    if let Some(instance) = wait_registration(api, pending, &stopped)? {
+                    let hostname = machine_dns_name();
+                    let targets = publication_targets(local)?;
+                    let mut pendings = Vec::with_capacity(targets.len());
+                    let mut submit_err: Option<io::Error> = None;
+                    for (ip, index) in targets {
+                        let description = Description::new(&name, &hostname, local.port(), ip);
+                        match submit(api, Input::New(description), index) {
+                            Ok(pending) => pendings.push((pending, index)),
+                            Err(err) => submit_err = Some(err),
+                        }
+                    }
+                    if pendings.is_empty() {
+                        return Err(submit_err.unwrap_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::AddrNotAvailable,
+                                "no eligible mDNS interface",
+                            )
+                        }));
+                    }
+                    let instances = wait_registrations(api, pendings, &stopped)?;
+                    if !instances.is_empty() {
                         let _ = stopped.recv();
-                        remove(api, instance, index)?;
+                        let mut dereg_err: Option<io::Error> = None;
+                        for (instance, index) in instances {
+                            if let Err(err) = remove(api, instance, index) {
+                                dereg_err.get_or_insert(err);
+                            }
+                        }
+                        if let Some(err) = dereg_err {
+                            return Err(err);
+                        }
                     }
                     Ok(())
                 })();

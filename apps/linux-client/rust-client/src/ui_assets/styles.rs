@@ -953,6 +953,9 @@ select.pl-select {
 }
 
 .pl-modal-card {
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+  box-sizing: border-box;
   width: min(458px, 94vw);
   border-radius: 21px;
   padding: 23px 25px;

@@ -44,6 +44,20 @@ pub(crate) fn valid_uid(uid: &str) -> bool {
         && !uid.chars().any(char::is_control)
 }
 
+pub(crate) fn preferred_virtual_device(helper: &Path) -> io::Result<Option<(String, String)>> {
+    let bytes = probe(helper, &["--list"], DEVICE_LIST_LIMIT, HELPER_STARTUP)?;
+    let devices: Vec<Device> = serde_json::from_slice(&bytes)
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid microphone inventory"))?;
+    let preferred = devices.iter()
+        .filter(|d| valid_uid(&d.id) && valid_name(&d.name))
+        .min_by_key(|d| d.id != "BlackHole2ch_UID");
+    let Some(device) = preferred else { return Ok(None) };
+    if devices.iter().filter(|d| d.id == device.id).count() != 1 {
+        return Err(io::Error::new(ErrorKind::InvalidData, "ambiguous microphone"));
+    }
+    Ok(Some((device.id.clone(), device.name.clone())))
+}
+
 pub(crate) fn device(helper: &Path, uid: &str) -> io::Result<Option<String>> {
     if !valid_uid(uid) {
         return Ok(None);

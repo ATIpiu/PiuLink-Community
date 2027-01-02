@@ -150,6 +150,11 @@ def build_via_dpkg_deb(bin_dir: Path, out_dir: Path, version: str, arch: str, li
 
         write_text(root / "usr/share/applications/piulink.desktop", DESKTOP)
         write_text(root / "usr/lib/systemd/user/piulink-host.service", SYSTEMD_UNIT)
+        write_text(root / "usr/lib/modules-load.d/piulink-uinput.conf", "uinput\n")
+        write_text(
+            root / "usr/lib/udev/rules.d/60-piulink-uinput.rules",
+            'KERNEL=="uinput", SUBSYSTEM=="misc", MODE="0660", GROUP="input", TAG+="uaccess", OPTIONS+="static_node=uinput"\n',
+        )
         write_text(root / "usr/share/piulink-suite/version", version + "\n")
 
         icon_src = ROOT / "assets/brand/exports/google-play/piulink-google-play-512.png"
@@ -200,9 +205,10 @@ def build_via_dpkg_deb(bin_dir: Path, out_dir: Path, version: str, arch: str, li
             postinst,
             "#!/bin/sh\nset -e\n"
             "if [ \"$1\" = \"configure\" ]; then\n"
+            "  if [ ! -c /dev/uinput ] && command -v modprobe >/dev/null 2>&1; then modprobe uinput || true; fi\n"
             "  if command -v udevadm >/dev/null 2>&1; then\n"
             "    udevadm control --reload-rules >/dev/null 2>&1 || true\n"
-            "    udevadm trigger /dev/uinput >/dev/null 2>&1 || true\n"
+            "    udevadm trigger --subsystem-match=misc --sysname-match=uinput >/dev/null 2>&1 || true\n"
             "  fi\n"
             "  if command -v setcap >/dev/null 2>&1 && [ -x /usr/bin/piulink-stream-host ]; then\n"
             "    setcap cap_sys_admin+p /usr/bin/piulink-stream-host >/dev/null 2>&1 || true\n"
@@ -216,17 +222,8 @@ def build_via_dpkg_deb(bin_dir: Path, out_dir: Path, version: str, arch: str, li
             "  clean_user() {\n"
             "    u=\"$1\"; uid=\"$2\"; home=\"$3\"\n"
             "    [ -n \"$u\" ] && [ -n \"$home\" ] && [ -d \"$home\" ] || return 0\n"
-            "    link=\"$home/.local/bin/piulink-host\"\n"
-            "    if [ -L \"$link\" ] && [ ! -e \"$link\" ]; then rm -f \"$link\" >/dev/null 2>&1 || true; fi\n"
-            "    unit=\"$home/.config/systemd/user/piulink-host.service\"\n"
-            "    if [ -L \"$unit\" ] && [ ! -e \"$unit\" ]; then\n"
-            "      rm -f \"$unit\" >/dev/null 2>&1 || true\n"
-            "    elif [ -f \"$unit\" ]; then\n"
-            "      if grep -qE '^ExecStart=.*piulink-host( |$)' \"$unit\" 2>/dev/null || grep -qE '^ExecStart=.*/\\.local/bin/piulink-linux-host( |$)' \"$unit\" 2>/dev/null; then\n"
-            "        rm -f \"$unit\" >/dev/null 2>&1 || true\n"
-            "      fi\n"
-            "    fi\n"
-            "    if [ -n \"$uid\" ] && [ -d \"/run/user/$uid\" ] && command -v systemctl >/dev/null 2>&1; then\n"
+            + (ROOT / "apps/linux-suite/rust-suite/src/deb-user-cleanup.sh").read_text(encoding="utf-8")
+            + "    if [ -n \"$uid\" ] && [ -d \"/run/user/$uid\" ] && command -v systemctl >/dev/null 2>&1; then\n"
             "      if [ \"$(id -u)\" -eq 0 ] && command -v runuser >/dev/null 2>&1; then\n"
             "        runuser -u \"$u\" -- env XDG_RUNTIME_DIR=\"/run/user/$uid\" DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/$uid/bus\" systemctl --user daemon-reload >/dev/null 2>&1 || true\n"
             "        runuser -u \"$u\" -- env XDG_RUNTIME_DIR=\"/run/user/$uid\" DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/$uid/bus\" systemctl --user try-restart piulink-host.service >/dev/null 2>&1 || true\n"

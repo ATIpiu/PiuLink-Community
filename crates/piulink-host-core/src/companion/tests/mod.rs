@@ -332,14 +332,7 @@ fn approved_once_peer_in_state_json_requires_live_ephemeral_grant() {
         )))
         .with_paired_state_path(state_path)
         .with_tls_identity(&host_id);
-    ctx_with_grant
-        .authorized_peers
-        .lock()
-        .unwrap()
-        .insert(
-            client_id.fingerprint_sha256_upper.to_ascii_uppercase(),
-            std::time::Instant::now(),
-        );
+    ctx_with_grant.authorize_peer(&client_id.fingerprint_sha256_upper);
     let mut server_with_grant = DisplayCompanionServer::start_with_context(
         "127.0.0.1:0".parse().unwrap(),
         ctx_with_grant,
@@ -1013,6 +1006,206 @@ fn companion_hot_reloads_stream_host_cert_when_created_after_startup() {
         stream_cert.spki_fingerprint_sha256_upper
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn password_rotation_and_trust_revocation_immediately_invalidate_companion_grants_and_state_json() {
+    let dir = std::env::temp_dir().join(format!(
+        "piulink-comp-revoke-epochs-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let host_id = HostTlsIdentity::load_or_create(&dir).unwrap();
+    let guest_client = HostTlsIdentity::generate().unwrap();
+    let trusted_client = HostTlsIdentity::generate().unwrap();
+
+    let auth_path = dir.join("device-access.json");
+    let state_path = dir.join("state.json");
+    let mut auth = DeviceAccessAuthority::open(auth_path).unwrap();
+    auth.set_password_local("InitialPass123!").unwrap();
+    auth.register_device(&guest_client.fingerprint_sha256_upper, "Temp Guest", false)
+        .unwrap();
+    auth.register_device(&trusted_client.fingerprint_sha256_upper, "Trusted PC", true)
+        .unwrap();
+
+    let write_both_to_state_json = || {
+        let state_json = serde_json::json!({
+            "root": {
+                "named_devices": [
+                    { "name": "Temp Guest", "cert": guest_client.cert_pem },
+                    { "name": "Trusted PC", "cert": trusted_client.cert_pem }
+                ]
+            }
+        });
+        std::fs::write(&state_path, serde_json::to_string(&state_json).unwrap()).unwrap();
+    };
+    write_both_to_state_json();
+
+    let shared_auth = Arc::new(Mutex::new(auth));
+    let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+        .with_identity_dir(&dir)
+        .with_authority(shared_auth.clone())
+        .with_paired_state_path(state_path.clone())
+        .with_tls_identity(&host_id)
+        .with_clipboard_reader(|| Ok(ClipboardReadOutcome::Text(Some("SECRET_TOKEN".into()))))
+        .with_terminal_handler(|_req, stream| {
+            super::http::write_json_response(stream, 200, &serde_json::json!({"ok": true}))
+        });
+    ctx.authorize_peer(&guest_client.fingerprint_sha256_upper);
+    ctx.authorize_peer(&trusted_client.fingerprint_sha256_upper);
+
+    let mut srv =
+        DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx.clone())
+            .unwrap();
+    let addr = srv.local_addr();
+
+    // 1. Ephemeral guest (trusted=false) has valid grant for /v1/displays,
+    //    but MUST be rejected with 403 permanent_trust_required on /v1/terminal* and /v1/transfer/roots,
+    //    and POST /v1/transfer/list with JSON body must drain cleanly and return 403 JSON (no EOF/RST).
+    let (st_disp, _) = send_mtls_http(addr, &guest_client, "GET", "/v1/displays", None);
+    assert_eq!(st_disp, 200);
+
+    let (st_term, j_term) = send_mtls_http(
+        addr,
+        &guest_client,
+        "POST",
+        "/v1/terminal/sessions",
+        Some(&serde_json::json!({"shell": "cmd", "openLocalWindow": false})),
+    );
+    assert_eq!(st_term, 403, "{j_term}");
+    assert_eq!(j_term["error"], "permanent_trust_required");
+
+    let (st_roots, j_roots) =
+        send_mtls_http(addr, &guest_client, "GET", "/v1/transfer/roots", None);
+    assert_eq!(st_roots, 403, "{j_roots}");
+    assert_eq!(j_roots["error"], "permanent_trust_required");
+
+    let (st_list, j_list) = send_mtls_http(
+        addr,
+        &guest_client,
+        "POST",
+        "/v1/transfer/list",
+        Some(&serde_json::json!({"path": dir.to_string_lossy()})),
+    );
+    assert_eq!(st_list, 403, "POST /v1/transfer/list must return clean 403 JSON: {j_list}");
+    assert_eq!(j_list["error"], "permanent_trust_required");
+
+    let (st_term_tr, _) = send_mtls_http(addr, &trusted_client, "GET", "/v1/terminal/sessions", None);
+    assert_eq!(st_term_tr, 200);
+    let (st_roots_tr, _) = send_mtls_http(addr, &trusted_client, "GET", "/v1/transfer/roots", None);
+    assert_eq!(st_roots_tr, 200);
+
+    // 2. Rotating temp password immediately invalidates guest_client's 2h memory grant AND prunes guest from state.json,
+    //    while keeping permanently trusted_client intact.
+    shared_auth.lock().unwrap().rotate_temp_password();
+    let (st_after_temp, j_after_temp) =
+        send_mtls_http(addr, &guest_client, "GET", "/v1/displays", None);
+    assert_eq!(st_after_temp, 403, "{j_after_temp}");
+    assert_eq!(j_after_temp["error"], "paired_tls_required");
+    assert!(!ctx.is_paired_in_state_json(&guest_client.fingerprint_sha256_upper));
+    assert!(ctx.is_paired_in_state_json(&trusted_client.fingerprint_sha256_upper));
+    let (st_tr_still_ok, _) = send_mtls_http(addr, &trusted_client, "GET", "/v1/displays", None);
+    assert_eq!(st_tr_still_ok, 200);
+
+    // 3. Re-grant guest, then revokeDeviceTrust on trusted_client -> trusted_client loses trust,
+    //    its 2h memory grant is invalidated via peer_revocation_epoch, and its cert is pruned from state.json!
+    write_both_to_state_json();
+    ctx.authorize_peer(&guest_client.fingerprint_sha256_upper);
+    shared_auth
+        .lock()
+        .unwrap()
+        .trust_device(&trusted_client.fingerprint_sha256_upper, false)
+        .unwrap();
+    let (st_revoked_disp, j_revoked_disp) =
+        send_mtls_http(addr, &trusted_client, "GET", "/v1/displays", None);
+    assert_eq!(st_revoked_disp, 403, "{j_revoked_disp}");
+    assert_eq!(j_revoked_disp["error"], "paired_tls_required");
+    let (st_revoked_term, j_revoked_term) =
+        send_mtls_http(addr, &trusted_client, "POST", "/v1/terminal/sessions", None);
+    assert_eq!(st_revoked_term, 403, "{j_revoked_term}");
+    assert!(!ctx.is_paired_in_state_json(&trusted_client.fingerprint_sha256_upper));
+
+    // 4. Changing host password immediately invalidates guest_client's re-issued 2h grant too.
+    shared_auth
+        .lock()
+        .unwrap()
+        .set_password_local("BrandNewPass999!")
+        .unwrap();
+    let (st_after_pwd, j_after_pwd) =
+        send_mtls_http(addr, &guest_client, "GET", "/v1/displays/clipboard", None);
+    assert_eq!(st_after_pwd, 403, "{j_after_pwd}");
+    assert_eq!(j_after_pwd["error"], "paired_tls_required");
+
+    srv.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn loopback_plaintext_display_marker_is_rejected() {
+    let (dir, _, _, mut server) = start_paired_test_server();
+    let mut tcp = TcpStream::connect(server.local_addr()).unwrap();
+    tcp.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+    tcp.write_all(&[0x03]).unwrap();
+    match tcp.read(&mut [0u8; 4]) {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("expected plaintext request rejection: {other:?}"),
+    }
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn paired_mtls_marker_0x03_returns_framed_display_inventory() {
+    let (dir, client_id, host_fp, mut server) = start_paired_test_server();
+    let mut cert_reader = std::io::Cursor::new(client_id.cert_pem.as_bytes());
+    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    let mut key_reader = std::io::Cursor::new(client_id.key_pem.as_bytes());
+    let key = rustls_pemfile::private_key(&mut key_reader).unwrap().unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client_cfg = Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
+            .with_client_auth_cert(certs, key)
+            .unwrap(),
+    );
+    let server_name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+    let fingerprint_conn = rustls::ClientConnection::new(client_cfg.clone(), server_name.clone()).unwrap();
+    let fingerprint_tcp = TcpStream::connect(server.local_addr()).unwrap();
+    fingerprint_tcp.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    let mut probe = rustls::StreamOwned::new(fingerprint_conn, fingerprint_tcp);
+    probe.write_all(&[0x02]).unwrap();
+    probe.flush().unwrap();
+    let mut fingerprint = [0; 64];
+    probe.read_exact(&mut fingerprint).unwrap();
+    assert_eq!(fingerprint.as_slice(), host_fp.as_bytes());
+    drop(probe);
+
+    let conn = rustls::ClientConnection::new(client_cfg, server_name).unwrap();
+    let tcp = TcpStream::connect(server.local_addr()).unwrap();
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+
+    tls.write_all(&[0x03]).unwrap();
+    tls.flush().unwrap();
+
+    let mut len_buf = [0u8; 4];
+    tls.read_exact(&mut len_buf).unwrap();
+    let len = u32::from_be_bytes(len_buf) as usize;
+    assert!(len > 16 && len < 256 * 1024, "unexpected framed len: {len}");
+    let mut json_buf = vec![0u8; len];
+    tls.read_exact(&mut json_buf).unwrap();
+    let inv: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+    assert_eq!(inv["hostFingerprint"], host_fp);
+    assert!(inv["displays"].as_array().is_some_and(|a| !a.is_empty()));
+
+    server.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -76,7 +76,7 @@ struct OfficialTurnRequest<'a> {
 #[derive(Serialize)]
 struct OfficialTurnMsg<'a> {
     role: &'a str,
-    text: &'a str,
+    text: String,
 }
 
 /// 调用用户选择的后端（本机 CLI / 本机 OpenAI 服务 / 官方无状态兜底）执行一轮诊断。
@@ -348,7 +348,12 @@ fn invoke_official_fallback(
         host_installed: context.host_installed,
         host_ready: context.host_ready,
         host_status_summary: sanitize_and_truncate_output(&context.host_status_summary, 400),
-        selected_device_name: context.selected_device_name.clone(),
+        // Real device labels may themselves contain names, addresses or invitation codes.
+        selected_device_name: if context.selected_device_name.is_empty() {
+            String::new()
+        } else {
+            "已选设备".to_string()
+        },
         recent_error: sanitize_and_truncate_output(&context.recent_error, 400),
         active_stream_count: context.active_stream_count,
         recent_logs_excerpt: sanitize_and_truncate_output(&context.recent_logs_excerpt, 1500),
@@ -373,7 +378,7 @@ fn invoke_official_fallback(
                     AssistRole::Assistant => "assistant",
                     AssistRole::CommandOutput => "command_output",
                 },
-                text: &m.text,
+                text: sanitize_and_truncate_output(&m.text, 8192),
             })
             .collect(),
     };

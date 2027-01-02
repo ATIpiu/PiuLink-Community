@@ -439,14 +439,20 @@ pub(super) fn parse_local_hint(hint: &str) -> Option<bool> {
     local.then_some(explicit_port)
 }
 
+fn split_access_invite(link: &str) -> Result<(&str, &str), String> {
+    let invalid = || "invalid Host invitation".to_owned();
+    let (page, fragment) = link.split_once('#').ok_or_else(invalid)?;
+    // Sharing apps append tracking parameters to the page, before the secret.
+    // Do not pass those parameters along to the rendezvous service.
+    let page = page.split_once('?').map_or(page, |(path, _)| path);
+    let prefix = page.strip_suffix('/').unwrap_or(page)
+        .strip_suffix("join").filter(|p| p.ends_with('/')).ok_or_else(invalid)?;
+    service_base(prefix, false).map_err(|_| invalid())?;
+    Ok((prefix, fragment))
+}
+
 pub fn parse_access_invite(link: &str) -> Result<AccessInvite, String> {
-    let (prefix, fragment) = link
-        .split_once("join#")
-        .ok_or_else(|| "invalid Host invitation".to_string())?;
-    if prefix.is_empty() {
-        return Err("invalid Host invitation".into());
-    }
-    service_base(prefix, false).map_err(|_| "invalid Host invitation".to_string())?;
+    let (_, fragment) = split_access_invite(link)?;
     let parts: Vec<&str> = fragment.splitn(5, '.').collect();
     if parts.len() != 2 && parts.len() != 5 {
         return Err("invalid invitation format".into());
@@ -714,10 +720,8 @@ pub fn start_invite(
     key_pem: &[u8],
     pinned_der: &[u8],
 ) -> Result<TunnelSession, String> {
-    let (prefix, fragment) = link
-        .split_once("join#")
-        .ok_or_else(|| "invalid PiuLink invitation".to_string())?;
-    let base = service_base(prefix, false).map_err(|_| "invalid PiuLink invitation".to_string())?;
+    let (prefix, fragment) = split_access_invite(link)?;
+    let base = prefix.to_owned();
     let details = parse_access_invite(link).map_err(|_| "invalid PiuLink invitation".to_string())?;
     if details.lan_only {
         return Err("This invitation is for a direct local connection only".into());
@@ -917,8 +921,9 @@ pub fn start_invite(
             reverse_file_transfer: false,
             allow_ephemeral_port_fallback: true,
             default_gateway_v4: None,
-            transport_mode: crate::TransportPreference::Auto,
-            tcp_relay_addr: None,
+            transport_mode: crate::env_transport_preference()
+                .unwrap_or(crate::TransportPreference::Auto),
+            tcp_relay_addr: crate::env_tcp_relay_addr(),
         },
         true,
         0,
@@ -1157,6 +1162,28 @@ mod tests {
     fn anchored_unix_secs_prefers_server_clock() {
         let now = anchored_unix_secs(Some((1_797_611_862, Instant::now()))).unwrap();
         assert!((1_797_611_862..=1_797_611_865).contains(&now));
+    }
+
+    #[test]
+    fn custom_invite_keeps_its_prefix_and_drops_only_page_tracking() {
+        let fragment = format!("{}.12345678-1234-1234-1234-123456789abc", "a".repeat(64));
+        for mount in ["/", "/piulink/", "/team/piu/", "/x/y/z/"] {
+            let base = format!("https://relay.example.org{mount}");
+            for page in ["join", "join/", "join?im=1", "join/?im=1"] {
+                let link = format!("{base}{page}#{fragment}");
+                assert_eq!(super::split_access_invite(&link).unwrap(), (base.as_str(), fragment.as_str()));
+                assert!(super::parse_access_invite(&link).is_ok());
+                assert_eq!(super::candidate_bases(&base), vec![base.clone()]);
+            }
+        }
+        for bad in [
+            "http://relay.example.org/team/join", "https://user@relay.example.org/team/join",
+            "https://relay.example.org/a//join", "https://relay.example.org/a/../join",
+            "https://relay.example.org/a/%2e%2e/join", "https://relay.example.org/notjoin",
+            "https://relay.example.org/team/join//", "https://relay.example.org/team/?foo=join",
+        ] {
+            assert!(super::parse_access_invite(&format!("{bad}#{fragment}")).is_err(), "{bad}");
+        }
     }
 
     #[test]

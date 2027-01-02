@@ -489,6 +489,7 @@ fn stream_settings_to_json(effective: &StreamSettingsState) -> Value {
         "gamepadDeadzonePercent": effective.gamepad_deadzone_percent,
         "displayScalePercent": effective.display_scale_percent,
         "shareClipboard": effective.share_clipboard,
+        "macClipboard": effective.mac_clipboard,
         "clipboardPrivacyFilter": effective.clipboard_privacy_filter,
         "virtualFileDrag": effective.virtual_file_drag,
         "privacyScreen": effective.privacy_screen,
@@ -1039,6 +1040,9 @@ fn apply_stream_settings_json(stream: &mut StreamSettingsState, ss: &Map<String,
     if let Some(v) = ss.get("autoMicrophoneOnDemand").and_then(Value::as_bool) {
         stream.auto_microphone_on_demand = v;
     }
+    if let Some(v) = ss.get("macClipboard").and_then(Value::as_bool) {
+        stream.mac_clipboard = v;
+    }
     if let Some(v) = ss.get("clipboardPrivacyFilter").and_then(Value::as_bool) {
         stream.clipboard_privacy_filter = v;
     }
@@ -1107,6 +1111,19 @@ pub(crate) fn save_device_pin(device_id: &str, pin: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clipboard_opt_out_round_trips_and_system_keys_default_to_always() {
+        let mut stream = super::StreamSettingsState::default();
+        assert_eq!(stream.capture_system_keys, "always");
+        stream.mac_clipboard = false;
+        stream.share_clipboard = true;
+        let saved = super::stream_settings_to_json(&stream);
+        let mut fresh = super::StreamSettingsState::default();
+        super::apply_stream_settings_json(&mut fresh, saved.as_object().unwrap());
+        assert!(!fresh.mac_clipboard);
+        assert!(fresh.share_clipboard);
+    }
+
     use super::*;
 
     fn sample_device(id: &str, host_name: &str, address: &str, paired: bool) -> DeviceEntry {

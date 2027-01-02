@@ -62,11 +62,15 @@ impl Devices {
     }
 
     pub(super) fn roles(&self) -> Result<[String; 3]> {
-        Ok([
-            self.role(eConsole)?,
-            self.role(eMultimedia)?,
-            self.role(eCommunications)?,
-        ])
+        let console = self.role(eConsole)?;
+        let optional = |role| match self.role(role) {
+            Ok(id) => Ok(id),
+            // Windows can omit a secondary role (E_NOTFOUND). Keep other errors visible.
+            Err(err) if err.downcast_ref::<windows::core::Error>()
+                .is_some_and(|e| e.code().0 as u32 == 0x80070490) => Ok(console.clone()),
+            Err(err) => Err(err),
+        };
+        Ok([console.clone(), optional(eMultimedia)?, optional(eCommunications)?])
     }
 
     pub(super) fn endpoints(&self) -> Result<Vec<[String; 4]>> {
@@ -129,6 +133,13 @@ impl std::fmt::Display for SilentOutputUnavailable {
 }
 impl std::error::Error for SilentOutputUnavailable {}
 
+fn virtual_input<'a>(devices: &'a [[String; 4]], label: &str) -> Option<&'a str> {
+    devices.iter().find(|device| device[1..].iter().any(|field| {
+        let base = field.split_once(" (").map_or(field.as_str(), |(base, _)| base);
+        base.trim().eq_ignore_ascii_case(label)
+    })).map(|d| d[0].as_str())
+}
+
 pub(super) fn virtual_endpoint<'a>(sinks: &AudioSinks, devices: &'a [[String; 4]]) -> Option<&'a str> {
     match sinks.virtual_sink.as_deref() {
         Some(name) => match virtual_sink_id(name) {
@@ -139,8 +150,8 @@ pub(super) fn virtual_endpoint<'a>(sinks: &AudioSinks, devices: &'a [[String; 4]
             .or_else(|| matched(devices, "PiuLink Virtual Speakers", true))
             .or_else(|| matched(devices, "PiuLinkSpeaker", true))
             .or_else(|| matched(devices, "Steam Streaming Speakers", true))
-            .or_else(|| matched(devices, "CABLE Input", true))
-            .or_else(|| matched(devices, "VoiceMeeter Input", true)),
+            .or_else(|| virtual_input(devices, "CABLE Input"))
+            .or_else(|| virtual_input(devices, "VoiceMeeter Input")),
     }
 }
 
@@ -222,6 +233,17 @@ mod virtual_sink_tests {
     use super::*;
     use super::super::{AudioRouteCoordinator, FormatChange, Pending, Route};
     use std::{fs, sync::Arc};
+
+    #[test]
+    fn recognizes_endpoint_label_without_matching_arbitrary_speakers() {
+        for label in ["CABLE Input (VB-Audio Virtual Cable)", "Voicemeeter Input (VB-Audio)"] {
+            let devices = [
+                ["speakers", "Main Speakers", "Speakers", "CABLE Input Backup"].map(str::to_owned),
+                ["virtual", label, "Input", "VB-Audio"].map(str::to_owned),
+            ];
+            assert_eq!(virtual_endpoint(&AudioSinks::default(), &devices), Some("virtual"));
+        }
+    }
 
     #[test]
     fn extracts_supported_virtual_sink_profiles_and_preserves_endpoint_id() {

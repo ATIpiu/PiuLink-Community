@@ -1114,6 +1114,7 @@ pub(crate) fn default_ipv4_gateway() -> Option<Ipv4Addr> {
             | GAA_FLAG_SKIP_MULTICAST
             | GAA_FLAG_SKIP_DNS_SERVER;
         let buf = adapter_buffer(AF_INET as u32, flags)?;
+        let mut best: Option<((bool, u32), Ipv4Addr)> = None;
         let mut adapter = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
         while !adapter.is_null() {
             let entry = unsafe { &*adapter };
@@ -1141,7 +1142,10 @@ pub(crate) fn default_ipv4_gateway() -> Option<Ipv4Addr> {
                                 unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes(),
                             );
                             if !ip.is_unspecified() && !ip.is_loopback() {
-                                return Some(ip);
+                                let rank = (windows_description_is_vm_virtual(&desc), entry.Ipv4Metric);
+                                if best.is_none_or(|(old, _)| rank < old) {
+                                    best = Some((rank, ip));
+                                }
                             }
                         }
                         gw = g.Next;
@@ -1150,7 +1154,7 @@ pub(crate) fn default_ipv4_gateway() -> Option<Ipv4Addr> {
             }
             adapter = entry.Next;
         }
-        None
+        best.map(|(_, ip)| ip)
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {

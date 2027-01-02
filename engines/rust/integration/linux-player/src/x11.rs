@@ -14,6 +14,7 @@ use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
 use std::ptr::{null, null_mut};
 
 pub const X11_CANDIDATES: &[&str] = &["libX11.so.6", "libX11.so"];
+pub const XFIXES_CANDIDATES: &[&str] = &["libXfixes.so.3", "libXfixes.so"];
 
 const Z_PIXMAP: c_int = 2;
 const KEY_PRESS: c_int = 2;
@@ -23,6 +24,7 @@ const BUTTON_RELEASE: c_int = 5;
 const MOTION_NOTIFY: c_int = 6;
 const FOCUS_IN: c_int = 9;
 const FOCUS_OUT: c_int = 10;
+const MAP_NOTIFY: c_int = 19;
 const CONFIGURE_NOTIFY: c_int = 22;
 const SELECTION_NOTIFY: c_int = 31;
 const CLIENT_MESSAGE: c_int = 33;
@@ -318,6 +320,12 @@ type FnXDefineCursor = unsafe extern "C" fn(*mut c_void, c_ulong, c_ulong) -> c_
 type FnXUndefineCursor = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
 type FnXFreeCursor = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
 type FnXFreePixmap = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+type FnXChangeActivePointerGrab =
+    unsafe extern "C" fn(*mut c_void, c_uint, c_ulong, c_ulong) -> c_int;
+type FnXFixesQueryExtension =
+    unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_int;
+type FnXFixesHideCursor = unsafe extern "C" fn(*mut c_void, c_ulong);
+type FnXFixesShowCursor = unsafe extern "C" fn(*mut c_void, c_ulong);
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -330,6 +338,7 @@ pub struct X11ProbeReport {
 
 struct X11Api {
     _lib: DynLib,
+    _xfixes_lib: Option<DynLib>,
     x_open_display: FnXOpenDisplay,
     x_close_display: FnXCloseDisplay,
     x_default_screen: FnXDefaultScreen,
@@ -370,12 +379,26 @@ struct X11Api {
     x_undefine_cursor: Option<FnXUndefineCursor>,
     x_free_cursor: Option<FnXFreeCursor>,
     x_free_pixmap: Option<FnXFreePixmap>,
+    x_change_active_pointer_grab: Option<FnXChangeActivePointerGrab>,
+    xfixes_query_extension: Option<FnXFixesQueryExtension>,
+    xfixes_hide_cursor: Option<FnXFixesHideCursor>,
+    xfixes_show_cursor: Option<FnXFixesShowCursor>,
 }
 
 impl X11Api {
     fn load() -> Result<Self, String> {
         let lib = DynLib::open_first(X11_CANDIDATES)?;
+        let xfixes_lib = DynLib::open_first(XFIXES_CANDIDATES).ok();
         unsafe {
+            let xfixes_query_extension = xfixes_lib
+                .as_ref()
+                .and_then(|xf| xf.symbol("XFixesQueryExtension").ok());
+            let xfixes_hide_cursor = xfixes_lib
+                .as_ref()
+                .and_then(|xf| xf.symbol("XFixesHideCursor").ok());
+            let xfixes_show_cursor = xfixes_lib
+                .as_ref()
+                .and_then(|xf| xf.symbol("XFixesShowCursor").ok());
             Ok(Self {
                 x_open_display: lib.symbol("XOpenDisplay")?,
                 x_close_display: lib.symbol("XCloseDisplay")?,
@@ -417,7 +440,12 @@ impl X11Api {
                 x_undefine_cursor: lib.symbol("XUndefineCursor").ok(),
                 x_free_cursor: lib.symbol("XFreeCursor").ok(),
                 x_free_pixmap: lib.symbol("XFreePixmap").ok(),
+                x_change_active_pointer_grab: lib.symbol("XChangeActivePointerGrab").ok(),
+                xfixes_query_extension,
+                xfixes_hide_cursor,
+                xfixes_show_cursor,
                 _lib: lib,
+                _xfixes_lib: xfixes_lib,
             })
         }
     }
@@ -551,6 +579,9 @@ pub struct X11Window {
     consumed_hotkey_keycodes: HashSet<u32>,
     cursor_scale_percent: u16,
     custom_cursor: c_ulong,
+    invisible_cursor: c_ulong,
+    xfixes_available: bool,
+    xfixes_cursor_hidden: bool,
 }
 
 impl X11Window {
@@ -658,6 +689,18 @@ impl X11Window {
             (api.x_flush)(display);
         }
 
+        let xfixes_available = if let (Some(query_ext), Some(_), Some(_)) = (
+            api.xfixes_query_extension,
+            api.xfixes_hide_cursor,
+            api.xfixes_show_cursor,
+        ) {
+            let mut ev_base: c_int = 0;
+            let mut err_base: c_int = 0;
+            unsafe { query_ext(display, &mut ev_base, &mut err_base) != 0 }
+        } else {
+            false
+        };
+
         let mut win = Self {
             api,
             display,
@@ -692,9 +735,16 @@ impl X11Window {
             consumed_hotkey_keycodes: HashSet::new(),
             cursor_scale_percent: 100,
             custom_cursor: 0,
+            invisible_cursor: 0,
+            xfixes_available,
+            xfixes_cursor_hidden: false,
         };
+        win.invisible_cursor = win.create_invisible_x11_cursor();
         if fullscreen {
             win.set_fullscreen(true);
+        }
+        if !desktop_mouse_mode {
+            let _ = win.grab_pointer();
         }
         Ok(win)
     }
@@ -808,9 +858,11 @@ impl X11Window {
 
     fn free_custom_cursor(&mut self) {
         if self.custom_cursor != 0 {
-            if let Some(undef) = self.api.x_undefine_cursor {
-                unsafe {
-                    undef(self.display, self.window);
+            if !should_hide_local_cursor(self.pointer_grabbed, self.remote_cursor_locked) {
+                if let Some(undef) = self.api.x_undefine_cursor {
+                    unsafe {
+                        undef(self.display, self.window);
+                    }
                 }
             }
             if let Some(free_cursor) = self.api.x_free_cursor {
@@ -822,9 +874,76 @@ impl X11Window {
         }
     }
 
+    fn free_invisible_cursor(&mut self) {
+        if self.invisible_cursor != 0 {
+            if let Some(free_cursor) = self.api.x_free_cursor {
+                unsafe {
+                    free_cursor(self.display, self.invisible_cursor);
+                }
+            }
+            self.invisible_cursor = 0;
+        }
+    }
+
+    fn ensure_invisible_cursor(&mut self) -> c_ulong {
+        if self.invisible_cursor == 0 {
+            self.invisible_cursor = self.create_invisible_x11_cursor();
+        }
+        self.invisible_cursor
+    }
+
+    fn set_xfixes_cursor_hidden(&mut self, hidden: bool) {
+        if !self.xfixes_available || self.xfixes_cursor_hidden == hidden {
+            return;
+        }
+        if hidden {
+            if let Some(hide_fn) = self.api.xfixes_hide_cursor {
+                unsafe {
+                    hide_fn(self.display, self.window);
+                }
+                self.xfixes_cursor_hidden = true;
+            }
+        } else if let Some(show_fn) = self.api.xfixes_show_cursor {
+            unsafe {
+                show_fn(self.display, self.window);
+            }
+            self.xfixes_cursor_hidden = false;
+        }
+    }
+
     fn sync_scaled_cursor(&mut self) {
-        let local_cursor_visible = !self.pointer_grabbed && !self.remote_cursor_locked;
-        if self.cursor_scale_percent == 100 || !local_cursor_visible {
+        let hide_local = should_hide_local_cursor(self.pointer_grabbed, self.remote_cursor_locked);
+        if hide_local {
+            // Wayland + Xwayland only activates `xwl_pointer_warp_emulator` (`zwp_locked_pointer_v1`
+            // + `zwp_relative_pointer_v1`) when the X11 cursor is hidden (`xwl_seat->x_cursor == NULL`),
+            // i.e. via a 1x1 zero-mask blank Pixmap cursor and/or `XFixesHideCursor`.
+            // Never call `XUndefineCursor` here because it restores the parent/root arrow cursor.
+            let blank = self.ensure_invisible_cursor();
+            if blank != 0 {
+                if let Some(define) = self.api.x_define_cursor {
+                    unsafe {
+                        define(self.display, self.window, blank);
+                    }
+                }
+                if self.pointer_grabbed {
+                    if let Some(change_grab) = self.api.x_change_active_pointer_grab {
+                        let mask = (BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK)
+                            as c_uint;
+                        unsafe {
+                            change_grab(self.display, mask, blank, CURRENT_TIME);
+                        }
+                    }
+                }
+            }
+            self.set_xfixes_cursor_hidden(true);
+            unsafe {
+                (self.api.x_flush)(self.display);
+            }
+            return;
+        }
+
+        self.set_xfixes_cursor_hidden(false);
+        if self.cursor_scale_percent == 100 {
             if let Some(undef) = self.api.x_undefine_cursor {
                 unsafe {
                     undef(self.display, self.window);
@@ -846,20 +965,30 @@ impl X11Window {
         }
     }
 
+    fn create_invisible_x11_cursor(&self) -> c_ulong {
+        let (width, height, source_bits, mask_bits) = build_invisible_cursor_bitmaps();
+        self.create_pixmap_cursor_from_bitmaps(width, height, &source_bits, &mask_bits)
+    }
+
     fn create_scaled_x11_cursor(&self, scale_percent: u16) -> c_ulong {
-        let (
-            Some(create_bitmap),
-            Some(create_pixmap_cursor),
-            Some(free_pixmap),
-        ) = (
+        let (width, height, source_bits, mask_bits) = build_scaled_cursor_bitmaps(scale_percent);
+        self.create_pixmap_cursor_from_bitmaps(width, height, &source_bits, &mask_bits)
+    }
+
+    fn create_pixmap_cursor_from_bitmaps(
+        &self,
+        width: usize,
+        height: usize,
+        source_bits: &[u8],
+        mask_bits: &[u8],
+    ) -> c_ulong {
+        let (Some(create_bitmap), Some(create_pixmap_cursor), Some(free_pixmap)) = (
             self.api.x_create_bitmap_from_data,
             self.api.x_create_pixmap_cursor,
             self.api.x_free_pixmap,
-        )
-        else {
+        ) else {
             return 0;
         };
-        let (width, height, source_bits, mask_bits) = build_scaled_cursor_bitmaps(scale_percent);
         let source_pm = unsafe {
             create_bitmap(
                 self.display,
@@ -1055,10 +1184,45 @@ impl X11Window {
         self.sync_scaled_cursor();
     }
 
+    fn maybe_restore_relative_grab(&mut self) {
+        if self.pointer_grabbed {
+            return;
+        }
+        if should_grab_relative_pointer(
+            self.has_focus,
+            self.view_only,
+            self.desktop_mouse_mode,
+            self.relative_mouse,
+            self.remote_cursor_locked,
+            self.auto_capture_escaped,
+        ) && self.grab_pointer()
+        {
+            self.relative_mouse = true;
+            if self.desktop_mouse_mode && self.remote_cursor_locked {
+                self.auto_relative_grab = true;
+            }
+        }
+    }
+
     fn grab_pointer(&mut self) -> bool {
         if self.pointer_grabbed {
             return true;
         }
+        // Hide the X11 cursor BEFORE XGrabPointer + XWarpPointer so Xwayland immediately sees
+        // `xwl_seat->x_cursor == NULL` and creates `xwl_pointer_warp_emulator` (`zwp_locked_pointer_v1`).
+        let blank = self.ensure_invisible_cursor();
+        if blank != 0 {
+            if let Some(define) = self.api.x_define_cursor {
+                unsafe {
+                    define(self.display, self.window, blank);
+                }
+            }
+        }
+        self.set_xfixes_cursor_hidden(true);
+        unsafe {
+            (self.api.x_flush)(self.display);
+        }
+
         let mask = (BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK) as c_uint;
         let rc = unsafe {
             (self.api.x_grab_pointer)(
@@ -1069,7 +1233,7 @@ impl X11Window {
                 GRAB_MODE_ASYNC,
                 GRAB_MODE_ASYNC,
                 self.window,
-                0,
+                blank,
                 CURRENT_TIME,
             )
         };
@@ -1079,6 +1243,7 @@ impl X11Window {
             self.warp_to_center();
             true
         } else {
+            self.sync_scaled_cursor();
             false
         }
     }
@@ -1216,6 +1381,9 @@ impl X11Window {
                         out.push(event);
                     }
                 }
+                MAP_NOTIFY => {
+                    self.maybe_restore_relative_grab();
+                }
                 CONFIGURE_NOTIFY => {
                     let ce = unsafe { &*(&raw as *const XEventRaw as *const XConfigureEvent) };
                     let w = (ce.width.max(1)) as usize;
@@ -1223,25 +1391,20 @@ impl X11Window {
                     if w != self.width || h != self.height {
                         self.width = w;
                         self.height = h;
+                        if self.relative_mouse && self.pointer_grabbed {
+                            self.warp_to_center();
+                        }
                         out.push(WindowEvent::Resized {
                             width: w,
                             height: h,
                         });
                     }
+                    self.maybe_restore_relative_grab();
                 }
                 FOCUS_IN => {
                     self.has_focus = true;
                     self.sync_keyboard_grab();
-                    if self.desktop_mouse_mode
-                        && self.remote_cursor_locked
-                        && !self.view_only
-                        && !self.auto_capture_escaped
-                        && !self.pointer_grabbed
-                        && self.grab_pointer()
-                    {
-                        self.relative_mouse = true;
-                        self.auto_relative_grab = true;
-                    }
+                    self.maybe_restore_relative_grab();
                 }
                 FOCUS_OUT => {
                     self.has_focus = false;
@@ -1252,6 +1415,7 @@ impl X11Window {
                         self.relative_mouse = false;
                     }
                     self.ungrab_pointer();
+                    self.sync_scaled_cursor();
                     out.push(WindowEvent::FocusOut);
                 }
                 KEY_PRESS | KEY_RELEASE => {
@@ -1657,7 +1821,9 @@ impl Drop for X11Window {
     fn drop(&mut self) {
         self.ungrab_keyboard();
         self.ungrab_pointer();
+        self.set_xfixes_cursor_hidden(false);
         self.free_custom_cursor();
+        self.free_invisible_cursor();
         unsafe {
             if !self.gc.is_null() {
                 (self.api.x_free_gc)(self.display, self.gc);
@@ -1674,6 +1840,38 @@ impl Drop for X11Window {
 
 pub fn should_grab_system_keys(capture_system_keys: bool, fullscreen: bool, has_focus: bool) -> bool {
     capture_system_keys && fullscreen && has_focus
+}
+
+/// Returns `true` when the local X11/Xwayland cursor must be hidden (so Xwayland activates
+/// `zwp_locked_pointer_v1` instead of confining a visible cursor inside window bounds).
+pub fn should_hide_local_cursor(pointer_grabbed: bool, remote_cursor_locked: bool) -> bool {
+    pointer_grabbed || remote_cursor_locked
+}
+
+/// Determines whether `X11Window` should automatically grab/re-grab the pointer in relative mode
+/// upon window mapping or `FOCUS_IN` (covering `--relative-mouse` startup, manual `Ctrl+Alt+Shift+Z`
+/// capture after `Alt+Tab`, and 3D game `shape == 14` remote cursor lock).
+pub fn should_grab_relative_pointer(
+    has_focus: bool,
+    view_only: bool,
+    desktop_mouse_mode: bool,
+    relative_mouse: bool,
+    remote_cursor_locked: bool,
+    auto_capture_escaped: bool,
+) -> bool {
+    if !has_focus || view_only {
+        return false;
+    }
+    if !desktop_mouse_mode || relative_mouse {
+        return true;
+    }
+    remote_cursor_locked && !auto_capture_escaped
+}
+
+/// Builds a 1x1 completely transparent (`mask = 0`) X11 cursor bitmap `(width, height, source, mask)`
+/// so Xwayland sets `xwl_seat->x_cursor == NULL` and activates `zwp_locked_pointer_v1`.
+pub fn build_invisible_cursor_bitmaps() -> (usize, usize, Vec<u8>, Vec<u8>) {
+    (1, 1, vec![0u8], vec![0u8])
 }
 
 /// Computes the scaled X11 cursor bitmap dimension in pixels (`1..=48`) for a `1..=200` percent scale.
@@ -1971,5 +2169,47 @@ mod tests {
         assert_eq!(mask200.len(), 6 * 48);
         assert_ne!(src200[0] & 0x01, 0);
         assert_ne!(mask200[0] & 0x01, 0);
+    }
+
+    #[test]
+    #[ignore = "requires a private XWayland desktop"]
+    fn isolated_xwayland_grab_and_ungrab_cursor() {
+        assert_eq!(std::env::var("PIULINK_TEST_XWAYLAND").as_deref(), Ok("1"));
+        let mut window = X11Window::open("PiuLink input test", 640, 360, false, true, false).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        for _ in 0..3 {
+            assert!(window.grab_pointer());
+            assert!(window.pointer_grabbed);
+            assert!(window.invisible_cursor != 0 || window.xfixes_cursor_hidden);
+            window.ungrab_pointer();
+            assert!(!window.pointer_grabbed);
+            assert!(!window.xfixes_cursor_hidden);
+        }
+    }
+
+    #[test]
+    fn invisible_cursor_and_relative_grab_policy_activate_xwayland_pointer_lock() {
+        let (w, h, src, mask) = build_invisible_cursor_bitmaps();
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(src, vec![0u8]);
+        assert_eq!(mask, vec![0u8], "zero mask is required so Xwayland clears x_cursor and enables zwp_locked_pointer_v1");
+
+        assert!(!should_hide_local_cursor(false, false));
+        assert!(should_hide_local_cursor(true, false));
+        assert!(should_hide_local_cursor(false, true));
+        assert!(should_hide_local_cursor(true, true));
+
+        // 1. --relative-mouse startup (desktop_mouse_mode = false, relative_mouse = true)
+        assert!(should_grab_relative_pointer(true, false, false, true, false, false));
+        // 2. Manual Ctrl+Alt+Shift+Z relative capture restored on FOCUS_IN after Alt+Tab
+        assert!(should_grab_relative_pointer(true, false, false, true, false, true));
+        // 3. Desktop mouse mode + remote 3D game cursor lock (shape == 14)
+        assert!(should_grab_relative_pointer(true, false, true, false, true, false));
+        // 4. Escaped auto-capture must NOT re-grab on focus until user clicks canvas
+        assert!(!should_grab_relative_pointer(true, false, true, false, true, true));
+        // 5. Normal desktop mode without lock, unfocused, or view-only must NOT grab
+        assert!(!should_grab_relative_pointer(true, false, true, false, false, false));
+        assert!(!should_grab_relative_pointer(false, false, false, true, true, false));
+        assert!(!should_grab_relative_pointer(true, true, false, true, true, false));
     }
 }

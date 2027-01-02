@@ -14,6 +14,11 @@ static void Check(bool condition, const char* name) {
 }
 
 int main() {
+    const std::wstring hostRoot = L"C:\\Program Files\\Custom";
+    const std::wstring shared = L"C:\\Program Files\\ATIPiu Labs";
+    Check(RoleInstallRoot(hostRoot, shared) == hostRoot, "registered Host root survives Client planning");
+    Check(RoleInstallRoot(shared, hostRoot) == shared, "registered Client root survives Host planning");
+    Check(RoleInstallRoot(L"", shared) == shared, "new component follows the common picker");
     UpgradePlan plan;
     const auto oldSuite = L"{60FA3D79-C721-4CE4-9902-16309E0ED814}";
     BA_ONPLANPACKAGEBEGIN_ARGS client{};

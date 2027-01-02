@@ -197,12 +197,58 @@ impl Sessions {
             .get("replacesession")
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let effective_allow_prepared_share = allow_prepared_share || join_shared;
+        // When a client reconnects without explicit `joinshared=1` while another viewer is also
+        // sharing, reap this owner's stale ghost session(s) first so old held inputs / arbiter
+        // leases are dropped cleanly before re-joining.
+        if !join_shared
+            && !replace_session
+            && registry.active().any(|s| s.owner == owner)
+            && registry.active().any(|s| s.owner != owner)
+        {
+            let stale_streams: Vec<_> = registry
+                .active()
+                .filter(|s| s.owner == owner)
+                .map(|s| {
+                    s.stop.request();
+                    s.done.clone()
+                })
+                .collect();
+            drop(registry);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while stale_streams.iter().any(|done| !done.load(Ordering::Acquire)) {
+                if preempt_cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            registry = lock_registry(&self.registry);
+            let retired = registry.prune_finished_active();
+            if !retired.is_empty() {
+                drop(registry);
+                drop(retired);
+                registry = lock_registry(&self.registry);
+            }
+            if registry.stopping || registry.launching_revoked {
+                return Ok(None);
+            }
+            retained = registry
+                .application
+                .as_ref()
+                .filter(|a| !a.done.load(Ordering::Acquire))
+                .cloned();
+        }
         let can_share_current = || {
             if replace_session {
                 return None;
             }
             let active_count = registry.active().count();
             if active_count == 0 || active_count >= MAX_SHARED_SESSIONS {
+                return None;
+            }
+            // Same-owner quick reconnect without explicit `joinshared=1` must preempt the old
+            // ghost session rather than entering shared mode as a secondary (`is_primary=false`)
+            // viewer while the disconnected ghost session keeps repeating/holding keys.
+            if !join_shared && registry.active().all(|s| s.owner == owner) {
                 return None;
             }
             let current = registry
@@ -451,6 +497,7 @@ impl Sessions {
         registry.local_playback = local_playback;
         registry.used_keys.insert(fingerprint);
         let is_primary = !registry.active().any(|s| s.is_primary);
+        transport.input.is_primary = is_primary;
         let lease = q.get("piulinkprepared").map(|id| id.to_ascii_lowercase());
         let session_id = lease
             .clone()

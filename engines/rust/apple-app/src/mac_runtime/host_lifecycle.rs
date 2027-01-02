@@ -18,11 +18,74 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const MIN_MACOS_HOST_MAJOR_VERSION: u32 = 13;
+const SECURITY_PRIVACY_LOCTABLE_PATH: &str =
+    "/System/Library/ExtensionKit/Extensions/SecurityPrivacyExtension.appex/Contents/Resources/Localizable.loctable";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedPermissionsSnapshot {
+    screen_access_allowed: bool,
+    input_access_allowed: bool,
+    screen_access_status: String,
+    input_access_status: String,
+}
+
+pub(crate) fn is_launched_as_app_bundle() -> bool {
+    std::env::var("XPC_SERVICE_NAME")
+        .unwrap_or_default()
+        .starts_with("application.")
+        && std::env::var("__CFBundleIdentifier")
+            .map(|id| id.starts_with("labs.atipiu.piulink"))
+            .unwrap_or(false)
+}
+
+pub(crate) fn loctable_bytes_indicate_protection_override(bytes: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"ACCESSIBILITY_ADD_BYPASS";
+    bytes.windows(NEEDLE.len()).any(|w| w == NEEDLE)
+}
+
+pub(crate) fn detect_macos_protection_override_ui(major_version: Option<u32>) -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        if let Ok(bytes) = fs::read(SECURITY_PRIVACY_LOCTABLE_PATH) {
+            return loctable_bytes_indicate_protection_override(&bytes);
+        }
+        major_version.unwrap_or(0) >= 27
+    })
+}
+
+fn permissions_snapshot_path() -> PathBuf {
+    host_profile_dir().join("permissions_snapshot.json")
+}
+
+fn save_permissions_snapshot(state: &AppleAppState) {
+    if !is_launched_as_app_bundle() {
+        return;
+    }
+    let dir = host_profile_dir();
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let snap = PersistedPermissionsSnapshot {
+        screen_access_allowed: state.host_settings.screen_access_allowed,
+        input_access_allowed: state.host_settings.input_access_allowed,
+        screen_access_status: state.host_settings.screen_access_status.clone(),
+        input_access_status: state.host_settings.input_access_status.clone(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&snap) {
+        let _ = fs::write(permissions_snapshot_path(), bytes);
+    }
+}
+
+fn load_permissions_snapshot() -> Option<PersistedPermissionsSnapshot> {
+    let bytes = fs::read(permissions_snapshot_path()).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
 
 pub(crate) fn parse_macos_major_version(version_str: &str) -> Option<u32> {
     let first = version_str.trim().split('.').next()?.trim();
@@ -113,11 +176,32 @@ impl MacRuntime {
             !state.is_ios && !state.app_store && evaluate_host_onboarding_first_install();
 
         state.version = installed_app_version();
+        if !state.app_store && !state.is_ios {
+            if let Some(bin) = self.paths.direct_bin.clone() {
+                let installed = state.version.clone();
+                let shared = Arc::clone(&self.shared);
+                thread::spawn(move || {
+                    if let Ok(Some(release)) = MacRuntime::check_updates_with(&bin, &installed) {
+                        if !release.sha256.is_empty() {
+                            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            g.startup_update = Some(release);
+                            g.dirty = true;
+                        }
+                    }
+                });
+            }
+        }
         let name = local_machine_name();
         state.machine_name = name.clone();
         state.host_summary.machine_name = name;
-        let macos_unsupported = detect_macos_product_version()
-            .and_then(|ver| macos_host_unsupported_reason(&ver));
+        let macos_ver_str = detect_macos_product_version();
+        let macos_major = macos_ver_str.as_deref().and_then(parse_macos_major_version);
+        state.host_settings.macos_major_version = macos_major.unwrap_or(0);
+        state.host_settings.macos_protection_override_ui =
+            detect_macos_protection_override_ui(macos_major);
+        let macos_unsupported = macos_ver_str
+            .as_deref()
+            .and_then(macos_host_unsupported_reason);
 
         state.host_settings.installed = self.paths.host_bin.exists();
         state.host_summary.available = self.paths.host_bin.exists() && macos_unsupported.is_none();
@@ -132,6 +216,8 @@ impl MacRuntime {
         state.host_settings.audio_sink = read_host_audio_sink(&host_profile_dir());
         state.host_settings.super_screen_isolate =
             read_host_super_screen_isolate(&host_profile_dir());
+        state.host_settings.session_guardian = std::fs::read(host_profile_dir().join("session-guardian.json"))
+            .ok().and_then(|bytes| serde_json::from_slice::<bool>(&bytes).ok()).unwrap_or(true);
         let awdl_flag = awdl_flag_path().exists();
         state.host_settings.awdl_suppress_enabled = awdl_flag;
         if let Ok(mut g) = self.shared.lock() {
@@ -211,6 +297,7 @@ impl MacRuntime {
         } else {
             "未授权".into()
         };
+        save_permissions_snapshot(state);
         if allowed && !was_allowed {
             let running = self
                 .shared
@@ -249,6 +336,7 @@ impl MacRuntime {
         } else {
             "未授权（仅可观看）".into()
         };
+        save_permissions_snapshot(state);
         if allowed && !was_allowed {
             let running = self
                 .shared
@@ -370,6 +458,14 @@ impl MacRuntime {
         }
 
         self.probe_helpers(state);
+        // Immediately re-register PiuLink (`labs.atipiu.piulink.mac`) with macOS TCC so that
+        // `PiuLink` appears right away in `录屏与系统录音` (and `辅助功能` / `系统与 App 保护覆盖` -> `最近请求`)
+        // instead of opening an empty list or leaving only stale path-based records visible.
+        if !state.host_settings.app_translocated {
+            let _ = self.check_screen_access(true, state);
+            let _ = self.check_input_access(true, state);
+            self.refresh_diagnostics_summary(state);
+        }
         if cleared == 0 {
             return Err("执行 tccutil 重置失败，请打开「终端」手动运行 tccutil reset ScreenCapture labs.atipiu.piulink.mac。".into());
         }
@@ -430,12 +526,35 @@ impl MacRuntime {
         file
     }
 
+    pub fn poll_missing_permissions(&mut self, state: &mut AppleAppState) -> bool {
+        let prev_screen = state.host_settings.screen_access_allowed;
+        let prev_input = state.host_settings.input_access_allowed;
+        if !prev_screen {
+            let _ = self.check_screen_access(false, state);
+        }
+        if !prev_input {
+            let _ = self.check_input_access(false, state);
+        }
+        let changed = state.host_settings.screen_access_allowed != prev_screen
+            || state.host_settings.input_access_allowed != prev_input;
+        if changed {
+            self.refresh_diagnostics_summary(state);
+        }
+        changed
+    }
+
     pub fn probe_readonly_snapshot(&mut self, state: &mut AppleAppState) {
         let name = local_machine_name();
         state.machine_name = name.clone();
         state.host_summary.machine_name = name;
-        let macos_unsupported = detect_macos_product_version()
-            .and_then(|ver| macos_host_unsupported_reason(&ver));
+        let macos_ver_str = detect_macos_product_version();
+        let macos_major = macos_ver_str.as_deref().and_then(parse_macos_major_version);
+        state.host_settings.macos_major_version = macos_major.unwrap_or(0);
+        state.host_settings.macos_protection_override_ui =
+            detect_macos_protection_override_ui(macos_major);
+        let macos_unsupported = macos_ver_str
+            .as_deref()
+            .and_then(macos_host_unsupported_reason);
 
         state.host_settings.installed = self.paths.host_bin.exists();
         state.host_summary.available = self.paths.host_bin.exists() && macos_unsupported.is_none();
@@ -450,10 +569,34 @@ impl MacRuntime {
         state.host_settings.audio_sink = read_host_audio_sink(&host_profile_dir());
         state.host_settings.super_screen_isolate =
             read_host_super_screen_isolate(&host_profile_dir());
+        state.host_settings.session_guardian = std::fs::read(host_profile_dir().join("session-guardian.json"))
+            .ok().and_then(|bytes| serde_json::from_slice::<bool>(&bytes).ok()).unwrap_or(true);
         state.host_settings.awdl_suppress_enabled = awdl_flag_path().exists();
         state.host_settings.auto_start = self.has_auto_start();
 
-        self.probe_helpers(state);
+        if is_launched_as_app_bundle() {
+            self.probe_helpers(state);
+        } else {
+            // Avoid invoking CGPreflightScreenCaptureAccess() / AXIsProcessTrusted() from an
+            // unbundled CLI / SSH parent process, which both returns false negatives under
+            // sshd-keygen-wrapper and pollutes macOS Screen Recording TCC with a path-based
+            // `piulink-mac` Unix executable record.
+            self.check_app_install_location(state);
+            if let Some(snap) = load_permissions_snapshot() {
+                state.host_settings.screen_access_allowed = snap.screen_access_allowed;
+                state.host_settings.input_access_allowed = snap.input_access_allowed;
+                state.host_settings.screen_access_status = snap.screen_access_status;
+                state.host_settings.input_access_status = snap.input_access_status;
+            } else {
+                state.host_settings.screen_access_allowed = false;
+                state.host_settings.input_access_allowed = false;
+                state.host_settings.screen_access_status =
+                    "待在桌面会话确认（请通过 PiuLink.app 图形界面核验）".into();
+                state.host_settings.input_access_status =
+                    "待在桌面会话确认（请通过 PiuLink.app 图形界面核验）".into();
+            }
+            self.refresh_diagnostics_summary(state);
+        }
         load_hosts_json(state);
         state.rendezvous_servers = load_rendezvous_servers();
         state.custom_port = load_custom_port();
@@ -499,11 +642,11 @@ impl MacRuntime {
         )
     }
 
-    pub fn upload_diagnostics_report(
+    pub fn build_diagnostics_upload_payload_for_state(
         &self,
         state: &AppleAppState,
         user_description: Option<&str>,
-    ) -> Result<String, String> {
+    ) -> String {
         let now_sec = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -528,14 +671,16 @@ impl MacRuntime {
         let redacted_desc = user_description
             .map(redact_diagnostics_text)
             .unwrap_or_default();
-        let payload_json = crate::actions::helpers::build_mac_diagnostics_upload_payload(
+        crate::actions::helpers::build_mac_diagnostics_upload_payload(
             now_sec,
             &state.version,
             &redacted_desc,
             &redacted_summary,
             &redacted_lines,
-        );
+        )
+    }
 
+    pub fn upload_diagnostics_payload_json(payload_json: &str) -> Result<String, String> {
         let mut last_err = "无法连接诊断服务器".to_owned();
         for endpoint in crate::actions::helpers::DEFAULT_MAC_DIAGNOSTICS_ENDPOINTS {
             let mut child = match Command::new("/usr/bin/curl")
@@ -595,6 +740,14 @@ impl MacRuntime {
                 }
             } else if status_code == 429 {
                 return Err("提交过于频繁，请稍后重试。".to_owned());
+            } else if crate::actions::helpers::is_non_retryable_diagnostics_http_status(status_code)
+            {
+                let detail: String = body_part.chars().take(160).collect();
+                return Err(if detail.is_empty() {
+                    format!("诊断服务器返回 HTTP {status_code}")
+                } else {
+                    format!("诊断服务器返回 HTTP {status_code}：{detail}")
+                });
             } else if status_code > 0 {
                 let detail: String = body_part.chars().take(160).collect();
                 last_err = if detail.is_empty() {
@@ -614,7 +767,86 @@ impl MacRuntime {
         Err(last_err)
     }
 
+    pub fn upload_diagnostics_report(
+        &self,
+        state: &AppleAppState,
+        user_description: Option<&str>,
+    ) -> Result<String, String> {
+        let payload_json = self.build_diagnostics_upload_payload_for_state(state, user_description);
+        Self::upload_diagnostics_payload_json(&payload_json)
+    }
+
+    pub fn start_background_diagnostics_upload(
+        &self,
+        state: &AppleAppState,
+        user_description: Option<&str>,
+        paired_target_raw: Option<String>,
+    ) -> bool {
+        {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if g.diagnostics_upload_in_flight {
+                return false;
+            }
+            g.diagnostics_upload_in_flight = true;
+            g.diagnostics_upload_result = None;
+        }
+        let payload_json = self.build_diagnostics_upload_payload_for_state(state, user_description);
+        let shared = Arc::clone(&self.shared);
+        let active = self.active_companion.clone();
+        thread::Builder::new()
+            .name("piulink-mac-diag-upload".into())
+            .spawn(move || {
+                let res = Self::upload_diagnostics_payload_json(&payload_json);
+                if let Ok(ref receipt) = res {
+                    let peer = active.or_else(|| {
+                        let target = paired_target_raw.as_deref()?.trim();
+                        if target.is_empty() || target.contains("://")
+                            || super::discovery::is_self_host_address(target)
+                        {
+                            return None;
+                        }
+                        let pin = super::stream::lookup_stream_pinned_host(None, Some(target))?;
+                        Some(crate::client_companion::CompanionTarget {
+                            host: super::discovery::extract_host_from_target(target).to_owned(),
+                            port: super::stream::resolve_companion_port_for_target(target),
+                            pin,
+                        })
+                    });
+                    if let Some(peer) = peer {
+                        let _ = crate::client_companion::companion_diagnostics_upload(&peer, receipt);
+                    }
+                }
+                let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                g.diagnostics_upload_in_flight = false;
+                g.diagnostics_upload_result = Some(res);
+                g.dirty = true;
+            })
+            .ok();
+        true
+    }
+
+    pub fn take_diagnostics_upload_result(&self) -> Option<Result<String, String>> {
+        let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        g.diagnostics_upload_result.take()
+    }
+
     pub fn probe_helpers(&mut self, state: &mut AppleAppState) {
+        let ssh_loaded = run_bounded_cmd(
+            Path::new("/bin/launchctl"), &["print", "system/com.openssh.sshd"], Duration::from_secs(2),
+        ).is_ok();
+        state.host_settings.open_ssh_running = ssh_loaded;
+        state.host_settings.open_ssh_enabled = ssh_loaded;
+        state.host_settings.open_ssh_status = if ssh_loaded {
+            "系统已加载远程登录服务，SSH 登录仍需系统账户授权。".into()
+        } else {
+            "未检测到远程登录服务。可在系统设置的共享页面确认。".into()
+        };
+        let macos_major = detect_macos_product_version()
+            .as_deref()
+            .and_then(parse_macos_major_version);
+        state.host_settings.macos_major_version = macos_major.unwrap_or(0);
+        state.host_settings.macos_protection_override_ui =
+            detect_macos_protection_override_ui(macos_major);
         self.check_app_install_location(state);
         let screen_allowed = self.check_screen_access(false, state);
         let mut display_count: Option<usize> = None;
@@ -698,6 +930,7 @@ impl MacRuntime {
             state.host_settings.gamepad_status =
                 "未获 Apple 虚拟 HID 授权（本地签名版本不支持虚拟手柄，键鼠控制不受影响）".into();
         }
+        save_permissions_snapshot(state);
         self.refresh_diagnostics_summary(state);
     }
 
@@ -805,8 +1038,9 @@ impl MacRuntime {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(ref mic_uid) = detected_mic_uid {
-            cmd.args(["--microphone-device", mic_uid, "--microphone-default-input", "true"]);
+        if self.paths.microphone_bin.exists() {
+            cmd.args(["--microphone-device", detected_mic_uid.as_deref().unwrap_or("auto"),
+                "--microphone-default-input", "true"]);
         }
         if !audio_sink.is_empty() && !audio_sink.eq_ignore_ascii_case("default") {
             cmd.env("PIULINK_AUDIO_SINK", &audio_sink);
@@ -997,6 +1231,7 @@ impl MacRuntime {
         let plist_dir = home_dir().join("Library/LaunchAgents");
         let _ = fs::create_dir_all(&plist_dir);
         let plist_path = plist_dir.join("labs.atipiu.piulink.mac.plist");
+        let legacy_plist_path = plist_dir.join("labs.atipiu.piulink.app.plist");
         let uid = Command::new("/usr/bin/id")
             .arg("-u")
             .output()
@@ -1005,6 +1240,14 @@ impl MacRuntime {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty());
         let domain = uid.as_deref().map(|u| format!("gui/{u}"));
+        if legacy_plist_path.exists() {
+            if let Some(ref dom) = domain {
+                let _ = Command::new("/bin/launchctl")
+                    .args(["bootout", dom, &legacy_plist_path.to_string_lossy()])
+                    .output();
+            }
+            let _ = fs::remove_file(&legacy_plist_path);
+        }
         if enabled {
             let (has_install_issue, _, _) = current_app_install_check();
             let canonical_bundle = Path::new("/Applications/PiuLink.app");
@@ -1468,5 +1711,15 @@ mod tests {
             .expect("input allowed without screen access should warn of TCC desync");
         assert!(input_only.contains("TCC"));
         assert!(evaluate_tcc_desync_warning(false, false, None).is_none());
+    }
+
+    #[test]
+    fn loctable_protection_override_detector_distinguishes_classic_and_modern() {
+        assert!(loctable_bytes_indicate_protection_override(
+            b"prefix\0ACCESSIBILITY_ADD_BYPASS\0suffix"
+        ));
+        assert!(!loctable_bytes_indicate_protection_override(
+            b"prefix\0ACCESSIBILITY_PANE_HEADER\0suffix"
+        ));
     }
 }

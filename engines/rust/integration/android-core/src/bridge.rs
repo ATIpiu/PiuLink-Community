@@ -12,8 +12,11 @@ use piulink_client_engine::platform::{
 };
 
 use crate::aaudio::{self, AAudioSink};
+use crate::mediacodec_ndk::NdkHdrConfig;
 #[cfg(unix)]
-use crate::mediacodec_ndk::{NativeWindowHandle, NdkKeyframeBackoff, NdkVideoDecoder};
+use crate::mediacodec_ndk::{
+    NativeWindowHandle, NdkKeyframeBackoff, NdkQueueError, NdkRecoveryLadder, NdkVideoDecoder,
+};
 
 #[derive(Clone, Copy)]
 struct ActiveAudioParams {
@@ -84,9 +87,15 @@ struct NdkDecoderConfig {
 }
 
 #[cfg(unix)]
+fn is_10bit_video_format(video_format: i32) -> bool {
+    (video_format & 0x2200) != 0
+}
+
+#[cfg(unix)]
 struct SharedNdkVideoSink {
     start_instant: std::time::Instant,
     keyframe_backoff: NdkKeyframeBackoff,
+    recovery_ladder: NdkRecoveryLadder,
 }
 
 #[cfg(unix)]
@@ -104,15 +113,13 @@ impl VideoSink for SharedNdkVideoSink {
         if NDK_SURFACE_DETACHED.load(Ordering::Acquire) {
             return 0;
         }
-        if NDK_REATTACH_NEEDS_IDR.swap(false, Ordering::AcqRel) {
-            return -1;
-        }
+        let mut forced_idr = NDK_REATTACH_NEEDS_IDR.swap(false, Ordering::AcqRel);
         let Some(decoder) = ACTIVE_NDK_VIDEO_DECODER
             .lock()
             .ok()
             .and_then(|g| g.as_ref().map(|s| Arc::clone(&s.decoder)))
         else {
-            return 0;
+            return if forced_idr { -1 } else { 0 };
         };
         // Moonlight unit_type: 1=SPS, 2=PPS, 3=VPS -> AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG (2)
         // client-engine FRAME_TYPE_IDR = 1 -> AMEDIACODEC_BUFFER_FLAG_KEY_FRAME (1)
@@ -138,32 +145,110 @@ impl VideoSink for SharedNdkVideoSink {
         // lock contention against this input thread.
         let now = std::time::Instant::now();
         let output_frames = get_ndk_decoded_frames();
+        self.recovery_ladder.observe_progress(output_frames, now);
+        let awaiting_sync_before = decoder.is_awaiting_sync();
         match decoder.queue_nalu(data, pts_us, flags, 12_000) {
             Ok(true) => {
                 self.keyframe_backoff
                     .on_queue_result(true, is_video_frame, output_frames, now);
-                note_ndk_unit_stats(data.len(), is_video_frame, 0, false, t0.elapsed().as_micros() as u64);
-                0
+                if is_video_frame {
+                    if let Some(stage) = self.recovery_ladder.on_video_frame_queued(now) {
+                        eprintln!(
+                            "piulink-android-core: ndk decoder silent output stall; running recovery stage={stage}"
+                        );
+                        let _ = decoder.recover(stage, 0);
+                        forced_idr = true;
+                    }
+                }
+                note_ndk_unit_stats(
+                    data.len(),
+                    is_video_frame,
+                    0,
+                    false,
+                    t0.elapsed().as_micros() as u64,
+                );
+                if forced_idr { -1 } else { 0 }
             }
             Ok(false) => {
+                if let Some(stage) = self
+                    .recovery_ladder
+                    .on_enqueue_timeout(awaiting_sync_before, now)
+                {
+                    eprintln!(
+                        "piulink-android-core: ndk decoder input queue stalled; running recovery stage={stage}"
+                    );
+                    let _ = decoder.recover(stage, 0);
+                    forced_idr = true;
+                }
                 let req_idr = self.keyframe_backoff.on_queue_result(
                     false,
                     is_video_frame,
                     output_frames,
                     now,
                 );
-                note_ndk_unit_stats(data.len(), is_video_frame, 0, true, t0.elapsed().as_micros() as u64);
-                if req_idr { -1 } else { 0 }
+                note_ndk_unit_stats(
+                    data.len(),
+                    is_video_frame,
+                    0,
+                    true,
+                    t0.elapsed().as_micros() as u64,
+                );
+                if forced_idr || req_idr { -1 } else { 0 }
             }
-            Err(_) => {
+            Err(NdkQueueError::BufferTooSmall { needed, cap }) => {
+                eprintln!(
+                    "piulink-android-core: ndk input buffer too small (need={needed}, cap={cap}); reconfiguring with expanded input size"
+                );
+                let recovered = decoder.recover(2, needed).is_ok()
+                    || decoder.recover(3, needed).is_ok();
+                if recovered && (flags & 3) != 0 {
+                    if let Ok(true) = decoder.queue_nalu(data, pts_us, flags, 12_000) {
+                        note_ndk_unit_stats(
+                            data.len(),
+                            is_video_frame,
+                            0,
+                            false,
+                            t0.elapsed().as_micros() as u64,
+                        );
+                        return if forced_idr { -1 } else { 0 };
+                    }
+                }
+                let _ = self
+                    .keyframe_backoff
+                    .on_queue_result(false, is_video_frame, output_frames, now);
+                note_ndk_unit_stats(
+                    data.len(),
+                    is_video_frame,
+                    0,
+                    true,
+                    t0.elapsed().as_micros() as u64,
+                );
+                -1
+            }
+            Err(NdkQueueError::CodecError(err)) => {
+                if let Some(stage) = self.recovery_ladder.next_stage_for_codec_error(now) {
+                    eprintln!(
+                        "piulink-android-core: ndk codec error ({err}); running recovery stage={stage}"
+                    );
+                    if decoder.recover(stage, 0).is_err() && stage < 3 {
+                        let _ = decoder.recover(3, 0);
+                    }
+                    forced_idr = true;
+                }
                 let req_idr = self.keyframe_backoff.on_queue_result(
                     false,
                     is_video_frame,
                     output_frames,
                     now,
                 );
-                note_ndk_unit_stats(data.len(), is_video_frame, 0, true, t0.elapsed().as_micros() as u64);
-                if req_idr { -1 } else { 0 }
+                note_ndk_unit_stats(
+                    data.len(),
+                    is_video_frame,
+                    0,
+                    true,
+                    t0.elapsed().as_micros() as u64,
+                );
+                if forced_idr || req_idr { -1 } else { 0 }
             }
         }
     }
@@ -187,6 +272,11 @@ static NDK_SURFACE_DETACHED: AtomicBool = AtomicBool::new(false);
 static NDK_REATTACH_NEEDS_IDR: AtomicBool = AtomicBool::new(false);
 static NDK_DECODED_FRAMES: AtomicU64 = AtomicU64::new(0);
 static RUST_BRIDGE_CLASS: OnceLock<GlobalRef> = OnceLock::new();
+static GAME_CLASS: OnceLock<GlobalRef> = OnceLock::new();
+static CURRENT_NDK_HDR: Mutex<NdkHdrConfig> = Mutex::new(NdkHdrConfig {
+    enabled: false,
+    static_info: None,
+});
 #[cfg(unix)]
 struct ActiveNdkSession {
     decoder: Arc<NdkVideoDecoder>,
@@ -214,6 +304,14 @@ static ACTIVE_NDK_VIDEO_DECODER: Mutex<Option<Arc<ActiveNdkSession>>> = Mutex::n
 static LAST_NDK_CONFIG: Mutex<Option<NdkDecoderConfig>> = Mutex::new(None);
 
 #[cfg(unix)]
+fn current_ndk_hdr() -> NdkHdrConfig {
+    CURRENT_NDK_HDR
+        .lock()
+        .map(|g| *g)
+        .unwrap_or_default()
+}
+
+#[cfg(unix)]
 fn start_ndk_drain_thread(session: &Arc<ActiveNdkSession>) {
     let mut th_guard = session.drain_thread.lock().unwrap_or_else(|e| e.into_inner());
     if th_guard.is_none() {
@@ -224,21 +322,41 @@ fn start_ndk_drain_thread(session: &Arc<ActiveNdkSession>) {
             .spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     let t0 = std::time::Instant::now();
-                    let rendered = dec.drain_output(true, 4_000);
-                    if rendered > 0 {
+                    let outcome = dec.drain_output(true, 4_000);
+                    if let Some((w, h)) = outcome.format_changed {
+                        note_ndk_output_size_changed(w, h);
+                    }
+                    if outcome.rendered > 0 {
                         note_ndk_unit_stats(
                             0,
                             false,
-                            rendered as u64,
+                            outcome.rendered as u64,
                             false,
                             t0.elapsed().as_micros() as u64,
                         );
-                        note_ndk_frames_rendered(rendered as u64);
+                        note_ndk_frames_rendered(outcome.rendered as u64);
+                    }
+                    if let Some(err) = outcome.codec_error {
+                        eprintln!("piulink-android-core: ndk drain output reported codec error={err}");
+                        std::thread::sleep(std::time::Duration::from_millis(4));
                     }
                 }
             })
             .ok();
         *th_guard = handle;
+    }
+}
+
+fn ensure_game_class_cached(env: &mut JNIEnv<'_>) {
+    if GAME_CLASS.get().is_none() {
+        if let Ok(cls) = env.find_class("com/limelight/Game") {
+            if let Ok(gref) = env.new_global_ref(cls) {
+                let _ = GAME_CLASS.set(gref);
+            }
+        }
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
     }
 }
 
@@ -248,6 +366,7 @@ pub fn register_rust_bridge_class(env: &mut JNIEnv<'_>, clazz: &JClass<'_>) {
             let _ = RUST_BRIDGE_CLASS.set(gref);
         }
     }
+    ensure_game_class_cached(env);
 }
 
 pub fn get_ndk_decoded_frames() -> u64 {
@@ -259,6 +378,8 @@ struct NdkTelemetryState {
     height: u32,
     codec: &'static str,
     window_start: std::time::Instant,
+    last_input: Option<std::time::Instant>,
+    last_output: Option<std::time::Instant>,
     win_recv_frames: u64,
     win_rendered_frames: u64,
     win_bytes: u64,
@@ -285,6 +406,8 @@ impl NdkTelemetryState {
             height: 0,
             codec: "Auto",
             window_start: std::time::Instant::now(),
+            last_input: None,
+            last_output: None,
             win_recv_frames: 0,
             win_rendered_frames: 0,
             win_bytes: 0,
@@ -384,6 +507,7 @@ fn note_ndk_unit_stats(
     let mut st = ndk_telemetry().lock().unwrap_or_else(|e| e.into_inner());
     st.win_bytes = st.win_bytes.saturating_add(bytes as u64);
     if is_frame {
+        st.last_input = Some(std::time::Instant::now());
         st.win_recv_frames += 1;
         st.total_frames += 1;
     }
@@ -391,11 +515,22 @@ fn note_ndk_unit_stats(
         st.dropped_frames += 1;
     }
     if rendered > 0 {
+        st.last_output = Some(std::time::Instant::now());
         st.win_rendered_frames += rendered;
         st.win_decode_us = st.win_decode_us.saturating_add(decode_us);
         st.win_decode_samples += 1;
     }
     st.maybe_roll();
+}
+
+// Pack signed millisecond ages of the input and output streams for one JNI sample.
+// -1 means there has been no frame since this decoder was configured.
+pub fn ndk_frame_ages() -> i64 {
+    let st = ndk_telemetry().lock().unwrap_or_else(|e| e.into_inner());
+    let age = |last: Option<std::time::Instant>| -> i32 {
+        last.map_or(-1, |t| t.elapsed().as_millis().min(i32::MAX as u128) as i32)
+    };
+    ((age(st.last_input) as i64) << 32) | (age(st.last_output) as u32 as i64)
 }
 
 pub fn build_hud_snapshot(
@@ -454,6 +589,65 @@ fn note_ndk_frames_rendered(count: u64) {
     }
 }
 
+#[cfg(unix)]
+fn note_ndk_output_size_changed(width: i32, height: i32) {
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    {
+        let mut st = ndk_telemetry().lock().unwrap_or_else(|e| e.into_inner());
+        st.width = width as u32;
+        st.height = height as u32;
+    }
+    if let Ok(mut cfg_guard) = LAST_NDK_CONFIG.lock() {
+        if let Some(cfg) = cfg_guard.as_mut() {
+            cfg.width = width;
+            cfg.height = height;
+        }
+    }
+    eprintln!(
+        "piulink-android-core: ndk output format changed -> {}x{}",
+        width, height
+    );
+    with_env((), |env, _c| {
+        if let Some(gref) = GAME_CLASS.get() {
+            let cls: &JClass<'_> = gref.as_obj().into();
+            let _ = env.call_static_method(
+                cls,
+                "onNdkVideoSizeChanged",
+                "(II)V",
+                &[JValue::Int(width), JValue::Int(height)],
+            );
+        }
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+    });
+}
+
+#[cfg(unix)]
+fn notify_ndk_stream_configured(video_format: i32, width: i32, height: i32, redraw_rate: i32) {
+    with_env((), |env, _c| {
+        if let Some(gref) = GAME_CLASS.get() {
+            let cls: &JClass<'_> = gref.as_obj().into();
+            let _ = env.call_static_method(
+                cls,
+                "onNdkStreamConfigured",
+                "(IIII)V",
+                &[
+                    JValue::Int(video_format),
+                    JValue::Int(width),
+                    JValue::Int(height),
+                    JValue::Int(redraw_rate),
+                ],
+            );
+        }
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+    });
+}
+
 pub fn set_ndk_video_enabled(enabled: bool) -> bool {
     NDK_VIDEO_ENABLED.swap(enabled, Ordering::SeqCst)
 }
@@ -467,7 +661,7 @@ pub fn is_ndk_video_active() -> bool {
 }
 
 #[cfg(unix)]
-pub fn attach_stream_surface(env: &mut JNIEnv<'_>, surface: &jni::objects::JObject<'_>) -> bool {
+pub fn attach_stream_surface(env: &mut JNIEnv<'_>, surface: &jni::objects::JObject<'_>, initial: bool) -> bool {
     if surface.is_null() {
         detach_stream_surface();
         return false;
@@ -476,6 +670,12 @@ pub fn attach_stream_surface(env: &mut JNIEnv<'_>, surface: &jni::objects::JObje
     let raw_surface = surface.as_raw() as *mut std::ffi::c_void;
     match unsafe { NativeWindowHandle::from_surface(raw_env, raw_surface) } {
         Ok(win) => {
+            // dr_setup consumes a new session's window. Never attach it to an older
+            // decoder that may still be finishing its asynchronous shutdown.
+            if initial {
+                *PENDING_NATIVE_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(win);
+                return true;
+            }
             let reattach_cfg = if NDK_SURFACE_DETACHED.load(Ordering::Acquire) {
                 LAST_NDK_CONFIG.lock().ok().and_then(|g| *g)
             } else {
@@ -483,7 +683,15 @@ pub fn attach_stream_surface(env: &mut JNIEnv<'_>, surface: &jni::objects::JObje
             };
             if let Some(cfg) = reattach_cfg {
                 let mime = mime_from_video_format(cfg.video_format);
-                if let Ok(mut dec) = NdkVideoDecoder::new(mime, cfg.width, cfg.height, Some(win)) {
+                let hdr = current_ndk_hdr();
+                if let Ok(mut dec) = NdkVideoDecoder::new_with_options(
+                    mime,
+                    cfg.width,
+                    cfg.height,
+                    is_10bit_video_format(cfg.video_format),
+                    hdr,
+                    Some(win),
+                ) {
                     if dec.start().is_ok() {
                         let session = Arc::new(ActiveNdkSession {
                             decoder: Arc::new(dec),
@@ -504,66 +712,42 @@ pub fn attach_stream_surface(env: &mut JNIEnv<'_>, surface: &jni::objects::JObje
                         return true;
                     }
                 }
-                NDK_VIDEO_ACTIVE.store(false, Ordering::SeqCst);
+                // Keep backend ownership until dr_stop clears the detached decoder state.
                 return false;
             }
-            if let Some(active) = ACTIVE_NDK_VIDEO_DECODER.lock().ok().and_then(|g| g.clone()) {
-                if active.decoder.set_output_surface(win).is_ok() {
-                    NDK_REATTACH_NEEDS_IDR.store(true, Ordering::Release);
-                    return true;
+            let active = ACTIVE_NDK_VIDEO_DECODER.lock().ok().and_then(|g| g.clone());
+            if let Some(active) = active {
+                if active.decoder.set_output_surface(win).is_err() {
+                    return false;
                 }
-                if let Ok(win_fb) = unsafe { NativeWindowHandle::from_surface(raw_env, raw_surface) } {
-                    if let Some(cfg) = LAST_NDK_CONFIG.lock().ok().and_then(|g| *g) {
-                        let mime = mime_from_video_format(cfg.video_format);
-                        if let Ok(mut dec) = NdkVideoDecoder::new(mime, cfg.width, cfg.height, Some(win_fb)) {
-                            if dec.start().is_ok() {
-                                let session = Arc::new(ActiveNdkSession {
-                                    decoder: Arc::new(dec),
-                                    drain_stop: Arc::new(AtomicBool::new(false)),
-                                    drain_thread: Mutex::new(None),
-                                });
-                                start_ndk_drain_thread(&session);
-                                let prev = ACTIVE_NDK_VIDEO_DECODER
-                                    .lock()
-                                    .ok()
-                                    .and_then(|mut g| g.replace(session));
-                                if let Some(old) = prev {
-                                    old.stop_drain();
-                                }
-                                NDK_VIDEO_ACTIVE.store(true, Ordering::SeqCst);
-                                NDK_REATTACH_NEEDS_IDR.store(true, Ordering::Release);
-                                return true;
-                            }
-                        }
-                    }
-                }
-                return false;
+                NDK_REATTACH_NEEDS_IDR.store(true, Ordering::Release);
+                return true;
             }
             if let Ok(mut guard) = PENDING_NATIVE_WINDOW.lock() {
                 *guard = Some(win);
             }
             true
         }
-        Err(_) => {
-            if NDK_SURFACE_DETACHED.load(Ordering::Acquire) {
-                NDK_VIDEO_ACTIVE.store(false, Ordering::SeqCst);
-            }
-            false
-        }
+        Err(_) => false,
     }
 }
 
 #[cfg(not(unix))]
-pub fn attach_stream_surface(_env: &mut JNIEnv<'_>, _surface: &jni::objects::JObject<'_>) -> bool {
+pub fn attach_stream_surface(_env: &mut JNIEnv<'_>, _surface: &jni::objects::JObject<'_>, _initial: bool) -> bool {
     false
 }
 
 pub fn detach_stream_surface() {
     #[cfg(unix)]
+    if let Ok(mut guard) = PENDING_NATIVE_WINDOW.lock() {
+        *guard = None;
+    }
+    detach_active_decoder();
+}
+
+fn detach_active_decoder() {
+    #[cfg(unix)]
     {
-        if let Ok(mut guard) = PENDING_NATIVE_WINDOW.lock() {
-            *guard = None;
-        }
         let has_active_stream = LAST_NDK_CONFIG
             .lock()
             .ok()
@@ -783,7 +967,15 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
                 .and_then(|mut g| g.take());
             if let Some(window) = win {
                 let mime = mime_from_video_format(video_format);
-                if let Ok(mut dec) = NdkVideoDecoder::new(mime, width, height, Some(window)) {
+                let hdr = current_ndk_hdr();
+                if let Ok(mut dec) = NdkVideoDecoder::new_with_options(
+                    mime,
+                    width,
+                    height,
+                    is_10bit_video_format(video_format),
+                    hdr,
+                    Some(window),
+                ) {
                     if dec.start().is_ok() {
                         let session = Arc::new(ActiveNdkSession {
                             decoder: Arc::new(dec),
@@ -813,6 +1005,7 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
                             codec_label_from_video_format(video_format),
                         );
                         NDK_VIDEO_ACTIVE.store(true, Ordering::SeqCst);
+                        notify_ndk_stream_configured(video_format, width, height, redraw_rate);
                         eprintln!(
                             "piulink-android-core: stream.open codec={} width={} height={} fps={} decoderBackend=ndk-mediacodec",
                             codec_label_from_video_format(video_format),
@@ -847,6 +1040,9 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
         dr_start();
     }
     fn dr_stop(&self) {
+        if let Ok(mut hdr) = CURRENT_NDK_HDR.lock() {
+            *hdr = NdkHdrConfig::default();
+        }
         #[cfg(unix)]
         if is_ndk_video_active() {
             if let Ok(mut cfg) = LAST_NDK_CONFIG.lock() {
@@ -868,6 +1064,9 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
         dr_stop();
     }
     fn dr_cleanup(&self) {
+        if let Ok(mut hdr) = CURRENT_NDK_HDR.lock() {
+            *hdr = NdkHdrConfig::default();
+        }
         #[cfg(unix)]
         if is_ndk_video_active() {
             if let Ok(mut cfg) = LAST_NDK_CONFIG.lock() {
@@ -875,7 +1074,8 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
             }
             NDK_SURFACE_DETACHED.store(false, Ordering::Release);
             NDK_REATTACH_NEEDS_IDR.store(false, Ordering::Release);
-            detach_stream_surface();
+            // A replacement Activity may already have staged its own pending window.
+            detach_active_decoder();
             return;
         }
         dr_cleanup();
@@ -884,9 +1084,12 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
         #[cfg(unix)]
         if is_ndk_video_active() {
             if ACTIVE_NDK_VIDEO_DECODER.lock().ok().is_some_and(|g| g.is_some()) {
+                let now = std::time::Instant::now();
+                let initial_frames = get_ndk_decoded_frames();
                 return Some(Box::new(SharedNdkVideoSink {
-                    start_instant: std::time::Instant::now(),
-                    keyframe_backoff: NdkKeyframeBackoff::new(get_ndk_decoded_frames()),
+                    start_instant: now,
+                    keyframe_backoff: NdkKeyframeBackoff::new(initial_frames),
+                    recovery_ladder: NdkRecoveryLadder::new(initial_frames, now),
                 }));
             }
         }
@@ -1212,6 +1415,7 @@ fn build_bridge_cache(env: &mut JNIEnv<'_>, clazz: &JClass<'_>) -> Option<Bridge
 }
 
 pub fn init_bridge(env: &mut JNIEnv<'_>, clazz: &JClass<'_>) {
+    ensure_game_class_cached(env);
     if BRIDGE.get().is_none() {
         if let Some(cache) = build_bridge_cache(env, clazz) {
             let _ = BRIDGE.set(cache);
@@ -1327,6 +1531,28 @@ pub fn cl_connection_status_update(status: i32) {
 }
 
 pub fn cl_set_hdr_mode(enabled: bool, metadata_le_bytes: Option<&[u8]>) {
+    let next_hdr = NdkHdrConfig::from_control_event(enabled, metadata_le_bytes);
+    if let Ok(mut guard) = CURRENT_NDK_HDR.lock() {
+        *guard = next_hdr;
+    }
+    #[cfg(unix)]
+    if is_ndk_video_active() {
+        if let Some(active) = ACTIVE_NDK_VIDEO_DECODER.lock().ok().and_then(|g| g.clone()) {
+            match active.decoder.set_hdr_mode(next_hdr) {
+                Ok(true) => {
+                    NDK_REATTACH_NEEDS_IDR.store(true, Ordering::Release);
+                    eprintln!(
+                        "piulink-android-core: ndk hdr mode updated (enabled={enabled}, static_info={}) -> requesting IDR",
+                        next_hdr.static_info.is_some()
+                    );
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    eprintln!("piulink-android-core: ndk set_hdr_mode failed: {err}");
+                }
+            }
+        }
+    }
     with_env((), |env, c| {
         let _ = env.with_local_frame(4, |env| {
             let meta_arr = if enabled {

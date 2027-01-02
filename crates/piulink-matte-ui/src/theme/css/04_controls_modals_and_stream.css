@@ -579,7 +579,7 @@
   box-sizing: border-box;
   border-radius: 14px;
   border: 1px solid var(--line);
-  background: var(--piu-card-bg);
+  background: var(--piu-surface-elevated);
   box-shadow: var(--piu-shadow-soft);
   padding: 12px 14px;
   display: flex;
@@ -593,9 +593,16 @@
   align-items: center;
   flex-wrap: wrap;
 }
+#piulink-demo[data-piu-theme="dark"] .p-update-banner,
 #piulink-app[data-piu-theme="dark"] .p-update-banner {
   border-color: rgba(148, 183, 255, 0.30);
   background: linear-gradient(135deg, rgba(50, 97, 231, 0.22), rgba(24, 31, 46, 0.92));
+}
+@media (prefers-color-scheme: dark) {
+  :is(#piulink-demo, #piulink-app)[data-piu-theme="system"] .p-update-banner {
+    border-color: rgba(148, 183, 255, 0.30);
+    background: linear-gradient(135deg, rgba(50, 97, 231, 0.22), rgba(24, 31, 46, 0.92));
+  }
 }
 .p-notice-copy {
   flex: 1 1 220px;
@@ -641,6 +648,6 @@
   line-height: 1;
 }
 .p-notice-close:hover {
-  background: var(--piu-hover-subtle);
+  background: var(--piu-surface-control);
   color: var(--ink);
 }

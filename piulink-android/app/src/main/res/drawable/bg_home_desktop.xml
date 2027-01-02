@@ -1,9 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ripple xmlns:android="http://schemas.android.com/apk/res/android" android:color="#2E141517">
     <item>
-        <shape android:shape="rectangle">
-            <solid android:color="@color/home_device_action" />
-            <corners android:radius="999dp" />
-        </shape>
+        <selector>
+            <item android:state_pressed="true">
+                <shape android:shape="rectangle">
+                    <solid android:color="@color/piulink_blue_pressed" />
+                    <corners android:radius="999dp" />
+                </shape>
+            </item>
+            <item android:state_focused="true">
+                <shape android:shape="rectangle">
+                    <solid android:color="@color/piulink_blue_pressed" />
+                    <stroke android:width="3dp" android:color="@color/piulink_focus_on_accent" />
+                    <corners android:radius="999dp" />
+                </shape>
+            </item>
+            <item>
+                <shape android:shape="rectangle">
+                    <solid android:color="@color/home_device_action" />
+                    <corners android:radius="999dp" />
+                </shape>
+            </item>
+        </selector>
     </item>
 </ripple>

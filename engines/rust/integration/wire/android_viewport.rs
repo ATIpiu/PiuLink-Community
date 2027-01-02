@@ -209,8 +209,8 @@ impl Viewport {
             }
         }
         if self.zoom > 1.0 {
-            self.manual_x += dx;
-            self.manual_y += dy;
+            self.manual_x = bound_free(self.manual_x + dx, self.width * self.zoom, self.left, self.right);
+            self.manual_y = bound_free(self.manual_y + dy, self.height * self.zoom, self.top, self.bottom);
         }
         self.pointer_x = f32::NAN;
         self.pointer_y = f32::NAN;
@@ -529,6 +529,17 @@ mod tests {
         assert!((0.0..300.).contains(&(0.1 * 800. * v.scale + v.y)));
         v.layout([1200., 800., 0., 0., 1200., 800.], false);
         assert_eq!((v.scale, v.x, v.y), (2., x, y));
+    }
+
+    #[test]
+    fn manual_keyboard_pinch_reverses_at_the_visible_edge() {
+        let mut v = Viewport::default();
+        v.layout([1200., 800., 0., 0., 1200., 400.], true);
+        v.pinch_and_pan(2., 300., 300., 5000., 5000.);
+        assert_eq!((v.x, v.y), (v.manual_x, v.manual_y));
+        let edge = (v.x, v.y);
+        v.pan(-10., -8.);
+        assert_eq!((v.x, v.y), (edge.0 - 10., edge.1 - 8.));
     }
 
     #[test]

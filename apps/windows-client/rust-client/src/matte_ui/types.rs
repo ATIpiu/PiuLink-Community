@@ -264,7 +264,8 @@ impl Drop for PendingPrompt {
 
 pub(super) struct ActiveFileReceiver {
     pub(super) listener: FileReceiver,
-    pub(super) _route: Option<crate::invite::Route>,
+    pub(super) route: Option<crate::invite::Route>,
+    pub(super) target: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -296,6 +297,7 @@ pub(super) enum RouteOpResult {
 
 pub(super) enum UiEvent {
     OpenHostAccess,
+    ExitFromTray,
     DevicesLoaded(Result<Vec<Device>, String>),
     DeviceReachability {
         target: String,
@@ -308,6 +310,7 @@ pub(super) enum UiEvent {
         target: String,
         device_id: String,
         display_mode: Option<String>,
+        key_mode: Option<String>,
         hud_mode: Option<String>,
     },
     Prompt(u64, Prompt, std_mpsc::Sender<Answer>),

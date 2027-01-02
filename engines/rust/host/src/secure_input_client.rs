@@ -153,7 +153,8 @@ fn inject_batch(events: &[INPUT], winlogon_only: bool) -> anyhow::Result<Option<
             }
         };
         if reply[0] != STATUS_OK {
-            return Ok((total_delivered > 0).then_some(total_delivered));
+            // An explicit rejection consumes the operation even when the count is zero.
+            return Ok(Some(total_delivered));
         }
         let delivered = usize::from(reply[1]).min(chunk.len());
         total_delivered += delivered;

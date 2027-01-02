@@ -79,6 +79,14 @@ int main(int argc, char **argv) {
                 Check([query containsObject:[NSURLQueryItem queryItemWithName:@"piulinkPrepared" value:lease]],"preserves prepared session");
             }
         }
+        NSString *host = NSUUID.UUID.UUIDString;
+        NSString *prefs = [@"PiuLink.HostStreamPrefs." stringByAppendingString:host.lowercaseString];
+        [NSUserDefaults.standardUserDefaults setObject:@{@"hostGamepadMode":@"ds4"} forKey:prefs];
+        Check([PLRequestedGamepadForHost(cert, @[@"ds5", @"ds4"], host) isEqual:@"ds4"], "Matte host preference overrides legacy mode");
+        Check(PLRequestedGamepadForHost(cert, @[@"ds5"], host) == nil, "unavailable model omitted");
+        [NSUserDefaults.standardUserDefaults setObject:@{@"hostGamepadMode":@"host"} forKey:prefs];
+        Check(PLRequestedGamepadForHost(cert, @[@"ds5"], host) == nil, "host default overrides legacy mode");
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:prefs];
         [NSUserDefaults.standardUserDefaults removeObjectForKey:key];
         puts("10 production launch/resume gamepad requests passed");
         PLSessionMicrophone *mic = [[PLSessionMicrophone alloc] initWithAddress:@"127.0.0.1" port:port certificate:cert lease:lease];

@@ -48,6 +48,29 @@ private enum Codec: String {
     var hdr: Bool { self == .hevcMain10 || self == .hevc444Main10 }
     var fullChroma: Bool { self == .hevc444 || self == .hevc444Main10 }
 
+    static func av1Supports(width: Int, height: Int, fps: Int) -> Bool {
+        guard width.isMultiple(of: 2), height.isMultiple(of: 2), (1...120).contains(fps) else {
+            return false
+        }
+        let landscape = (64...3840).contains(width) && (64...2160).contains(height)
+        let portrait = (64...2160).contains(width) && (64...3840).contains(height)
+        return landscape || portrait
+    }
+
+    static func clampForAv1(width: Int, height: Int, fps: Int) -> (width: Int, height: Int, fps: Int) {
+        let clampedFps = min(120, max(1, fps))
+        var w = max(64, width & ~1)
+        var h = max(64, height & ~1)
+        let maxW = h > w ? 2160 : 3840
+        let maxH = h > w ? 3840 : 2160
+        if w > maxW || h > maxH {
+            let scale = min(Double(maxW) / Double(w), Double(maxH) / Double(h))
+            w = min(maxW, max(64, Int(floor(Double(w) * scale)) & ~1))
+            h = min(maxH, max(64, Int(floor(Double(h) * scale)) & ~1))
+        }
+        return (w, h, clampedFps)
+    }
+
     static var supportsHDRCapture: Bool {
         #if arch(arm64)
         if #available(macOS 15.0, *) { return true }
@@ -177,6 +200,22 @@ private final class ChromaProbeResult: @unchecked Sendable {
     var matches = false
 }
 
+private final class ActiveStreamParams: @unchecked Sendable {
+    var width: Int
+    var height: Int
+    var fps: Int
+    var showsCursor: Bool
+    let queueDepth: Int
+
+    init(width: Int, height: Int, fps: Int, showsCursor: Bool, queueDepth: Int = 3) {
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.showsCursor = showsCursor
+        self.queueDepth = queueDepth
+    }
+}
+
 private struct Options {
     var width: Int?
     var height: Int?
@@ -246,15 +285,22 @@ private struct Options {
             throw CaptureFailure("Specify both --width and --height, or omit both.")
         }
         if let width, let height {
-            try Self.validateSize(width: width, height: height)
+            try Self.validateSize(width: width, height: height, codec: codec, fps: fps)
+        } else if codec == .av1 && fps > 120 {
+            throw CaptureFailure("SVT-AV1 supports frame rates between 1 and 120 FPS (requested \(fps) FPS).")
         }
         guard fps <= 240 else { throw CaptureFailure("Frame rate must be between 1 and 240.") }
     }
 
-    static func validateSize(width: Int, height: Int) throws {
+    static func validateSize(width: Int, height: Int, codec: Codec = .h264, fps: Int = 60) throws {
         guard (2...8192).contains(width), (2...8192).contains(height),
             width.isMultiple(of: 2), height.isMultiple(of: 2) else {
             throw CaptureFailure("Frame dimensions must be even and between 2 and 8192.")
+        }
+        if codec == .av1 && !Codec.av1Supports(width: width, height: height, fps: fps) {
+            throw CaptureFailure(
+                "SVT-AV1 supports even dimensions between 64x64 and 3840x2160 (or 2160x3840 portrait) at 1-120 FPS (requested \(width)x\(height)@\(fps))."
+            )
         }
     }
 }
@@ -349,11 +395,22 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
             _ = VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
+            _ = VTSessionSetProperty(
+                encoder,
+                key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                value: kCFBooleanTrue
+            )
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: fps * 2))
+            _ = VTSessionSetProperty(
+                encoder,
+                key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+                value: NSNumber(value: 2.0)
+            )
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitrate))
             let bytesPerSecond = max(bitrate / 8, 125_000)
-            let dataRateLimits: [NSNumber] = [NSNumber(value: bytesPerSecond * 3 / 2), NSNumber(value: 1)]
+            // Keep short-term bursts tighter (1.25x instead of 1.5x) to reduce Wi-Fi queue spikes / RTT jitter.
+            let dataRateLimits: [NSNumber] = [NSNumber(value: bytesPerSecond * 5 / 4), NSNumber(value: 1)]
             _ = VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits as CFArray)
             try codec.configureProfile(encoder)
             let preparation = VTCompressionSessionPrepareToEncodeFrames(encoder)
@@ -400,7 +457,7 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
     /// Must be invoked on `captureQueue`.
     /// Keeps the existing encoder active if creating or preparing the replacement fails.
     func reconfigure(width: Int, height: Int, fps: Int, bitrate: Int) throws {
-        try Options.validateSize(width: width, height: height)
+        try Options.validateSize(width: width, height: height, codec: codec, fps: fps)
         let newChromaInput = codec.fullChroma ? try FullChromaInput(codec, width: width, height: height) : nil
         try createEncoder(width: width, height: height, fps: fps, bitrate: bitrate)
         lastImage = nil
@@ -658,6 +715,7 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
 
         let prefix: [UInt8] = [0, 0, 0, 1]
         var result = Data()
+        result.reserveCapacity(size + 32)
         let lengthSize = Int(nalLengthBytes)
         var offset = 0
         var idr = false
@@ -687,6 +745,7 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
             throw CaptureFailure("VideoToolbox returned \(visibleDimensions) instead of \(dimensions).")
         }
         var withParameters = Data()
+        withParameters.reserveCapacity(result.count + parameterCount * 64)
         for index in 0..<parameterCount {
             var bytes: UnsafePointer<UInt8>?
             var count = 0
@@ -1115,6 +1174,39 @@ private struct Capture {
     }
 
     @available(macOS 13.0, *)
+    private static func makeStreamConfiguration(
+        options: Options,
+        width: Int,
+        height: Int,
+        fps: Int,
+        showsCursor: Bool,
+        queueDepth: Int = 3
+    ) -> SCStreamConfiguration {
+        let configuration: SCStreamConfiguration
+        if #available(macOS 15.0, *), options.codec.hdr {
+            configuration = SCStreamConfiguration(preset: .captureHDRStreamCanonicalDisplay)
+            configuration.colorSpaceName = CGColorSpace.itur_2100_PQ
+            if !options.codec.fullChroma {
+                configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020
+            }
+        } else {
+            configuration = SCStreamConfiguration()
+            configuration.colorSpaceName = CGColorSpace.itur_709
+            if !options.codec.fullChroma {
+                configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+            }
+        }
+        configuration.width = width
+        configuration.height = height
+        configuration.minimumFrameInterval = CMTime(value: 1, timescale: Int32(fps))
+        configuration.queueDepth = queueDepth
+        configuration.pixelFormat = options.codec.capturePixelFormat
+        configuration.showsCursor = showsCursor
+        configuration.scalesToFit = true
+        return configuration
+    }
+
+    @available(macOS 13.0, *)
     private static func run(_ options: Options) async throws {
         if options.codec.hdr && !Codec.supportsHDRCapture {
             throw CaptureFailure("HDR screen capture requires Apple Silicon and macOS 15 or newer.")
@@ -1132,29 +1224,40 @@ private struct Capture {
             throw CaptureFailure("Display \(displayID) is unavailable for screen capture.")
         }
 
-        let width = options.width ?? (CGDisplayPixelsWide(displayID) & ~1)
-        let height = options.height ?? (CGDisplayPixelsHigh(displayID) & ~1)
-        try Options.validateSize(width: width, height: height)
-
-        let configuration: SCStreamConfiguration
-        if #available(macOS 15.0, *), options.codec.hdr {
-            configuration = SCStreamConfiguration(preset: .captureHDRStreamCanonicalDisplay)
-            configuration.colorSpaceName = CGColorSpace.itur_2100_PQ
-            if !options.codec.fullChroma { configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020 }
+        let width: Int
+        let height: Int
+        if let explicitW = options.width, let explicitH = options.height {
+            width = explicitW
+            height = explicitH
         } else {
-            configuration = SCStreamConfiguration()
-            configuration.colorSpaceName = CGColorSpace.itur_709
-            if !options.codec.fullChroma {
-                configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+            let nativeW = CGDisplayPixelsWide(displayID) & ~1
+            let nativeH = CGDisplayPixelsHigh(displayID) & ~1
+            if options.codec == .av1 {
+                let clamped = Codec.clampForAv1(width: nativeW, height: nativeH, fps: options.fps)
+                width = clamped.width
+                height = clamped.height
+            } else {
+                width = nativeW
+                height = nativeH
             }
         }
-        configuration.width = width
-        configuration.height = height
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: Int32(options.fps))
-        configuration.queueDepth = 2
-        configuration.pixelFormat = options.codec.capturePixelFormat
-        configuration.showsCursor = options.showsCursor
-        configuration.scalesToFit = true
+        try Options.validateSize(width: width, height: height, codec: options.codec, fps: options.fps)
+
+        let activeParams = ActiveStreamParams(
+            width: width,
+            height: height,
+            fps: options.fps,
+            showsCursor: options.showsCursor,
+            queueDepth: 3
+        )
+        let configuration = makeStreamConfiguration(
+            options: options,
+            width: activeParams.width,
+            height: activeParams.height,
+            fps: activeParams.fps,
+            showsCursor: activeParams.showsCursor,
+            queueDepth: activeParams.queueDepth
+        )
 
         let (events, completion) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let output = try CaptureOutput(
@@ -1162,7 +1265,7 @@ private struct Capture {
             bitrate: captureBitrateBps(width: width, height: height, fps: options.fps, kilobits: options.bitrateKbps),
             frameLimit: options.frames, framed: options.framed, codec: options.codec, completion: completion
         )
-        let captureQueue = DispatchQueue(label: "org.piulink.macos-capture")
+        let captureQueue = DispatchQueue(label: "org.piulink.macos-capture", qos: .userInteractive)
         let stream = SCStream(
             filter: SCContentFilter(display: display, excludingWindows: []),
             configuration: configuration,
@@ -1202,8 +1305,16 @@ private struct Capture {
                     if command == "cursor 0" || command == "cursor 1" {
                         let show = (command == "cursor 1")
                         captureQueue.async {
-                            configuration.showsCursor = show
-                            stream.updateConfiguration(configuration) { _ in }
+                            activeParams.showsCursor = show
+                            let updatedConfig = makeStreamConfiguration(
+                                options: options,
+                                width: activeParams.width,
+                                height: activeParams.height,
+                                fps: activeParams.fps,
+                                showsCursor: activeParams.showsCursor,
+                                queueDepth: activeParams.queueDepth
+                            )
+                            stream.updateConfiguration(updatedConfig) { _ in }
                         }
                     } else if command == "keyframe" {
                         output.requestKeyframe(on: captureQueue)
@@ -1212,9 +1323,16 @@ private struct Capture {
                         if parts.count >= 3,
                            let rawW = Int(parts[1]),
                            let rawH = Int(parts[2]) {
-                            let newW = rawW & ~1
-                            let newH = rawH & ~1
-                            let newFps = (parts.count >= 4 ? Int(parts[3]) : nil) ?? options.fps
+                            let alignedW = rawW & ~1
+                            let alignedH = rawH & ~1
+                            let requestedFps = (parts.count >= 4 ? Int(parts[3]) : nil) ?? options.fps
+                            let resolved: (width: Int, height: Int, fps: Int) =
+                                (options.codec == .av1 && !Codec.av1Supports(width: alignedW, height: alignedH, fps: requestedFps))
+                                ? Codec.clampForAv1(width: alignedW, height: alignedH, fps: requestedFps)
+                                : (alignedW, alignedH, requestedFps)
+                            let newW = resolved.width
+                            let newH = resolved.height
+                            let newFps = resolved.fps
                             if (2...8192).contains(newW), (2...8192).contains(newH), (1...240).contains(newFps) {
                                 captureQueue.async {
                                     let newBitrate = captureBitrateBps(
@@ -1224,22 +1342,17 @@ private struct Capture {
                                         try output.reconfigure(
                                             width: newW, height: newH, fps: newFps, bitrate: newBitrate
                                         )
-                                        let newConfig = SCStreamConfiguration()
-                                        newConfig.width = newW
-                                        newConfig.height = newH
-                                        newConfig.minimumFrameInterval = CMTime(value: 1, timescale: Int32(newFps))
-                                        newConfig.queueDepth = configuration.queueDepth
-                                        newConfig.pixelFormat = configuration.pixelFormat
-                                        newConfig.showsCursor = configuration.showsCursor
-                                        newConfig.scalesToFit = true
-                                        newConfig.colorSpaceName = configuration.colorSpaceName
-                                        if !options.codec.fullChroma {
-                                            newConfig.colorMatrix = configuration.colorMatrix
-                                        }
-                                        configuration.width = newW
-                                        configuration.height = newH
-                                        configuration.minimumFrameInterval = newConfig.minimumFrameInterval
-                                        configuration.scalesToFit = true
+                                        activeParams.width = newW
+                                        activeParams.height = newH
+                                        activeParams.fps = newFps
+                                        let newConfig = makeStreamConfiguration(
+                                            options: options,
+                                            width: activeParams.width,
+                                            height: activeParams.height,
+                                            fps: activeParams.fps,
+                                            showsCursor: activeParams.showsCursor,
+                                            queueDepth: activeParams.queueDepth
+                                        )
                                         stream.updateConfiguration(newConfig) { error in
                                             if let error {
                                                 FileHandle.standardError.write(

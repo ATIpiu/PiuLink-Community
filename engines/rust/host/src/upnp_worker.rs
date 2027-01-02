@@ -41,7 +41,7 @@ impl Worker {
             let agent = upnp_gateway::agent();
             let mut owned = None::<Lease>;
             while !stop.load(Ordering::Acquire) {
-                match Gateway::discover(&agent, source, ssdp) {
+                match Gateway::discover(&agent, source, ssdp, stop) {
                     Ok(gateway) if !stop.load(Ordering::Acquire) => {
                         if !owned
                             .as_ref()
@@ -165,8 +165,15 @@ impl Lease {
         }
     }
 
-    fn release(self, mappings: &[Mapping]) {
+    fn release(mut self, mappings: &[Mapping]) {
+        // One budget for *all* ownership checks and deletes, including stalled HTTP.
+        let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+        self.gateway.limit_cleanup(deadline);
         for (mapping, owned) in mappings.iter().zip(self.owned) {
+            if std::time::Instant::now() >= deadline {
+                eprintln!("UPnP cleanup budget exhausted; remaining mappings not removed");
+                break;
+            }
             if owned && !upnp_policy::release(&self.gateway, *mapping, self.gateway.local) {
                 eprintln!(
                     "UPnP mapping cleanup failed: {} {}",

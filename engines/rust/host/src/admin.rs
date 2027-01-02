@@ -779,7 +779,7 @@ fn handle<R: BufRead>(
                 return Ok(Response(200, Body::Json { value, deny_frames: true }));
             }
             Some("/api/piulink/state") => {
-                let (current_app, playing) = host.sessions.status();
+                let (current_app, playing, fingerprints) = host.sessions.status_snapshot(true);
                 let (launch_pending, display_prepared) = host
                     .gate
                     .as_ref()
@@ -790,6 +790,7 @@ fn handle<R: BufRead>(
                     200,
                     json!({
                         "activeStreams": playing,
+                        "activeStreamFingerprints": fingerprints,
                         "currentApplicationId": current_app.unwrap_or(0),
                         "launchPending": launch_pending,
                         "displayPrepared": display_prepared,

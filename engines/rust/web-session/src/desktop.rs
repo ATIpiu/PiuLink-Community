@@ -276,66 +276,92 @@ fn send_key(vk: u16, scan: u16, flags: u32) {
 #[cfg(not(windows))]
 fn send_key(_vk: u16, _scan: u16, _flags: u32) {}
 
-fn virtual_key(code: &str) -> u16 {
+fn virtual_key_ext(code: &str) -> (u16, bool) {
     if code.len() == 4 && code.starts_with("Key") {
         let b = code.as_bytes()[3];
         if b.is_ascii_uppercase() {
-            return b as u16;
+            return (b as u16, false);
         }
     }
     if code.len() == 6 && code.starts_with("Digit") {
         let b = code.as_bytes()[5];
         if b.is_ascii_digit() {
-            return b as u16;
+            return (b as u16, false);
+        }
+    }
+    if code.len() == 7 && code.starts_with("Numpad") {
+        let b = code.as_bytes()[6];
+        if b.is_ascii_digit() {
+            return (96 + u16::from(b - b'0'), false);
         }
     }
     if let Some(rest) = code.strip_prefix('F') {
         if let Ok(n) = rest.parse::<u16>() {
-            if (1..=12).contains(&n) {
-                return 111 + n;
+            if (1..=24).contains(&n) {
+                return (111 + n, false);
             }
         }
     }
     match code {
-        "Enter" => 13,
-        "Escape" => 27,
-        "Backspace" => 8,
-        "Tab" => 9,
-        "Space" => 32,
-        "Delete" => 46,
-        "Insert" => 45,
-        "ArrowLeft" => 37,
-        "ArrowUp" => 38,
-        "ArrowRight" => 39,
-        "ArrowDown" => 40,
-        "Home" => 36,
-        "End" => 35,
-        "PageUp" => 33,
-        "PageDown" => 34,
-        "ShiftLeft" => 160,
-        "ShiftRight" => 161,
-        "ControlLeft" => 162,
-        "ControlRight" => 163,
-        "AltLeft" => 164,
-        "AltRight" => 165,
-        "Minus" => 189,
-        "Equal" => 187,
-        "BracketLeft" => 219,
-        "BracketRight" => 221,
-        "Backslash" => 220,
-        "Semicolon" => 186,
-        "Quote" => 222,
-        "Backquote" => 192,
-        "Comma" => 188,
-        "Period" => 190,
-        "Slash" => 191,
-        _ => 0,
+        "Enter" => (13, false),
+        "NumpadEnter" => (13, true),
+        "Escape" => (27, false),
+        "Backspace" => (8, false),
+        "Tab" => (9, false),
+        "CapsLock" => (20, false),
+        "NumLock" => (144, true),
+        "ScrollLock" => (145, false),
+        "Pause" => (19, false),
+        "PrintScreen" => (44, true),
+        "Space" => (32, false),
+        "Delete" => (46, true),
+        "Insert" => (45, true),
+        "ArrowLeft" => (37, true),
+        "ArrowUp" => (38, true),
+        "ArrowRight" => (39, true),
+        "ArrowDown" => (40, true),
+        "Home" => (36, true),
+        "End" => (35, true),
+        "PageUp" => (33, true),
+        "PageDown" => (34, true),
+        "MetaLeft" | "OSLeft" => (91, true),
+        "MetaRight" | "OSRight" => (92, true),
+        "ContextMenu" => (93, true),
+        "ShiftLeft" => (160, false),
+        "ShiftRight" => (161, false),
+        "ControlLeft" => (162, false),
+        "ControlRight" => (163, true),
+        "AltLeft" => (164, false),
+        "AltRight" => (165, true),
+        "NumpadMultiply" => (106, false),
+        "NumpadAdd" => (107, false),
+        "NumpadComma" | "NumpadSeparator" => (108, false),
+        "NumpadSubtract" => (109, false),
+        "NumpadDecimal" => (110, false),
+        "NumpadDivide" => (111, true),
+        "Minus" => (189, false),
+        "Equal" => (187, false),
+        "BracketLeft" => (219, false),
+        "BracketRight" => (221, false),
+        "Backslash" | "IntlBackslash" => (220, false),
+        "Semicolon" => (186, false),
+        "Quote" => (222, false),
+        "Backquote" => (192, false),
+        "Comma" => (188, false),
+        "Period" => (190, false),
+        "Slash" => (191, false),
+        _ => (0, false),
     }
 }
 
-fn physical_key(vk: u16, up: bool) {
+#[cfg(test)]
+fn virtual_key(code: &str) -> u16 {
+    virtual_key_ext(code).0
+}
+
+fn physical_key(vk: u16, extended: bool, up: bool) {
     let mut flags = if up { 2 } else { 0 };
-    if (33..=40).contains(&vk) || vk == 45 || vk == 46 || vk == 163 || vk == 165 {
+    if extended || (33..=40).contains(&vk) || vk == 45 || vk == 46 || vk == 163 || vk == 165 {
         flags |= 1;
     }
     send_key(vk, 0, flags);
@@ -357,7 +383,7 @@ pub struct DesktopInput {
 }
 
 struct DesktopInputState {
-    held: HashSet<u16>,
+    held: HashSet<(u16, bool)>,
     buttons: [bool; 3],
     stopped: bool,
     last_activity: Option<Instant>,
@@ -443,8 +469,8 @@ impl DesktopInput {
     }
 
     fn release_locked(st: &mut DesktopInputState) {
-        for vk in st.held.drain() {
-            physical_key(vk, true);
+        for (vk, ext) in st.held.drain() {
+            physical_key(vk, ext, true);
         }
         for (i, held) in st.buttons.iter_mut().enumerate() {
             if *held {
@@ -526,15 +552,15 @@ impl InputSink for DesktopInput {
                 }
             }
             "keydown" | "keyup" => {
-                let vk = virtual_key(&v.code);
+                let (vk, ext) = virtual_key_ext(&v.code);
                 if vk == 0 {
                     return;
                 }
                 if v.kind == "keydown" {
-                    physical_key(vk, false);
-                    st.held.insert(vk);
-                } else if st.held.remove(&vk) {
-                    physical_key(vk, true);
+                    physical_key(vk, ext, false);
+                    st.held.insert((vk, ext));
+                } else if st.held.remove(&(vk, ext)) {
+                    physical_key(vk, ext, true);
                 }
             }
             "text" => {
@@ -544,12 +570,12 @@ impl InputSink for DesktopInput {
                 for u in units {
                     match u {
                         0x0A => {
-                            physical_key(13, false);
-                            physical_key(13, true);
+                            physical_key(13, false, false);
+                            physical_key(13, false, true);
                         }
                         0x09 => {
-                            physical_key(9, false);
-                            physical_key(9, true);
+                            physical_key(9, false, false);
+                            physical_key(9, false, true);
                         }
                         _ => {
                             send_key(0, u, 4);
@@ -587,7 +613,7 @@ mod tests {
     fn input_watchdog_releases_idle_keys_and_buttons() {
         let now = Instant::now();
         let mut st = DesktopInputState {
-            held: [65u16].into_iter().collect(),
+            held: [(65u16, false)].into_iter().collect(),
             buttons: [true, false, false],
             stopped: false,
             last_activity: Some(now),
@@ -634,5 +660,25 @@ mod tests {
         // Over 256 UTF-16 units is rejected.
         let too_long = "a".repeat(257);
         assert!(sanitize_text_input_utf16(&too_long).is_none());
+    }
+
+    #[test]
+    fn virtual_key_maps_numpad_win_capslock_printscreen_and_context_menu() {
+        for d in 0u16..=9 {
+            assert_eq!(virtual_key_ext(&format!("Numpad{d}")), (96 + d, false));
+        }
+        assert_eq!(virtual_key_ext("NumpadMultiply"), (106, false));
+        assert_eq!(virtual_key_ext("NumpadAdd"), (107, false));
+        assert_eq!(virtual_key_ext("NumpadSubtract"), (109, false));
+        assert_eq!(virtual_key_ext("NumpadDecimal"), (110, false));
+        assert_eq!(virtual_key_ext("NumpadDivide"), (111, true));
+        assert_eq!(virtual_key_ext("Enter"), (13, false));
+        assert_eq!(virtual_key_ext("NumpadEnter"), (13, true));
+        assert_eq!(virtual_key_ext("MetaLeft"), (91, true));
+        assert_eq!(virtual_key_ext("MetaRight"), (92, true));
+        assert_eq!(virtual_key_ext("ContextMenu"), (93, true));
+        assert_eq!(virtual_key_ext("CapsLock"), (20, false));
+        assert_eq!(virtual_key_ext("PrintScreen"), (44, true));
+        assert_eq!(virtual_key("Numpad5"), 101);
     }
 }

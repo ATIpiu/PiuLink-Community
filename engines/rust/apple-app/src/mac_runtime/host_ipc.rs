@@ -153,6 +153,9 @@ pub(super) struct HostShared {
     pub(super) active_stream_host: Option<String>,
     pub(super) active_stream_app: Option<String>,
     pub(super) super_screen_isolate: Option<bool>,
+    pub(super) startup_update: Option<crate::state::UpdateReleaseInfo>,
+    pub(super) diagnostics_upload_in_flight: bool,
+    pub(super) diagnostics_upload_result: Option<Result<String, String>>,
 }
 
 impl Default for HostShared {
@@ -184,6 +187,9 @@ impl Default for HostShared {
             active_stream_host: None,
             active_stream_app: None,
             super_screen_isolate: None,
+            startup_update: None,
+            diagnostics_upload_in_flight: false,
+            diagnostics_upload_result: None,
         }
     }
 }
@@ -194,11 +200,19 @@ impl MacRuntime {
         reply_prefix: &str,
         cmd_builder: impl FnOnce(&str) -> String,
     ) -> Result<String, String> {
+        Self::send_shared_ipc(&self.shared, reply_prefix, cmd_builder)
+    }
+
+    pub(super) fn send_shared_ipc(
+        shared: &Arc<Mutex<HostShared>>,
+        reply_prefix: &str,
+        cmd_builder: impl FnOnce(&str) -> String,
+    ) -> Result<String, String> {
         let req_id = Uuid::new_v4().to_string();
         let line = cmd_builder(&req_id);
         let (tx, rx) = mpsc::channel();
         {
-            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
             if g.stdin.is_none() {
                 return Err("PiuLinkHost 未运行。".into());
             }
@@ -220,7 +234,7 @@ impl MacRuntime {
             .recv_timeout(Duration::from_secs(6))
             .map_err(|_| "PiuLinkHost 响应超时。".to_owned());
         if res.is_err() {
-            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
             g.pending_reqs.retain(|p| p.req_id != req_id);
         }
         res

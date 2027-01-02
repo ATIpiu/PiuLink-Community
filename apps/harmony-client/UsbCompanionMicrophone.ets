@@ -20,6 +20,7 @@ export class MicrophoneLease {
 }
 
 interface InputStatus { supported: boolean; backends?: string[] }
+const microphoneBackends = new Set<string>(['usbip', 'wasapi', 'auto', 'pipewire', 'pulse', 'pulseaudio', 'coreaudio', 'blackhole']);
 
 export function usbGamepadQuery(selected: boolean, paired: boolean, modes: string): string {
   return selected && paired && modes.split(',').some((mode: string) => mode.trim() === 'ds5') ? '&gamepad=ds5' : '';
@@ -38,10 +39,9 @@ export function usbUpgradeBackend(text: string): string {
     fields.set(key,line.slice(i+1).trim());
   }
   const backend = (fields.get('x-piulink-microphone-backend') || '').toLowerCase();
-  const allowedBackends = new Set<string>(['', 'usbip', 'wasapi', 'auto', 'pipewire', 'pulse', 'pulseaudio', 'coreaudio', 'blackhole']);
   if (fields.get('connection')?.toLowerCase() !== 'upgrade' ||
       fields.get('upgrade') !== 'piulink-microphone-v1' ||
-      !allowedBackends.has(backend))
+      (backend !== '' && !microphoneBackends.has(backend)))
     throw new Error('主机没有确认虚拟麦克风。');
   return backend || 'default';
 }
@@ -126,7 +126,7 @@ export class UsbCompanionMicrophone implements MicrophoneDataCallback {
         for (const item of info.backends as Object[]) {
           if (typeof item === 'string') {
             const normalized = item.trim().toLowerCase();
-            if (normalized.length > 0) {
+            if (microphoneBackends.has(normalized)) {
               backends.push(normalized);
             }
           }
@@ -135,7 +135,8 @@ export class UsbCompanionMicrophone implements MicrophoneDataCallback {
       const preferredBackend = backends.find((b: string) => b === 'wasapi')
         || backends.find((b: string) => b === 'usbip')
         || backends[0];
-      if (!info.supported)
+      // Older hosts may omit backends. An explicit unsupported list must not prompt for recording.
+      if (info.supported !== true || (info.backends !== undefined && backends.length === 0))
         throw new Error('主机未提供虚拟麦克风，请检查音频或 USB 驱动。');
       if (!await permission()) throw new Error('麦克风录音权限未获准。');
       this.ensureOpen();

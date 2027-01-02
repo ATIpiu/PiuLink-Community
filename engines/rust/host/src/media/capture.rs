@@ -16,12 +16,62 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use std::{
+    collections::VecDeque,
     io::{BufReader, Write},
     process::{Command, Stdio},
     sync::{mpsc, Arc},
     thread,
     time::{Duration, Instant},
 };
+
+fn capture_vendor_mismatch(encoder: Backend, adapter: &str) -> bool {
+    let name = adapter.trim().to_ascii_lowercase();
+    if name.is_empty() {
+        return false;
+    }
+    match encoder {
+        Backend::Nvenc => !name.contains("nvidia"),
+        Backend::QuickSync => !name.contains("intel"),
+        Backend::AmdVce => !name.contains("amd") && !name.contains("radeon"),
+        _ => false,
+    }
+}
+
+fn requires_native_capture(adaptive: bool, has_native: bool, cross_vendor: bool) -> bool {
+    adaptive && has_native && !cross_vendor
+}
+
+#[test]
+fn adaptive_capture_permits_raw_input_on_a_different_vendor() {
+    for (backend, adapter, required) in [
+        (Backend::Nvenc, "Intel Graphics", false),
+        (Backend::Nvenc, "NVIDIA GeForce", true),
+        (Backend::QuickSync, "AMD Radeon", false),
+        (Backend::AmdVce, "AMD Radeon", true),
+        (Backend::Nvenc, "", true),
+    ] {
+        let mismatch = capture_vendor_mismatch(backend, adapter);
+        assert_eq!(requires_native_capture(true, true, mismatch), required);
+        assert!(!requires_native_capture(false, true, mismatch));
+    }
+}
+
+// Account for every encoder/input variant against one source budget.
+// Keep a separate share of the secure recovery window for GDI.
+fn before_gdi_deadline(now: Instant, end: Instant, sources_before_gdi: usize) -> Instant {
+    let remaining = end.saturating_duration_since(now);
+    now + (remaining / (sources_before_gdi as u32 + 1)).min(Duration::from_millis(1800))
+}
+
+#[test]
+fn secure_capture_reserves_gdi_time_even_after_slow_native_and_duplication() {
+    let start = Instant::now();
+    let end = start + Duration::from_secs(6);
+    let native = before_gdi_deadline(start, end, 2);
+    let duplication = before_gdi_deadline(native, end, 1);
+    assert!(end - duplication >= Duration::from_millis(2400));
+    assert_eq!(before_gdi_deadline(end, end, 1), end);
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct CaptureTargetContext {
@@ -63,6 +113,7 @@ pub(super) struct Capture {
     pub(super) child: CaptureChild,
     pub(super) last_sent: Option<crate::video_control::SentPictures>,
     pub(super) rate_request: Option<(RateRequest, Instant, mpsc::Sender<Result<bool>>)>,
+    pub(super) queued_rate_requests: VecDeque<(RateRequest, mpsc::Sender<Result<bool>>)>,
     pub(super) desktop: Option<DesktopWorker>,
     pub(super) shared: Option<NativeFeed>,
     pub(super) hardware: Option<VendorFrames>,
@@ -77,6 +128,7 @@ pub(super) struct Capture {
 }
 impl Drop for Capture {
     fn drop(&mut self) {
+        self.abort_pending_rate_requests("desktop capture stopped");
         if self.shared.is_some() {
             self.child.stop_gracefully();
         } else {
@@ -120,11 +172,22 @@ impl Capture {
     pub(super) fn native_rate(&self) -> bool {
         matches!(self.source, DesktopSource::Native { .. })
     }
-    pub(super) fn request_rate(&mut self, request: RateRequest, reply: mpsc::Sender<Result<bool>>) {
-        if !matches!(self.source, DesktopSource::Native { .. }) {
-            let _ = reply.send(Ok(false));
-            return;
+    pub(super) fn has_pending_rate_request(&self) -> bool {
+        self.rate_request.is_some() || !self.queued_rate_requests.is_empty()
+    }
+    pub(super) fn abort_pending_rate_requests(&mut self, reason: &'static str) {
+        if let Some((_, _, reply)) = self.rate_request.take() {
+            let _ = reply.send(Err(anyhow::anyhow!(reason)));
         }
+        while let Some((_, reply)) = self.queued_rate_requests.pop_front() {
+            let _ = reply.send(Err(anyhow::anyhow!(reason)));
+        }
+    }
+    fn dispatch_rate_request_now(
+        &mut self,
+        request: RateRequest,
+        reply: mpsc::Sender<Result<bool>>,
+    ) {
         let result = self
             .child
             .stdin_mut()
@@ -139,8 +202,22 @@ impl Capture {
             Ok(()) => self.rate_request = Some((request, Instant::now(), reply)),
             Err(err) => {
                 let _ = reply.send(Err(err));
+                while let Some((_, next_reply)) = self.queued_rate_requests.pop_front() {
+                    let _ = next_reply.send(Err(anyhow::anyhow!("missing NVENC control pipe")));
+                }
             }
         }
+    }
+    pub(super) fn request_rate(&mut self, request: RateRequest, reply: mpsc::Sender<Result<bool>>) {
+        if !matches!(self.source, DesktopSource::Native { .. }) {
+            let _ = reply.send(Ok(false));
+            return;
+        }
+        if self.rate_request.is_some() {
+            self.queued_rate_requests.push_back((request, reply));
+            return;
+        }
+        self.dispatch_rate_request_now(request, reply);
     }
     pub(super) fn rate_applied(&mut self, ack: (RateRequest, u32), mode: &mut Mode) -> Result<()> {
         let (request, _, reply) = self
@@ -162,6 +239,9 @@ impl Capture {
                 "{:?} declined the target",
                 mode.encoder
             )));
+        }
+        if let Some((next_request, next_reply)) = self.queued_rate_requests.pop_front() {
+            self.dispatch_rate_request_now(next_request, next_reply);
         }
         Ok(())
     }
@@ -404,12 +484,24 @@ impl Capture {
         let has_native = sources
             .iter()
             .any(|s| matches!(s, DesktopSource::Native { .. }));
-        for (source_idx, &capture_source) in sources.iter().enumerate() {
+        let cross_vendor_hybrid = target_ctx
+            .is_some_and(|ctx| capture_vendor_mismatch(m.encoder, &ctx.adapter_name));
+        'source: for (source_idx, &capture_source) in sources.iter().enumerate() {
+            let later_gdi = if secure_desktop {
+                sources[source_idx + 1..]
+                    .iter()
+                    .position(|s| matches!(s, DesktopSource::Gdi { .. }))
+            } else {
+                None
+            };
+            let deadline = match (deadline, later_gdi) {
+                (Some(end), Some(n)) => Some(before_gdi_deadline(Instant::now(), end, n + 1)),
+                (end, _) => end,
+            };
             // A live display change must preserve the client's confirmed encoder mode,
             // except when falling back to GDI on a protected/secure desktop or when no
-            // Native source is available for the active encoder/chroma combination.
-            if m.adaptive
-                && has_native
+            // Native source is available on the active display adapter.
+            if requires_native_capture(m.adaptive, has_native, cross_vendor_hybrid)
                 && !matches!(capture_source, DesktopSource::Native { .. })
                 && !(secure_desktop && matches!(capture_source, DesktopSource::Gdi { .. }))
             {
@@ -422,23 +514,6 @@ impl Capture {
             } else {
                 m
             };
-            let cross_vendor_hybrid = target_ctx.as_ref().is_some_and(|ctx| {
-                let adapter = ctx.adapter_name.to_ascii_lowercase();
-                match m.encoder {
-                    Backend::Nvenc => {
-                        !adapter.is_empty() && !adapter.contains("nvidia")
-                    }
-                    Backend::QuickSync => {
-                        !adapter.is_empty() && !adapter.contains("intel")
-                    }
-                    Backend::AmdVce => {
-                        !adapter.is_empty()
-                            && !adapter.contains("amd")
-                            && !adapter.contains("radeon")
-                    }
-                    _ => false,
-                }
-            });
             let preferred = if cross_vendor_hybrid {
                 None
             } else {
@@ -458,7 +533,9 @@ impl Capture {
             let is_native_hw = matches!(capture_source, DesktopSource::Native { .. })
                 && matches!(m.encoder, Backend::QuickSync | Backend::Nvenc | Backend::AmdVce);
             let max_attempts = if has_later_source && !matches!(capture_source, DesktopSource::Gdi { .. }) {
-                if secure_desktop {
+                if later_gdi.is_some() {
+                    1
+                } else if secure_desktop {
                     3
                 } else if matches!(capture_source, DesktopSource::Native { .. }) && !is_native_hw {
                     3
@@ -481,14 +558,6 @@ impl Capture {
                     thread::sleep(Duration::from_millis(if secure_desktop { 200 } else { 150 }));
                 }
                 for input in preferred.clone().into_iter().chain([EncoderInput::Standard]) {
-                    ensure!(
-                        deadline.is_none_or(|end| Instant::now() < end),
-                        "{}",
-                        match target_ctx {
-                            Some(ctx) => format!("capture request expired ({})", ctx.format_log()),
-                            None => "capture request expired".to_string(),
-                        }
-                    );
                     let mut mode_variants = vec![spawn_mode];
                     // Mirror probe_ffmpeg's AMF #410 fallback: if h264_amf fails with
                     // default ultralowlatency, retry once with lowlatency.
@@ -503,14 +572,15 @@ impl Capture {
                         mode_variants.push(fallback_mode);
                     }
                     for variant_mode in mode_variants {
-                        ensure!(
-                            deadline.is_none_or(|end| Instant::now() < end),
-                            "{}",
-                            match target_ctx {
-                                Some(ctx) => format!("capture request expired ({})", ctx.format_log()),
-                                None => "capture request expired".to_string(),
+                        if deadline.is_some_and(|end| Instant::now() >= end) {
+                            if later_gdi.is_some() {
+                                continue 'source;
                             }
-                        );
+                            if let Some(ctx) = target_ctx {
+                                anyhow::bail!("capture request expired ({})", ctx.format_log());
+                            }
+                            anyhow::bail!("capture request expired");
+                        }
                         let mut capture = match Self::spawn(
                             variant_mode,
                             executable,
@@ -832,6 +902,7 @@ impl Capture {
             child,
             last_sent: None,
             rate_request: None,
+            queued_rate_requests: VecDeque::new(),
             desktop,
             shared: None,
             hardware: None,
@@ -1375,6 +1446,7 @@ mod tests {
                 child: CaptureChild::Mock(MockPipe(Arc::clone(&buf))),
                 last_sent: None,
                 rate_request: None,
+                queued_rate_requests: VecDeque::new(),
                 desktop: None,
                 shared: None,
                 hardware: None,
@@ -1449,6 +1521,7 @@ mod tests {
             child: CaptureChild::Mock(MockPipe(Arc::new(Mutex::new(Vec::new())))),
             last_sent: None,
             rate_request: None,
+            queued_rate_requests: VecDeque::new(),
             desktop: None,
             shared: None,
             hardware: None,
@@ -1517,6 +1590,7 @@ mod tests {
             child: CaptureChild::Mock(MockPipe(Arc::clone(&buf))),
             last_sent: None,
             rate_request: None,
+            queued_rate_requests: VecDeque::new(),
             desktop: None,
             shared: None,
             hardware: None,
@@ -1595,5 +1669,88 @@ mod tests {
             ctx_no_hz.format_log(),
             r#"output=0 display=<unknown> adapter="<unknown>" mode=1920x1080"#
         );
+    }
+
+    #[test]
+    fn concurrent_idr_storm_relief_and_client_rate_change_serialize_without_mismatch() {
+        use super::super::{
+            source::{CaptureChild, MockPipe},
+            TEST_STEREO_SDP,
+        };
+        use std::sync::Mutex;
+
+        let mut mode = Mode::from_sdp(TEST_STEREO_SDP, None, None).unwrap();
+        mode.encoder = Backend::Nvenc;
+        mode.bitrate_kbps = 30_000;
+
+        let pipe_buf = Arc::new(Mutex::new(Vec::new()));
+        let (_tx, frames) = crate::capture_queue::channel(2);
+        let mut capture = Capture {
+            child: CaptureChild::Mock(MockPipe(Arc::clone(&pipe_buf))),
+            last_sent: None,
+            rate_request: None,
+            queued_rate_requests: VecDeque::new(),
+            desktop: None,
+            shared: None,
+            hardware: None,
+            cursor_visible: true,
+            secure_desktop: false,
+            source: DesktopSource::Native {
+                method: "wgc",
+                index: 0,
+                monitor: 0,
+            },
+            output_id: Some("DISPLAY-1".into()),
+            hdr: None,
+            first: None,
+            clock: None,
+            frames,
+        };
+
+        // 1. Automated WAN IDR-storm relief issues `rate 18000`.
+        let (relief_tx, relief_rx) = mpsc::channel();
+        capture.request_rate(RateRequest::Manual(18_000), relief_tx);
+        assert_eq!(*pipe_buf.lock().unwrap(), b"rate 18000\n");
+
+        // 2. Before `PLRATE 18000` arrives, client sends live bitrate change `rate 12000` + `adaptive 1`.
+        let (client_rate_tx, client_rate_rx) = mpsc::channel();
+        capture.request_rate(RateRequest::Manual(12_000), client_rate_tx);
+        let (client_adapt_tx, client_adapt_rx) = mpsc::channel();
+        capture.request_rate(RateRequest::Adaptive(true), client_adapt_tx);
+
+        // Second and third requests must stay queued until the first PLRATE ack arrives.
+        assert_eq!(*pipe_buf.lock().unwrap(), b"rate 18000\n");
+        assert_eq!(capture.queued_rate_requests.len(), 2);
+
+        // 3. `PLRATE 18000` arrives -> matches active relief request, updates mode, and dispatches `rate 12000`.
+        capture
+            .rate_applied((RateRequest::Manual(18_000), 18_000), &mut mode)
+            .expect("relief ack must not fail with mismatched NVENC rate reply");
+        assert!(relief_rx.try_recv().unwrap().unwrap());
+        assert_eq!(mode.bitrate_kbps, 18_000);
+        assert_eq!(*pipe_buf.lock().unwrap(), b"rate 18000\nrate 12000\n");
+        assert_eq!(capture.queued_rate_requests.len(), 1);
+
+        // 4. `PLRATE 12000` arrives -> matches client Manual(12000) and dispatches `adaptive 1`.
+        capture
+            .rate_applied((RateRequest::Manual(12_000), 12_000), &mut mode)
+            .expect("client rate ack must succeed");
+        assert!(client_rate_rx.try_recv().unwrap().unwrap());
+        assert_eq!(mode.bitrate_kbps, 12_000);
+        assert_eq!(
+            *pipe_buf.lock().unwrap(),
+            b"rate 18000\nrate 12000\nadaptive 1\n"
+        );
+
+        // 5. `PLADAPT 1` arrives -> confirmed() == 2 -> matches Adaptive(true) and drains queue.
+        capture
+            .rate_applied(
+                (RateRequest::Adaptive(true), RateRequest::Adaptive(true).confirmed()),
+                &mut mode,
+            )
+            .expect("client adaptive ack must succeed");
+        assert!(client_adapt_rx.try_recv().unwrap().unwrap());
+        assert!(mode.adaptive);
+        assert!(!capture.has_pending_rate_request());
     }
 }

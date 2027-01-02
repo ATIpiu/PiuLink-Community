@@ -310,6 +310,7 @@ impl State {
             anchor,
             panel_snap,
             initial_view,
+            &self.pending_close,
         );
         self.menu_open.set(false);
         self.pointer_lock_suspended.set(false);

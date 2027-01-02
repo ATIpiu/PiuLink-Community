@@ -11,7 +11,7 @@
 </style></head><body>
 <main id="lobby"><header>PiuLink</header><h1 id="lobbyTitle">连接远程桌面</h1><p id="lobbyDetail">请求连接后，在被控电脑上核对同一个确认码。对方允许后，你可以查看桌面并使用键盘和鼠标。</p>
 <button class="primary" id="connect" type="button">请求连接</button> <button id="cancelConnect" type="button" hidden>取消连接</button> <output id="code"></output><p id="status" role="status"></p></main>
-<section id="session" hidden><nav><strong id="sessionTitle">PiuLink · 直连桌面</strong><span id="modeStatus" role="status" hidden></span><button id="voice" type="button" hidden>加入通话</button><button id="requestControl" type="button" hidden>申请控制</button><form id="textForm"><input aria-label="输入到主机" id="text" maxlength="256" placeholder="中文或手机输入"><button>输入到主机</button></form><button id="disconnect">断开</button></nav>
+<section id="session" hidden><nav><strong id="sessionTitle">PiuLink · 直连桌面</strong><span id="modeStatus" role="status" hidden></span><button id="voice" type="button" hidden>加入通话</button><button id="requestControl" type="button" hidden>申请控制</button><form id="textForm"><input aria-label="输入到主机" id="text" maxlength="256" placeholder="中文或手机输入"><button>输入到主机</button></form><button id="fullscreen" type="button">全屏</button><button id="disconnect" type="button">断开</button></nav>
 <div class="session-body"><div class="stage"><canvas id="screen" tabindex="0" aria-label="远程桌面，点击后使用键盘和鼠标"></canvas></div>
 <aside class="chat" id="chat" aria-label="演示聊天" hidden><ol id="messages" aria-live="polite"></ol><form id="chatForm"><input aria-label="聊天消息" id="chatText" maxlength="256" placeholder="发送消息"><button>发送</button></form></aside></div>
 <output id="voiceStatus" role="status"></output><audio id="callAudio" hidden></audio></section>

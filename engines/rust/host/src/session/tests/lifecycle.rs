@@ -485,3 +485,71 @@ fn with_live_capture_succeeds_for_primary_when_two_sessions_active() {
         .with_live_capture(&secondary_lease, &secondary_digest, |_| Ok(()))
         .is_err());
 }
+
+#[test]
+fn same_owner_quick_reconnect_without_replacesession_preempts_ghost_session_instead_of_sharing() {
+    let ghost_done = Arc::new(AtomicBool::new(false));
+    let mut ghost = active_session(b"client-a".to_vec(), ghost_done.clone());
+    ghost.playing.store(true, Ordering::Release);
+    let desktop_lease = DesktopLease::new(
+        DesktopRoute {
+            output: None,
+            display: None,
+            local_playback: false,
+        },
+        None,
+    );
+    ghost.desktop = Some(Arc::downgrade(&desktop_lease.0));
+    let ghost_stop = ghost.stop.clone();
+
+    let sessions = test_sessions(ghost);
+
+    // Simulate ghost worker finishing once preempted via ghost_stop.request().
+    let stop_watcher = {
+        let ghost_stop = ghost_stop.clone();
+        let ghost_done = ghost_done.clone();
+        thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if ghost_stop.flag().load(Ordering::Acquire) {
+                    ghost_done.store(true, Ordering::Release);
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            false
+        })
+    };
+
+    // Reconnect as the SAME owner `client-a` without `replacesession=1` and without `joinshared=1`
+    // (using invalid `continuousaudio` to stop cleanly right after the share-vs-preempt decision).
+    let mut q = Query::default();
+    q.insert("corever".into(), "1".into());
+    q.insert("rikeyid".into(), "1".into());
+    q.insert("rikey".into(), "00112233445566778899aabbccddeeff".into());
+    q.insert("continuousaudio".into(), "invalid".into());
+    let video = VideoSettings::default();
+    let peer = loopback();
+
+    let res = sessions.launch_after_encoder_check(
+        b"client-a",
+        None,
+        &q,
+        peer,
+        peer,
+        None,
+        &video,
+        false,
+        1,
+        None,
+    );
+    assert!(res.is_err(), "expected post-preemption continuousaudio check error");
+    assert!(
+        stop_watcher.join().unwrap(),
+        "same-owner reconnect must preempt and stop the stale ghost session rather than sharing"
+    );
+    assert!(
+        sessions.registry.lock().unwrap().active().next().is_none(),
+        "preempted ghost session must be pruned from registry"
+    );
+}

@@ -189,23 +189,41 @@ pub fn notify(kind: &str, value: &str) {
     println!("{msg}");
 }
 
-async fn run_session(
-    mut cancel_rx: watch::Receiver<bool>,
-    base: String,
-    presentation: bool,
-    mut decisions: mpsc::Receiver<Decision>,
-) -> Result<(), String> {
-    let parsed = Url::parse(&base).map_err(|_| "打洞服务地址无效".to_string())?;
+fn normalize_service_base(raw: &str) -> Result<(String, Url), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['\\', '?', '#']) {
+        return Err("打洞服务地址无效".to_string());
+    }
+    let mut parsed = Url::parse(trimmed).map_err(|_| "打洞服务地址无效".to_string())?;
     if parsed.scheme() != "https"
         || parsed.host_str().unwrap_or("").is_empty()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
-        || parsed.path() != "/piulink/"
         || parsed.query().is_some()
         || parsed.fragment().is_some()
     {
         return Err("打洞服务地址无效".to_string());
     }
+    let cur_path = parsed.path().to_string();
+    if cur_path.contains("..") || cur_path.contains("//") {
+        return Err("打洞服务地址无效".to_string());
+    }
+    if cur_path.is_empty() || cur_path == "/" {
+        parsed.set_path("/piulink/");
+    } else if !cur_path.ends_with('/') {
+        parsed.set_path(&format!("{cur_path}/"));
+    }
+    let base = parsed.to_string();
+    Ok((base, parsed))
+}
+
+async fn run_session(
+    mut cancel_rx: watch::Receiver<bool>,
+    raw_base: String,
+    presentation: bool,
+    mut decisions: mpsc::Receiver<Decision>,
+) -> Result<(), String> {
+    let (base, parsed) = normalize_service_base(&raw_base)?;
 
     let mut owner = [0u8; 32];
     let mut key = [0u8; 32];
@@ -807,5 +825,35 @@ mod tests {
 
         let oversized_sdp = signed_offer(&key, "", &id, &"x".repeat(24_001));
         assert!(!verify_offer_mac(&key, "", &oversized_sdp));
+    }
+
+    #[test]
+    fn normalize_service_base_accepts_missing_trailing_slash_and_custom_prefix() {
+        assert_eq!(
+            normalize_service_base("https://atipiu.org:8443/piulink")
+                .unwrap()
+                .0,
+            "https://atipiu.org:8443/piulink/"
+        );
+        assert_eq!(
+            normalize_service_base("https://atipiu.org:8443/piulink/")
+                .unwrap()
+                .0,
+            "https://atipiu.org:8443/piulink/"
+        );
+        assert_eq!(
+            normalize_service_base("https://atipiu.org:8443").unwrap().0,
+            "https://atipiu.org:8443/piulink/"
+        );
+        assert_eq!(
+            normalize_service_base("https://relay.example.org/custom-rendezvous")
+                .unwrap()
+                .0,
+            "https://relay.example.org/custom-rendezvous/"
+        );
+        assert!(normalize_service_base("http://atipiu.org:8443/piulink/").is_err());
+        assert!(normalize_service_base("https://user:pass@atipiu.org/piulink").is_err());
+        assert!(normalize_service_base("https://atipiu.org/piulink?from=1").is_err());
+        assert!(normalize_service_base("https://atipiu.org/piulink#hash").is_err());
     }
 }

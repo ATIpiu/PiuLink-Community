@@ -95,6 +95,7 @@ pub(crate) struct SessionDisplay {
 pub(super) struct CaptureState {
     pub(super) output: SessionDisplay,
     pub(super) streaming: bool,
+    pub(super) negotiated_codec: Option<crate::video::Codec>,
 }
 
 impl CaptureState {
@@ -102,6 +103,7 @@ impl CaptureState {
         Arc::new(Mutex::new(Self {
             output,
             streaming: false,
+            negotiated_codec: None,
         }))
     }
 }

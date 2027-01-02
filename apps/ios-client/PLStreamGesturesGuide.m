@@ -1,6 +1,16 @@
 #import "PLStreamGesturesGuide.h"
 #import "PLAndroidTheme.h"
 
+@implementation PLStreamPanelNavigationController
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (!self.isBeingDismissed && self.presentingViewController) return;
+    void (^completion)(void) = self.onPanelDismissed;
+    self.onPanelDismissed = nil;
+    if (completion) dispatch_async(dispatch_get_main_queue(), completion);
+}
+@end
+
 @interface PLStreamGesturesGuideViewController ()
 @property (nonatomic, strong) UISegmentedControl *modeControl;
 @property (nonatomic, strong) UIStackView *cardsStack;
@@ -12,7 +22,7 @@
     if (!presenter || presenter.presentedViewController) return;
     PLStreamGesturesGuideViewController *vc = [[PLStreamGesturesGuideViewController alloc] init];
     vc.absoluteTouchMode = absoluteTouch;
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    UINavigationController *nav = [[PLStreamPanelNavigationController alloc] initWithRootViewController:vc];
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
     if (@available(iOS 15.0, *)) {
         UISheetPresentationController *sheet = nav.sheetPresentationController;

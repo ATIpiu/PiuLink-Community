@@ -3,7 +3,9 @@ package com.limelight.piulink;
 import androidx.core.content.ContextCompat;
 
 import android.app.Activity;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.view.*;
 import android.widget.*;
 import com.limelight.R;
@@ -68,7 +70,7 @@ public final class HomeTabs {
             tabs[i] = new LinearLayout(activity);
             tabs[i].setOrientation(LinearLayout.VERTICAL);
             tabs[i].setGravity(Gravity.CENTER);
-            tabs[i].setBackgroundResource(ripple.resourceId);
+            tabs[i].setBackground(createTabBackground(ripple.resourceId));
             tabs[i].setFocusable(true);
             tabs[i].setContentDescription(activity.getString(titles[i]));
             tabs[i].setOnClickListener(v -> select(index));
@@ -132,6 +134,19 @@ public final class HomeTabs {
     }
     public void refresh() {
         if (selected == 1) settings.reload();
+    }
+    private Drawable createTabBackground(int rippleResId) {
+        StateListDrawable states = new StateListDrawable();
+        GradientDrawable focused = new GradientDrawable();
+        focused.setCornerRadius(dp(14));
+        focused.setColor(ContextCompat.getColor(activity, R.color.piulink_surface_pressed));
+        focused.setStroke(Math.max(2, dp(3)), ContextCompat.getColor(activity, R.color.piulink_focus));
+        states.addState(new int[]{android.R.attr.state_focused}, focused);
+        Drawable def = rippleResId != 0 ? ContextCompat.getDrawable(activity, rippleResId) : null;
+        if (def != null) {
+            states.addState(new int[]{}, def);
+        }
+        return states;
     }
     private int dp(int value) { return Math.round(value * activity.getResources().getDisplayMetrics().density); }
 }

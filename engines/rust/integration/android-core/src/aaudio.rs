@@ -6,6 +6,37 @@
 use piulink_client_engine::platform::AudioSink;
 use serde::Serialize;
 
+// Persistent across a device disconnect and AAudio stream recreation. The callback
+// must keep consuming the ring while muted so unmute never replays old speech.
+static MUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_output_muted(muted: bool) {
+    MUTED.store(muted, std::sync::atomic::Ordering::Release);
+}
+
+fn output_muted() -> bool {
+    MUTED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn silence_if_muted<T: Default + Copy>(output: &mut [T], muted: bool) {
+    if muted {
+        output.fill(T::default());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn noisy_mute_clears_pending_float_and_i16_samples() {
+    let mut floating = [0.25_f32, -0.12];
+    let mut integer = [12_i16, -7];
+    silence_if_muted(&mut integer, false);
+    assert_eq!(integer, [12, -7]);
+    silence_if_muted(&mut integer, true);
+    silence_if_muted(&mut floating, true);
+    assert_eq!(integer, [0, 0]);
+    assert_eq!(floating, [0.0, 0.0]);
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AAudioCapabilities {
@@ -775,9 +806,11 @@ mod imp {
                 }
                 offset += chunk;
             }
+            super::silence_if_muted(out_f32, super::output_muted());
         } else {
             let out = std::slice::from_raw_parts_mut(audio_data as *mut i16, sample_count);
             ctx.ring.pop_into(out);
+            super::silence_if_muted(out, super::output_muted());
         }
         AAUDIO_CALLBACK_RESULT_CONTINUE
     }
@@ -1080,6 +1113,9 @@ mod imp {
             let frames = (pcm.len() / self.channel_count.max(1)) as c_int;
             if frames <= 0 {
                 return Ok(0);
+            }
+            if super::output_muted() {
+                return Ok(frames);
             }
             let rc = unsafe {
                 (self.api.write)(

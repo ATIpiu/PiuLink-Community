@@ -164,26 +164,27 @@ fn managed_companion_active() -> bool {
 }
 
 pub(crate) fn release_leased_owned_vdd(owned_vdd: Option<&owned_vdd_client::Client>) {
-    let Some(client) = owned_vdd else {
-        return;
-    };
     if managed_companion_active() {
         return;
     }
-    if owned_vdd_lease_active()
-        && (display::safe_owned_monitor_detach().unwrap_or(false)
-            || pending_display_recovery_journal_exists())
-    {
-        let _ = client.request(owned_vdd_client::Action::Disable);
+    let lease_pending = owned_vdd_lease_active();
+    let journal_pending = pending_display_recovery_journal_exists();
+    if !lease_pending && !journal_pending {
+        return;
     }
+    recover_display_before_disabling_owned_vdd(
+        "startup orphan recovery",
+        owned_vdd,
+        lease_pending,
+        journal_pending,
+    );
 }
 
-fn trigger_companion_repair_desktop_if_installed() {
+fn run_companion_repair_desktop_blocking(timeout: Duration) -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
     let Ok(exe) = env::current_exe() else {
-        return;
+        return false;
     };
     let Some(host_exe) = exe
         .parent()
@@ -191,25 +192,141 @@ fn trigger_companion_repair_desktop_if_installed() {
         .map(|p| p.join("PiuLink.Host.exe"))
         .filter(|p| p.is_file())
     else {
-        return;
+        return false;
     };
-    if let Err(err) = std::process::Command::new(&host_exe)
+    let mut child = match std::process::Command::new(&host_exe)
         .arg("--repair-desktop")
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
     {
-        eprintln!(
-            "PiuLink Rust Host: post-session fallback could not spawn {} --repair-desktop: {err}",
-            host_exe.display()
-        );
+        Ok(child) => child,
+        Err(err) => {
+            eprintln!(
+                "PiuLink Rust Host: could not spawn {} --repair-desktop: {err}",
+                host_exe.display()
+            );
+            return false;
+        }
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    eprintln!(
+                        "PiuLink Rust Host: {} --repair-desktop timed out after {}s",
+                        host_exe.display(),
+                        timeout.as_secs()
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => {
+                eprintln!(
+                    "PiuLink Rust Host: waiting on {} --repair-desktop failed: {err}",
+                    host_exe.display()
+                );
+                return false;
+            }
+        }
     }
+}
+
+fn recover_display_before_disabling_owned_vdd_with(
+    context_label: &str,
+    lease_pending: bool,
+    journal_pending: bool,
+    mut wake_displays: impl FnMut(),
+    mut recover_display_modes: impl FnMut() -> anyhow::Result<()>,
+    mut run_companion_repair: impl FnMut() -> bool,
+    mut check_safe_detach: impl FnMut() -> bool,
+    mut fallback_ccd_detach: impl FnMut() -> bool,
+    mut disable_owned_vdd: impl FnMut() -> anyhow::Result<()>,
+) -> bool {
+    if !lease_pending && !journal_pending {
+        return false;
+    }
+    wake_displays();
+
+    // 1. Restore HDR / Mode / Topology leases FIRST while the owned VDD is still attached,
+    //    so per-monitor HDR/mode state on the VDD restores cleanly before detaching.
+    if let Err(err) = recover_display_modes() {
+        eprintln!("PiuLink Rust Host: {context_label} display_modes recovery error: {err:#}");
+    }
+
+    // 2. If companion `display-recovery.json` is pending, run `PiuLink.Host.exe --repair-desktop`
+    //    synchronously (bounded timeout) so detached physical displays are re-attached first.
+    if journal_pending {
+        let _ = run_companion_repair();
+    }
+
+    if !lease_pending {
+        return false;
+    }
+
+    // 3. Verify a physical display is active and the owned VDD is detached in CCD; if not,
+    //    invoke the pure-CCD emergency physical-display activation fallback.
+    let mut safe_to_disable = check_safe_detach();
+    if !safe_to_disable {
+        safe_to_disable = fallback_ccd_detach() && check_safe_detach();
+    }
+
+    // 4. Only disable the owned VDD after confirming an active physical display is online,
+    //    never leaving Windows with zero active displays (black screen).
+    if !safe_to_disable {
+        eprintln!(
+            "PiuLink Rust Host: {context_label} deferring owned VDD disable because no active physical display is attached yet"
+        );
+        return false;
+    }
+    if let Err(err) = disable_owned_vdd() {
+        eprintln!(
+            "PiuLink Rust Host: {context_label} failed to disable leased owned VDD: {err}"
+        );
+        return false;
+    }
+    true
+}
+
+fn recover_display_before_disabling_owned_vdd(
+    context_label: &str,
+    owned_vdd: Option<&owned_vdd_client::Client>,
+    lease_pending: bool,
+    journal_pending: bool,
+) {
+    recover_display_before_disabling_owned_vdd_with(
+        context_label,
+        lease_pending,
+        journal_pending,
+        || {
+            crate::display_power::wake();
+            let _ = crate::secure_input_client::wake_display();
+        },
+        display_modes::recover_pending,
+        || run_companion_repair_desktop_blocking(Duration::from_secs(15)),
+        || display::safe_owned_monitor_detach().unwrap_or(false),
+        || display::activate_physical_and_detach_owned_monitor().unwrap_or(false),
+        || {
+            if let Some(client) = owned_vdd {
+                client.request(owned_vdd_client::Action::Disable)?;
+            }
+            Ok(())
+        },
+    );
 }
 
 /// Post-`SessionEnded` fallback executed after a short grace delay when no new
 /// session has started: if `PiuLink.Host.exe` is NOT alive while an owned VDD
-/// lease marker or `display-recovery.json` is still pending, disable the leased
-/// owned VDD and trigger physical display recovery so the user is never left on
-/// a detached/black screen.
+/// lease marker or `display-recovery.json` is still pending, restore physical
+/// displays first and only then disable the leased owned VDD so the user is
+/// never left on a zero-display black screen.
 fn recover_orphaned_display_after_session_end(owned_vdd: Option<&owned_vdd_client::Client>) {
     if is_companion_host_alive() {
         return;
@@ -222,21 +339,12 @@ fn recover_orphaned_display_after_session_end(owned_vdd: Option<&owned_vdd_clien
     eprintln!(
         "PiuLink Rust Host: post-session fallback detected PiuLink.Host.exe is not alive (owned_vdd_lease={lease_pending}, display_recovery_journal={journal_pending}); recovering display"
     );
-    if lease_pending {
-        if let Some(client) = owned_vdd {
-            if let Err(err) = client.request(owned_vdd_client::Action::Disable) {
-                eprintln!(
-                    "PiuLink Rust Host: post-session fallback failed to disable leased owned VDD: {err}"
-                );
-            }
-        }
-    }
-    if let Err(err) = display_modes::recover_pending() {
-        eprintln!("PiuLink Rust Host: post-session fallback display_modes recovery error: {err:#}");
-    }
-    if journal_pending {
-        trigger_companion_repair_desktop_if_installed();
-    }
+    recover_display_before_disabling_owned_vdd(
+        "post-session fallback",
+        owned_vdd,
+        lease_pending,
+        journal_pending,
+    );
 }
 
 const DEFAULT_INSTALLED_HTTP_PORT: u16 = 48989;
@@ -344,42 +452,9 @@ fn migrate_host_conf_port(profile: &std::path::Path, new_port: u16) -> std::io::
     Ok(())
 }
 
-pub(crate) fn is_valid_configured_port(port: u16) -> bool {
-    if !(1024..=65514).contains(&port) {
-        return false;
-    }
-    let derived = [
-        port,
-        port - 5,
-        port + 1,
-        port + 9,
-        port + 10,
-        port + 11,
-        port + 21,
-    ];
-    !derived.iter().any(|p| (48011..=48013).contains(p))
-}
-
-pub(crate) fn parse_configured_port(config: &str) -> Option<u16> {
-    let mut selected = None;
-    for raw in config.trim_start_matches('\u{feff}').lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if key.trim().eq_ignore_ascii_case("port") {
-            if let Ok(port) = value.trim().parse::<u16>() {
-                if is_valid_configured_port(port) {
-                    selected = Some(port);
-                }
-            }
-        }
-    }
-    selected
-}
+#[path = "../configured_port.rs"]
+mod configured_port;
+pub(crate) use configured_port::{is_valid_configured_port, parse_configured_port};
 
 fn configured_installed_port(profile: &std::path::Path) -> u16 {
     std::fs::read_to_string(profile.join("host.conf"))
@@ -791,7 +866,8 @@ pub(crate) fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        companion_watchdog_backoff, managed_companion_active_from, CompanionWatchdogState,
+        companion_watchdog_backoff, managed_companion_active_from,
+        recover_display_before_disabling_owned_vdd_with, CompanionWatchdogState,
         MAX_COMPANION_WATCHDOG_FAILURES,
     };
     use std::time::Duration;
@@ -859,5 +935,121 @@ mod tests {
             assert_eq!(attempt, expected);
         }
         assert_eq!(state.record_failure(), None);
+    }
+
+    #[test]
+    fn orphaned_recovery_restores_physical_topology_before_disabling_owned_vdd_and_refuses_zero_display_disable() {
+        use std::cell::RefCell;
+
+        // 1. Companion repair restores physical display -> strict order:
+        //    wake -> display_modes::recover_pending -> companion --repair-desktop -> safe_detach -> Action::Disable.
+        let trace = RefCell::new(Vec::new());
+        let physical_restored = RefCell::new(false);
+        let disabled = recover_display_before_disabling_owned_vdd_with(
+            "test-recovery",
+            true,
+            true,
+            || trace.borrow_mut().push("wake"),
+            || {
+                trace.borrow_mut().push("display_modes");
+                Ok(())
+            },
+            || {
+                trace.borrow_mut().push("companion_repair");
+                *physical_restored.borrow_mut() = true;
+                true
+            },
+            || {
+                trace.borrow_mut().push("check_safe_detach");
+                *physical_restored.borrow()
+            },
+            || {
+                trace.borrow_mut().push("fallback_ccd_detach");
+                true
+            },
+            || {
+                assert!(
+                    *physical_restored.borrow(),
+                    "must never disable owned VDD while physical display is still detached"
+                );
+                trace.borrow_mut().push("disable_vdd");
+                Ok(())
+            },
+        );
+        assert!(disabled);
+        assert_eq!(
+            *trace.borrow(),
+            vec![
+                "wake",
+                "display_modes",
+                "companion_repair",
+                "check_safe_detach",
+                "disable_vdd",
+            ]
+        );
+
+        // 2. Companion binary missing/fails -> pure-CCD fallback detaches VDD to physical before Action::Disable.
+        let trace2 = RefCell::new(Vec::new());
+        let ccd_restored = RefCell::new(false);
+        let disabled2 = recover_display_before_disabling_owned_vdd_with(
+            "test-ccd-fallback",
+            true,
+            true,
+            || trace2.borrow_mut().push("wake"),
+            || {
+                trace2.borrow_mut().push("display_modes");
+                Ok(())
+            },
+            || {
+                trace2.borrow_mut().push("companion_repair_failed");
+                false
+            },
+            || {
+                trace2.borrow_mut().push("check_safe_detach");
+                *ccd_restored.borrow()
+            },
+            || {
+                trace2.borrow_mut().push("fallback_ccd_detach");
+                *ccd_restored.borrow_mut() = true;
+                true
+            },
+            || {
+                trace2.borrow_mut().push("disable_vdd");
+                Ok(())
+            },
+        );
+        assert!(disabled2);
+        assert_eq!(
+            *trace2.borrow(),
+            vec![
+                "wake",
+                "display_modes",
+                "companion_repair_failed",
+                "check_safe_detach",
+                "fallback_ccd_detach",
+                "check_safe_detach",
+                "disable_vdd",
+            ]
+        );
+
+        // 3. Headless / physical monitor still absent (safe_owned_monitor_detach == false):
+        //    Action::Disable MUST NOT be called, preventing zero-display black screen!
+        let vdd_disabled_called = RefCell::new(false);
+        let disabled3 = recover_display_before_disabling_owned_vdd_with(
+            "test-headless-guard",
+            true,
+            true,
+            || {},
+            || Ok(()),
+            || false,
+            || false,
+            || false,
+            || {
+                *vdd_disabled_called.borrow_mut() = true;
+                Ok(())
+            },
+        );
+        assert!(!disabled3);
+        assert!(!*vdd_disabled_called.borrow());
     }
 }

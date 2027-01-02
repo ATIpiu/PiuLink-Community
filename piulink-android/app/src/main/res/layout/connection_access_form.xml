@@ -125,7 +125,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="48dp"
                 android:layout_marginEnd="4dp"
-                android:background="?android:attr/selectableItemBackgroundBorderless"
+                android:background="@drawable/bg_dialog_choice"
                 android:fontFamily="sans-serif-medium"
                 android:minWidth="56dp"
                 android:paddingHorizontal="10dp"

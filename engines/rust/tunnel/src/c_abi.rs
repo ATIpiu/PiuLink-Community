@@ -135,7 +135,14 @@ pub unsafe extern "C" fn pl_tunnel_stats_json(session: *const TunnelSession) -> 
     let json = if session.is_null() {
         "{}".to_owned()
     } else {
-        serde_json::to_string(&(*session).stats()).unwrap_or_else(|_| "{}".into())
+        let session = &*session;
+        let mut value = serde_json::json!(session.stats());
+        if session.alive() {
+            value["listenHost"] = serde_json::json!(session.listen_host());
+            value["tcpPortMap"] = serde_json::json!(&session.tcp_port_map);
+            value["udpPortMap"] = serde_json::json!(&session.udp_port_map);
+        }
+        value.to_string()
     };
     CString::new(json).map(CString::into_raw).unwrap_or(ptr::null_mut())
 }

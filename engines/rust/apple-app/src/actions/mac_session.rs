@@ -47,6 +47,65 @@ fn should_block_self_connect(target: &str) -> bool {
 }
 
 impl AppleAppController {
+    #[cfg(target_os = "macos")]
+    fn offer_read_access(
+        &mut self,
+        action: &str,
+        device: &crate::state::DeviceEntry,
+        path: &str,
+        error: &str,
+    ) -> Option<DispatchResult> {
+        if self.pending_read.is_some() || self.state.awaiting_access
+            || !matches!(action, "refresh-apps" | "refresh-displays" | "transfer-roots" | "transfer-list")
+            || !(error.contains(crate::client_companion::PAIRING_GUIDANCE)
+                || matches!(error, "paired_tls_required" | "device_authorization_required" | "device_not_paired"))
+            || should_block_self_connect(&device.address)
+        {
+            return None;
+        }
+        self.pending_read = Some((action.to_owned(), device.id.clone(), path.to_owned()));
+        self.pending_connect_app = None;
+        self.pending_connect_device_id = Some(device.id.clone());
+        self.state.awaiting_access = true;
+        self.state.connecting = false;
+        self.state.form_error = None;
+        self.state.modal = Some("authorization".into());
+        self.state.prompt = Some(PromptState {
+            title: "读取主机信息需要授权".into(),
+            waiting: false,
+            host: device.name.clone(),
+            fingerprint: String::new(),
+            message: "请输入主机连接密码或请求主机确认。授权后只重试本次读取。".into(),
+            can_request_owner: true,
+            confirm: "授权并重试".into(),
+            error: None,
+            remaining_attempts: None,
+        });
+        Some(DispatchResult::ok(action, "请先完成设备授权。"))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn resume_read(&mut self, authorized_device: &str) -> DispatchResult {
+        let Some((action, id, path)) = self.pending_read.clone() else {
+            return DispatchResult::err("authorization", "读取请求已经取消。");
+        };
+        let selected_only = matches!(action.as_str(), "refresh-apps" | "refresh-displays");
+        let result = if id != authorized_device
+            || !self.state.devices.iter().any(|device| device.id == id)
+            || (selected_only && self.state.selected_device_id.as_deref() != Some(&id))
+        {
+            DispatchResult::err(&action, "原目标设备已变更，已取消读取。")
+        } else {
+            // Keep pending_read set during the single retry so another rejection
+            // cannot recursively prompt or fall through to a stream launch.
+            self.try_dispatch_mac_session(&action, &serde_json::json!({"id": id, "path": path}))
+                .unwrap_or_else(|| DispatchResult::err(&action, "主机信息读取失败。"))
+        };
+        self.pending_read = None;
+        self.state.status = result.message.clone();
+        result
+    }
+
     pub(super) fn try_dispatch_mac_session(
         &mut self,
         action: &str,
@@ -54,7 +113,23 @@ impl AppleAppController {
     ) -> Option<DispatchResult> {
         Some(match action {
             // --- Streaming / Connection / Auth / Wake / SSH / Files ---
+            "connect-device" => {
+                if let Some(id) = payload
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if self.state.devices.iter().any(|d| d.id == id) {
+                        self.state.selected_device_id = Some(id.to_owned());
+                    }
+                }
+                return self.try_dispatch_mac_session("connect", payload);
+            }
             "connect" | "open-app" => {
+                if self.pending_read.is_some() {
+                    return Some(DispatchResult::err(action, "请先完成或取消当前读取授权。"));
+                }
                 #[allow(unused_variables)]
                 let app_name = payload
                     .get("app")
@@ -269,6 +344,7 @@ impl AppleAppController {
                     rt.cancel_background_approval();
                     rt.stop_stream();
                 }
+                self.pending_read = None;
                 self.pending_connect_app = None;
                 self.pending_connect_device_id = None;
                 self.active_stream_device_id = None;
@@ -300,6 +376,7 @@ impl AppleAppController {
                             if let Some(ref mut rt) = self.mac_rt {
                                 rt.cancel_background_approval();
                             }
+                            self.pending_read = None;
                             self.pending_connect_app = None;
                             self.pending_connect_device_id = None;
                             self.state.awaiting_access = false;
@@ -346,6 +423,9 @@ impl AppleAppController {
                             self.state.modal = None;
                             self.state.prompt = None;
                             self.state.form_error = None;
+                            if self.pending_read.is_some() {
+                                return Some(self.resume_read(&dev_clone.id));
+                            }
                             let effective_stream = self.effective_stream_for(&dev_clone.id);
                             if let Some(ref mut rt) = self.mac_rt {
                                 if let Err(err) = rt.launch_stream(
@@ -410,7 +490,7 @@ impl AppleAppController {
                         .pending_connect_device_id
                         .as_deref()
                         .and_then(|id| self.state.devices.iter().find(|d| d.id == id).cloned())
-                        .or_else(|| self.selected_device_mut().cloned())
+                        .or_else(|| if self.pending_read.is_none() { self.selected_device_mut().cloned() } else { None })
                     else {
                         return Some(DispatchResult::err(action, "请先选择要连接的设备。"));
                     };
@@ -435,6 +515,9 @@ impl AppleAppController {
                             self.state.modal = None;
                             self.state.prompt = None;
                             self.state.form_error = None;
+                            if self.pending_read.is_some() {
+                                return Some(self.resume_read(&dev_clone.id));
+                            }
                             let effective_stream = self.effective_stream_for(&dev_clone.id);
                             if let Some(ref mut rt) = self.mac_rt {
                                 if let Err(err) = rt.launch_stream(
@@ -557,6 +640,9 @@ impl AppleAppController {
                             return Some(DispatchResult::ok(action, msg));
                         }
                         Err(err) => {
+                            if let Some(prompt) = self.offer_read_access(action, &dev, "", &err) {
+                                return Some(prompt);
+                            }
                             let msg = if dev.apps.is_empty() {
                                 format!("刷新应用列表失败：{err}")
                             } else {
@@ -612,6 +698,9 @@ impl AppleAppController {
                             return Some(DispatchResult::ok(action, msg));
                         }
                         Err(err) => {
+                            if let Some(prompt) = self.offer_read_access(action, &dev, "", &err) {
+                                return Some(prompt);
+                            }
                             self.state.form_error = Some(err.clone());
                             self.state.status = err.clone();
                             return Some(DispatchResult::err(action, err));
@@ -627,13 +716,41 @@ impl AppleAppController {
                     .or_else(|| payload.get("id"))
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                self.state.selected_display_id = selected_id.clone();
-                self.state.stream.display_id = selected_id.unwrap_or_default();
+                let global = self.state.stream.clone();
+                let Some(device) = self.selected_device_mut() else {
+                    return Some(DispatchResult::err(action, "请先选择目标设备。"));
+                };
+                device.stream_override.get_or_insert(global).display_id =
+                    selected_id.clone().unwrap_or_default();
+                self.state.selected_display_id = selected_id;
                 for disp in &mut self.state.displays {
                     disp.selected =
                         Some(disp.id.as_str()) == self.state.selected_display_id.as_deref();
                 }
                 DispatchResult::ok(action, "已选择目标显示器。")
+            }
+            "reset-host-settings" => {
+                let scope = payload.get("scope").and_then(Value::as_str).unwrap_or("").trim();
+                let Some(device) = self.state.devices.iter_mut()
+                    .find(|d| !scope.is_empty() && scope != "__global__" && d.id == scope) else {
+                    return Some(DispatchResult::err(action, "请先选择要重置的设备。"));
+                };
+                device.stream_override = None;
+                if self.state.selected_device_id.as_deref() == Some(scope) {
+                    let id = &self.state.stream.display_id;
+                    self.state.selected_display_id = (!id.is_empty()).then(|| id.clone());
+                    for disp in &mut self.state.displays {
+                        disp.selected = disp.id == *id;
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(rt) = self.mac_rt.as_mut() {
+                    if rt.stream_child.is_some() && self.active_stream_device_id.as_deref() == Some(scope) {
+                        rt.update_clipboard_sync(&self.state.stream);
+                    }
+                }
+                self.state.status = "该设备已恢复全局默认设置。".into();
+                DispatchResult::ok(action, self.state.status.clone())
             }
             "save-settings" | "pick-engine" | "reset-engine" => {
                 if action == "reset-engine" {
@@ -731,6 +848,12 @@ impl AppleAppController {
                     } else {
                         self.state.stream.clone()
                     };
+                    #[cfg(target_os = "macos")]
+                    let clipboard_settings = |s: &crate::state::StreamSettingsState| {
+                        (s.mac_clipboard, s.share_clipboard, s.clipboard_privacy_filter)
+                    };
+                    #[cfg(target_os = "macos")]
+                    let old_clipboard_settings = clipboard_settings(&working);
                     if let Some(v) = read_str("resolution") {
                         let trimmed = v.trim();
                         if trimmed.eq_ignore_ascii_case("match_client")
@@ -805,7 +928,7 @@ impl AppleAppController {
                     #[cfg_attr(not(target_os = "macos"), allow(unused_variables, unused_assignments))]
                     let mut updated_cursor_scale: Option<u16> = None;
                     if let Some(v) = read_u32("cursorScalePercent").or_else(|| read_u32("cursor_scale_percent")) {
-                        let clamped = (v as u16).clamp(1, 200);
+                        let clamped = v.clamp(1, 200) as u16;
                         working.cursor_scale_percent = clamped;
                         updated_cursor_scale = Some(clamped);
                     }
@@ -921,35 +1044,32 @@ impl AppleAppController {
                             self.state.selected_display_id = (!v.is_empty()).then_some(v);
                         }
                     }
+                    #[cfg(target_os = "macos")]
+                    if let Some(rt) = self.mac_rt.as_mut() {
+                        let applies_to_active = match scoped_device_idx {
+                            Some(idx) => self.active_stream_device_id.as_deref()
+                                .is_some_and(|aid| aid == self.state.devices[idx].id),
+                            None => self.active_stream_device_id.as_deref()
+                                .and_then(|aid| self.state.devices.iter().find(|d| d.id == aid))
+                                .is_none_or(|d| d.stream_override.is_none()),
+                        };
+                        if applies_to_active && rt.stream_child.is_some() {
+                            if clipboard_settings(&working) != old_clipboard_settings {
+                                rt.update_clipboard_sync(&working);
+                            }
+                            if let Some(pct) = updated_cursor_scale {
+                                let _ = rt.send_live_ipc_command(serde_json::json!({
+                                    "protocolVersion": 1,
+                                    "command": "setCursorScale",
+                                    "value": pct,
+                                }));
+                            }
+                        }
+                    }
                     if let Some(idx) = scoped_device_idx {
                         self.state.devices[idx].stream_override = Some(working);
                     } else {
                         self.state.stream = working;
-                    }
-                    #[cfg(target_os = "macos")]
-                    if let Some(pct) = updated_cursor_scale {
-                        if self.state.live_stream.active {
-                            let applies_to_active = match scoped_device_idx {
-                                Some(idx) => self
-                                    .active_stream_device_id
-                                    .as_deref()
-                                    .is_some_and(|aid| aid == self.state.devices[idx].id),
-                                None => self
-                                    .active_stream_device_id
-                                    .as_deref()
-                                    .and_then(|aid| self.state.devices.iter().find(|d| d.id == aid))
-                                    .is_none_or(|d| d.stream_override.is_none()),
-                            };
-                            if applies_to_active {
-                                if let Some(ref rt) = self.mac_rt {
-                                    let _ = rt.send_live_ipc_command(serde_json::json!({
-                                        "type": "command",
-                                        "cmd": "set-cursor-scale",
-                                        "value": pct,
-                                    }));
-                                }
-                            }
-                        }
                     }
                 }
                 self.state.status = "设置已保存。".into();
@@ -1243,12 +1363,20 @@ impl AppleAppController {
                     .as_deref()
                     .and_then(|rid| dev.routes.iter().find(|r| r.id == rid))
                     .map(|r| r.address.as_str());
-                let Some(url) = preferred_addr
-                    .and_then(Self::format_ssh_url)
-                    .or_else(|| Self::format_ssh_url(&dev.address))
+                let Some((_target, url)) = preferred_addr.into_iter()
+                    .chain(std::iter::once(dev.address.as_str()))
+                    .find_map(|addr| Self::format_ssh_url(addr).map(|url| (addr, url)))
                 else {
                     return Some(DispatchResult::err(action, "当前线路不支持 SSH。"));
                 };
+                #[cfg(target_os = "macos")]
+                if let Some(rt) = self.mac_rt.as_ref() {
+                    if let Err(err) = rt.check_system_ssh(dev, _target) {
+                        self.state.toast = Some(err.clone());
+                        self.state.form_error = Some(err.clone());
+                        return Some(DispatchResult::err(action, err));
+                    }
+                }
                 self.state.last_ssh_url = Some(url.clone());
                 let mut res = DispatchResult::ok(action, "已生成 SSH 连接地址。");
                 res.ssh_url = Some(url);
@@ -1265,6 +1393,31 @@ impl AppleAppController {
                 }
                 let _is_dir = action == "transfer-folder"
                     || payload.get("directory").and_then(Value::as_bool) == Some(true);
+                #[cfg(target_os = "macos")]
+                if action != "host-send-files" {
+                    if let Some(rt) = self.mac_rt.as_ref() {
+                        let Some(dev) = self.device_by_id_or_selected(payload) else {
+                            return Some(DispatchResult::err(action, "请先选择目标主机。"));
+                        };
+                        if std::path::Path::new(path).is_dir() != _is_dir {
+                            return Some(DispatchResult::err(action, "所选路径的文件类型不匹配。"));
+                        }
+                        match rt.transfer_upload(dev, path, "") {
+                            Ok(_) => {
+                                let msg = if _is_dir { "已将文件夹作为 tar 归档发送到所选主机收件箱。" }
+                                    else { "已发送到所选主机收件箱。" };
+                                self.state.status = msg.to_owned();
+                                self.state.toast = Some(msg.to_owned());
+                                return Some(DispatchResult::ok(action, msg));
+                            }
+                            Err(err) => {
+                                self.state.toast = Some(err.clone());
+                                self.state.form_error = Some(err.clone());
+                                return Some(DispatchResult::err(action, err));
+                            }
+                        }
+                    }
+                }
                 #[cfg(target_os = "macos")]
                 if let Some(rt) = self.mac_rt.as_mut() {
                     match rt.send_host_files(path, _is_dir) {
@@ -1404,9 +1557,7 @@ impl AppleAppController {
                                 let msg = format!("已导出 AI 诊断 Skill 包：{}", path.display());
                                 self.state.toast = Some(msg.clone());
                                 res.message = msg;
-                                if let Some(parent) = path.parent() {
-                                    res.external_url = Some(format!("file://{}", parent.display()));
-                                }
+                                res.external_url = Some(format!("file://{}", path.display()));
                             }
                             Err(err) => {
                                 self.state.toast = Some(err.clone());
@@ -1422,9 +1573,7 @@ impl AppleAppController {
                                 let msg = format!("已导出 AI 诊断报告：{}", path.display());
                                 self.state.toast = Some(msg.clone());
                                 res.message = msg;
-                                if let Some(parent) = path.parent() {
-                                    res.external_url = Some(format!("file://{}", parent.display()));
-                                }
+                                res.external_url = Some(format!("file://{}", path.display()));
                             }
                             Err(err) => {
                                 self.state.toast = Some(err.clone());
@@ -1464,10 +1613,20 @@ impl AppleAppController {
                                 .cloned()
                                 .or_else(|| val.as_array().cloned())
                                 .unwrap_or_default();
+                            self.state.transfer_browser = Some(serde_json::json!({
+                                "hostId": dev.id,
+                                "transferUpload": val["capabilities"]["transferUpload"].as_bool(),
+                                "fileReceiver": val["capabilities"]["fileReceiverPort"].as_u64().is_some_and(|p| (1..=65535).contains(&p)),
+                            }));
                             self.state.transfer_roots = roots;
+                            self.state.transfer_path.clear();
+                            self.state.transfer_entries.clear();
                             return Some(DispatchResult::ok(action, "已获取远程文件根目录。"));
                         }
                         Err(err) => {
+                            if let Some(prompt) = self.offer_read_access(action, &dev, "", &err) {
+                                return Some(prompt);
+                            }
                             self.state.form_error = Some(err.clone());
                             return Some(DispatchResult::err(action, err));
                         }
@@ -1501,10 +1660,17 @@ impl AppleAppController {
                                 .and_then(Value::as_str)
                                 .unwrap_or(path)
                                 .to_owned();
+                            if self.state.transfer_browser.as_ref().and_then(|v| v["hostId"].as_str()) != Some(dev.id.as_str()) {
+                                self.state.transfer_roots.clear();
+                                self.state.transfer_browser = Some(serde_json::json!({ "hostId": dev.id }));
+                            }
                             self.state.transfer_entries = entries;
                             return Some(DispatchResult::ok(action, "已获取远程目录列表。"));
                         }
                         Err(err) => {
+                            if let Some(prompt) = self.offer_read_access(action, &dev, path, &err) {
+                                return Some(prompt);
+                            }
                             self.state.form_error = Some(err.clone());
                             return Some(DispatchResult::err(action, err));
                         }
@@ -1563,7 +1729,7 @@ impl AppleAppController {
                     .get("remoteDir")
                     .or_else(|| payload.get("dir"))
                     .and_then(Value::as_str)
-                    .unwrap_or(&self.state.transfer_path)
+                    .unwrap_or("")
                     .to_owned();
                 #[cfg(target_os = "macos")]
                 if let Some(ref rt) = self.mac_rt {
@@ -1624,7 +1790,7 @@ impl AppleAppController {
                 let remote_dir = payload
                     .get("remoteDir")
                     .and_then(Value::as_str)
-                    .unwrap_or(&self.state.transfer_path)
+                    .unwrap_or("")
                     .to_owned();
                 #[cfg(target_os = "macos")]
                 if let Some(ref rt) = self.mac_rt {
@@ -1717,6 +1883,60 @@ impl AppleAppController {
 #[cfg(test)]
 mod drop_tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn authorization_retries_one_read_without_dispatching_a_stream_or_write() {
+        for action in ["refresh-apps", "refresh-displays", "transfer-roots", "transfer-list"] {
+            // Omit the runtime so the retry cannot reach any real device or persisted identity.
+            let mut controller = AppleAppController::new(true);
+            controller.state.devices.push(crate::state::DeviceEntry {
+                id: "read-test".into(),
+                name: "This Mac".into(),
+                host_name: "This Mac".into(),
+                remark: String::new(),
+                address: "192.0.2.17:45989".into(),
+                favorite: false,
+                paired: false,
+                recent: true,
+                authorization_required: false,
+                invite: false,
+                can_disconnect_p2p: false,
+                mac_address: None,
+                invite_link: None,
+                access_marker: false,
+                preferred_route_id: None,
+                routes: Vec::new(),
+                history: Vec::new(),
+                apps: vec!["Desktop".into()],
+                stream_override: None,
+            });
+            controller.state.selected_device_id = Some("read-test".into());
+            let device = controller.state.devices.last().unwrap().clone();
+            let error = "paired_tls_required";
+            assert!(controller.offer_read_access("transfer-upload", &device, "", error).is_none());
+            assert!(controller.offer_read_access(action, &device, "", "timeout").is_none());
+            assert!(controller.offer_read_access(action, &device, "/fixture", error).unwrap().ok);
+            assert_eq!(controller.pending_read.as_ref().unwrap().2, "/fixture");
+            assert_eq!(controller.state.modal.as_deref(), Some("authorization"));
+            assert!(controller.offer_read_access(action, &device, "", error).is_none());
+            controller.state.awaiting_access = false;
+            let retry = controller.resume_read(&device.id);
+            assert_eq!(retry.action, action);
+            assert!(controller.pending_read.is_none());
+            assert!(!controller.state.live_stream.active);
+            assert!(!controller.resume_read(&device.id).ok);
+
+            assert!(controller.offer_read_access(action, &device, "", error).is_some());
+            assert!(!controller.resume_read("another-device").ok);
+            controller.state.awaiting_access = false;
+            controller.state.live_stream.active = true;
+            assert!(controller.offer_read_access(action, &device, "", error).is_some());
+            controller.try_dispatch_mac_navigation("answer-cancel", &serde_json::json!({})).unwrap();
+            assert!(controller.pending_read.is_none());
+            assert!(controller.state.live_stream.active);
+        }
+    }
 
     #[test]
     fn send_dropped_files_dispatches_valid_paths_and_rejects_empty() {

@@ -5,7 +5,7 @@
 #![cfg(windows)]
 
 use piulink_host_core::access_authority::{DeviceAccessAuthority, DeviceOutcome};
-use piulink_host_core::companion::{enumerate_displays, DisplayInventoryResponse};
+use piulink_host_core::companion::enumerate_displays;
 use piulink_host_core::config::DEFAULT_HTTP_PORT;
 use piulink_host_core::local_access::{LocalAccessClient, WireReply, WireRequest};
 use piulink_host_core::official_links::VIRTUAL_DISPLAY_DRIVER_RELEASES;
@@ -437,7 +437,7 @@ fn e2e_local_access_every_command_and_button_matrix() {
     bad_action.action_name = Some("unknownAction".into());
     assert!(!send_err(&pipe, bad_action).is_empty());
 
-    // 10. Companion TCP port: marker 2 (fingerprint) & marker 3 (display inventory)
+    // 10. Companion TCP port: marker 2 (fingerprint) & plaintext marker 3 (paired TLS required)
     {
         let mut s2 = TcpStream::connect(("127.0.0.1", comp_port)).unwrap();
         s2.write_all(&[2]).unwrap();
@@ -446,16 +446,13 @@ fn e2e_local_access_every_command_and_button_matrix() {
         assert_eq!(std::str::from_utf8(&fp_buf).unwrap(), host_fp);
 
         let mut s3 = TcpStream::connect(("127.0.0.1", comp_port)).unwrap();
+        s3.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
         s3.write_all(&[3]).unwrap();
-        let mut len_buf = [0u8; 4];
-        s3.read_exact(&mut len_buf).unwrap();
-        let len = u32::from_be_bytes(len_buf) as usize;
-        let mut body = vec![0u8; len];
-        s3.read_exact(&mut body).unwrap();
-        let inv: DisplayInventoryResponse = serde_json::from_slice(&body).unwrap();
-        assert_eq!(inv.version, 1);
-        assert_eq!(inv.host_fingerprint, host_fp);
-        assert!(!inv.displays.is_empty());
+        match s3.read(&mut [0u8; 4]) {
+            Ok(0) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            result => panic!("unexpected plaintext display response: {result:?}"),
+        }
     }
 
     // 11. Virtual devices probe command

@@ -40,6 +40,71 @@ pub(super) fn render_script_core(
 
     const I18N = {{
       'zh-CN': {{
+        syncClipboard: '串流时同步文本剪贴板',
+        syncClipboardHint: '从下次连接起，仅在单个活动会话中双向同步新复制的文字，可能包含敏感信息。',
+        hostVddHint: "基于 Linux 内核 DRM VKMS 挂载真实虚拟显示器，无物理屏或需要独立超级屏时一键启用。",
+        hostVddTitle: "显示与虚拟屏幕（超级屏）",
+        prefCaptureSystemKeys: "全屏串流时接管系统快捷键",
+        prefCaptureSystemKeysHint: "将 Alt+Tab、Super 等系统组合键直接发送给远端主机",
+        prefCursorScale: "鼠标指针大小",
+        prefCursorScaleHint: "调整串流窗口内本地鼠标指针缩放比例（1%–200%，默认 100%）",
+        prefLockOnDisconnect: "断开串流后自动锁定远端主机",
+        prefLockOnDisconnectHint: "结束远程桌面会话时自动触发主机锁屏",
+        prefPrivacyScreen: "隐私屏（熄灭远端实体显示器）",
+        prefPrivacyScreenHint: "串流期间要求远端主机仅保留虚拟屏并熄灭实体屏幕防窥",
+        prefSmartSuperScreen: "自动匹配超级屏（虚拟显示器）",
+        prefSmartSuperScreenHint: "连接支持虚拟屏的主机时，自动切至超级屏匹配本机分辨率与比例",
+        superScreenMetaHint: "对齐 V6.6 桌面端策略：自动匹配远端虚拟屏、隐私防窥屏、断开锁屏与系统快捷键接管。",
+        superScreenMetaTitle: "超级屏与会话操控",
+        placeholder_remoteTarget: "对方的 9 位远控码，如 123 456 789（也可粘贴邀请链接 / IP）",
+        placeholder_remotePassword: "对方的临时密码或固定密码（已信任的设备可不填）",
+        placeholder_shortcutName: "自定义名称 (如 复制)",
+        placeholder_temporaryPassword: "4-32 位临时密码",
+        placeholder_generatedInvitation: "设置访问密码后自动生成邀请链接",
+        placeholder_accessPassword: "输入访问密码",
+        placeholder_sshName: "名称 (如 Workstation)",
+        placeholder_address: "主机 IP / 域名",
+        placeholder_username: "用户名",
+        placeholder_port: "端口",
+        placeholder_command: "输入远程命令...",
+        placeholder_hostName: "主机名称 (如 My-Desktop)",
+        placeholder_addTarget: "9 位远控码、邀请链接或局域网 IP (如 192.168.1.50)",
+        placeholder_httpPort: "HTTP 端口 (默认 48989)",
+        placeholder_macAddress: "MAC 地址 (可选，用于 WoL)",
+        placeholder_nickname: "设备备注名 (可选)",
+        placeholder_inviteTarget: "9 位远控码、邀请链接或局域网 IP",
+        placeholder_connectionPassword: "输入连接密码",
+        rotateOnce: "用一次切换",
+        rotate5: "5 分钟切换",
+        rotate10: "10 分钟切换",
+        rotateSpecified: "指定时间切换",
+        rotateNever: "不切换",
+        customOption: "自定义",
+        resMatch: "跟随主控端（填满屏幕）",
+        onboardButton: "新手引导",
+        vddDriver: "Linux 虚拟屏驱动 (VKMS)",
+        vddCreate: "创建虚拟屏",
+        vddRemove: "移除虚拟屏",
+        vddInstall: "复制 VKMS 安装命令",
+        vddInventory: "当前可用显示器",
+        audioSetup: "虚拟音频与外设驱动引导",
+        audioInstall: "复制安装命令",
+        audioSpeakerInstall: "复制虚拟扬声器命令",
+        inputPermission: "复制授权命令",
+        saveSimple: "保存",
+        rotationChoice: "切换策略",
+        rotationHelp: "控制临时密码自动轮换时机（默认用一次后切换）",
+        hostSaving: "正在保存主机…",
+        parsingInvitation: "正在解析邀请链接…",
+        approvalWait: "正在等待主机确认，也可以直接输入连接密码完成授权（连续错误 3 次将中止连接）。",
+        rememberPasswordLocal: "记住密码（本地保存，下次连接自动验证）",
+        historyTitle: "连接历史 · 9 位远控码记录",
+        clearCodes: "清空历史",
+        closeModal: "关闭",
+        guideHeading: "PiuLink Host · 首次使用引导",
+        skipGuide: "跳过引导",
+        guidePrevious: "← 上一步",
+        guideNext: "下一步 →",
         suiteSubtitle: 'Linux 整合端',
         navDevices: '我的设备',
         navLocalHost: '本机被控端',
@@ -75,6 +140,8 @@ pub(super) fn render_script_core(
         diagReportLabel: '本机运行环境自查结果',
         toggleTheme: '切换主题',
         remoteControlTitle: '远程控制',
+        scanLanBtn: '扫描局域网',
+        lanDiscoverTitle: '局域网在线设备扫描',
         connHistoryBtn: '连接历史',
         roleStepControl: '控制别人的电脑',
         roleStepHost: '让别人控制本机',
@@ -185,6 +252,71 @@ pub(super) fn render_script_core(
         parseAndSave: '解析并添加'
       }},
       'en-US': {{
+        syncClipboard: 'Sync clipboard text while streaming',
+        syncClipboardHint: 'From the next connection, share newly copied text both ways during a single active stream. This may include sensitive data.',
+        hostVddHint: "Use the Linux VKMS driver for a separate virtual desktop or a headless host.",
+        hostVddTitle: "Displays and virtual screens",
+        prefCaptureSystemKeys: "Send system shortcuts in fullscreen",
+        prefCaptureSystemKeysHint: "Send Alt+Tab, Super and other system shortcuts to the host.",
+        prefCursorScale: "Pointer size",
+        prefCursorScaleHint: "Scale the pointer in the streaming window (1%–200%, default 100%).",
+        prefLockOnDisconnect: "Lock the host on disconnect",
+        prefLockOnDisconnectHint: "Lock the remote computer when the session ends.",
+        prefPrivacyScreen: "Privacy screen",
+        prefPrivacyScreenHint: "Turn off physical displays and leave only the virtual screen active during streaming.",
+        prefSmartSuperScreen: "Automatically match the virtual screen",
+        prefSmartSuperScreenHint: "Match the virtual screen to your local resolution and aspect ratio when supported.",
+        superScreenMetaHint: "Configure the virtual screen, privacy screen, automatic locking and shortcut forwarding.",
+        superScreenMetaTitle: "Virtual screen and session controls",
+        placeholder_remoteTarget: "9-digit remote code, invite link or IP address",
+        placeholder_remotePassword: "Temporary or permanent password (optional for trusted devices)",
+        placeholder_shortcutName: "Custom name (e.g. Copy)",
+        placeholder_temporaryPassword: "Temporary password (4–32 characters)",
+        placeholder_generatedInvitation: "Set an access password to generate an invitation",
+        placeholder_accessPassword: "Access password",
+        placeholder_sshName: "Name (e.g. Workstation)",
+        placeholder_address: "Host IP address or domain",
+        placeholder_username: "Username",
+        placeholder_port: "Port",
+        placeholder_command: "Remote command",
+        placeholder_hostName: "Host name (e.g. My Desktop)",
+        placeholder_addTarget: "9-digit remote code, invitation or LAN IP (e.g. 192.168.1.50)",
+        placeholder_httpPort: "HTTP port (default 48989)",
+        placeholder_macAddress: "MAC address (optional, for Wake-on-LAN)",
+        placeholder_nickname: "Device nickname (optional)",
+        placeholder_inviteTarget: "9-digit remote code, invitation or LAN IP",
+        placeholder_connectionPassword: "Connection password",
+        rotateOnce: "After each use",
+        rotate5: "Every 5 minutes",
+        rotate10: "Every 10 minutes",
+        rotateSpecified: "Custom interval",
+        rotateNever: "Never",
+        customOption: "Custom",
+        resMatch: "Match client (fill screen)",
+        onboardButton: "Getting started",
+        vddDriver: "Linux virtual display driver (VKMS)",
+        vddCreate: "Create virtual screen",
+        vddRemove: "Remove virtual screen",
+        vddInstall: "Copy VKMS install command",
+        vddInventory: "Available displays",
+        audioSetup: "Virtual audio and input drivers",
+        audioInstall: "Copy install command",
+        audioSpeakerInstall: "Copy virtual speaker command",
+        inputPermission: "Copy permissions command",
+        saveSimple: "Save",
+        rotationChoice: "Rotation policy",
+        rotationHelp: "Choose when to rotate the temporary password. The default is after each use.",
+        hostSaving: "Saving host…",
+        parsingInvitation: "Reading invitation…",
+        approvalWait: "Waiting for host approval. You can also enter the connection password. Three incorrect attempts end the connection.",
+        rememberPasswordLocal: "Remember this password on this device",
+        historyTitle: "Connection history · 9-digit codes",
+        clearCodes: "Clear history",
+        closeModal: "Close",
+        guideHeading: "PiuLink Host · Getting started",
+        skipGuide: "Skip guide",
+        guidePrevious: "← Previous",
+        guideNext: "Next →",
         suiteSubtitle: 'Linux Integrated Suite',
         navDevices: 'Devices',
         navLocalHost: 'Local Host',
@@ -220,6 +352,8 @@ pub(super) fn render_script_core(
         diagReportLabel: 'Local Environment Self-Check',
         toggleTheme: 'Toggle Theme',
         remoteControlTitle: 'Remote Control',
+        scanLanBtn: 'Scan LAN',
+        lanDiscoverTitle: 'Discovered LAN Hosts',
         connHistoryBtn: 'History',
         roleStepControl: 'Control another PC',
         roleStepHost: 'Let others control this PC',
@@ -357,6 +491,10 @@ pub(super) fn render_script_core(
       document.querySelectorAll('[data-i18n]').forEach(el => {{
         const k = el.getAttribute('data-i18n');
         if (dict[k]) el.textContent = dict[k];
+      }});
+      document.querySelectorAll('[data-i18n-placeholder]').forEach(el => {{
+        const key = el.getAttribute('data-i18n-placeholder');
+        if (dict[key]) el.placeholder = dict[key];
       }});
       updateSettingsScopeHint();
     }}
@@ -685,7 +823,10 @@ pub(super) fn render_script_core(
           opt.textContent = h.name + ' (' + (h.manualAddress || h.localAddress || '-') + ')';
           fileSel.appendChild(opt);
         }}
-        const addr = h.manualAddress || h.localAddress || h.remoteAddress || '-';
+        const rawAddr = h.manualAddress || h.localAddress || h.remoteAddress || '';
+        const endpointLabel = rawAddr
+          ? `${{rawAddr}}:${{Number(h.httpPort) || 48989}}`
+          : (isZh ? 'P2P 跨网直连' : 'P2P Direct');
         const paired = h.pairState === 'paired';
         const card = document.createElement('div');
         card.className = 'pl-card pl-host-card';
@@ -697,7 +838,7 @@ pub(super) fn render_script_core(
                 <strong>${{escapeHtml(h.name)}}</strong>
                 <span class="pl-badge ${{paired ? 'ok' : 'warn'}}">${{paired ? (isZh ? '已授权' : 'Paired') : (isZh ? '待授权' : 'Unpaired')}}</span>
               </div>
-              <div class="pl-muted" style="font-size:12px;margin-top:2px;">${{escapeHtml(addr)}}:${{Number(h.httpPort) || 48989}}</div>
+              <div class="pl-muted" style="font-size:12px;margin-top:2px;">${{escapeHtml(endpointLabel)}}</div>
             </div>
           </div>
           <div class="pl-actions" style="margin-top:8px;">
@@ -1570,6 +1711,8 @@ pub(super) fn render_script_core(
         if (ps) ps.checked = !!ui.privacyScreen;
         if (ld) ld.checked = !!ui.lockOnDisconnect;
         if (sk) sk.checked = ui.captureSystemKeys !== false;
+        const cb = document.getElementById('pref-sync-clipboard');
+        if (cb) cb.checked = ui.syncClipboard === true;
       }}
     }}
 

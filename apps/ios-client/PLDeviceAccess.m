@@ -2,6 +2,7 @@
 #import "PLDiagnostics.h"
 #import "Database/TemporaryHost.h"
 #import "Crypto/CryptoManager.h"
+#import "Network/DiscoveryManager.h"
 #import "Network/PiuLinkInvite.h"
 #import "Utility/Utils.h"
 #import <Security/Security.h>
@@ -70,7 +71,7 @@ static BOOL PLIsCertMismatchError(NSError *error) {
 @interface PLDeviceAccess ()
 @property (strong) UIViewController *presenter;
 @property (strong) TemporaryHost *host;
-@property (copy) NSString *address, *gameStreamRoute, *hostID, *pin, *secret, *deviceName;
+@property (copy) NSString *address, *gameStreamRoute, *hostID, *pin, *secret, *deviceName, *lastSubmittedPassword;
 @property (nonatomic) uint16_t httpsPort, companionPort, unpairedPortHint;
 @property (nonatomic) BOOL retriedWithoutSecret, completed, approvalInFlight, passwordInFlight, challengeVisible;
 @property (nonatomic) NSInteger wrongPasswordAttempts;
@@ -256,6 +257,57 @@ static NSString * const PLRememberedPasswordService = @"com.atipiu.piulink.remem
 
 + (void)clearRememberedPasswordForHostID:(nullable NSString *)hostID {
     [self saveRememberedPassword:nil forHostID:hostID];
+}
+
++ (NSMutableDictionary<NSString *, NSString *> *)sessionReconnectPasswords {
+    static NSMutableDictionary<NSString *, NSString *> *store = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        store = [NSMutableDictionary dictionary];
+    });
+    return store;
+}
+
++ (void)setSessionReconnectPassword:(nullable NSString *)password forHostID:(nullable NSString *)hostID {
+    NSString *key = [self normalizedHostKey:hostID];
+    if (!key.length) return;
+    NSString *trimmed = [password isKindOfClass:NSString.class]
+        ? [password stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+        : nil;
+    @synchronized (PLDeviceAccess.class) {
+        NSMutableDictionary<NSString *, NSString *> *store = [self sessionReconnectPasswords];
+        if (trimmed.length > 0 && trimmed.length <= 256) {
+            store[key] = [trimmed copy];
+        } else {
+            [store removeObjectForKey:key];
+        }
+    }
+}
+
++ (BOOL)activateSessionReconnectForHostID:(nullable NSString *)hostID {
+    NSString *key = [self normalizedHostKey:hostID];
+    if (!key.length) return NO;
+    NSString *cached = nil;
+    @synchronized (PLDeviceAccess.class) {
+        cached = [[self sessionReconnectPasswords][key] copy];
+    }
+    if (cached.length > 0) {
+        [self setPendingPassword:cached forHostId:hostID];
+        return YES;
+    }
+    return NO;
+}
+
++ (void)clearSessionReconnectPasswordForHostID:(nullable NSString *)hostID {
+    NSString *key = [self normalizedHostKey:hostID];
+    @synchronized (PLDeviceAccess.class) {
+        NSMutableDictionary<NSString *, NSString *> *store = [self sessionReconnectPasswords];
+        if (key.length > 0) {
+            [store removeObjectForKey:key];
+        } else {
+            [store removeAllObjects];
+        }
+    }
 }
 
 + (NSString *)normalizedHostKey:(NSString *)hostID {
@@ -460,8 +512,12 @@ static NSString * const PLRememberedPasswordService = @"com.atipiu.piulink.remem
 + (BOOL)isPresentationLink:(NSString *)text {
     if (!text.length || text.length > 2048) return NO;
     NSURLComponents *url = [NSURLComponents componentsWithString:text];
+    NSString *path = url.percentEncodedPath ?: @"";
+    while (path.length > 1 && [path hasSuffix:@"/"]) {
+        path = [path substringToIndex:path.length - 1];
+    }
     if (![url.scheme.lowercaseString isEqual:@"https"] || !url.host.length || url.user || url.password ||
-        ![url.percentEncodedPath isEqual:@"/piulink/web"] || url.query) return NO;
+        (![path isEqual:@"/piulink/web"] && ![path hasSuffix:@"/piulink/web"])) return NO;
     NSString *fragment = url.percentEncodedFragment;
     return fragment.length == 137 &&
         [fragment rangeOfString:@"^[0-9a-f]{64}\\.[0-9a-f]{64}\\.present$" options:NSRegularExpressionSearch].location != NSNotFound;
@@ -528,15 +584,26 @@ static NSString * const PLRememberedPasswordService = @"com.atipiu.piulink.remem
         if (invite.lanOnly) {
             NSArray<NSString *> *routes = [PiuLinkInvite localAddresses:link];
             BOOL allowed = [routes containsObject:request.gameStreamRoute];
-            if (!allowed && saved.length && [saved isEqualToString:invite.hostKey]) {
-                // A paired host may publish a new port on the same invited LAN address.
-                // The subsequent connection still verifies the paired certificate and Host ID.
+            if (!allowed && request.address.length) {
+                uint16_t reqPort = [Utils addressPortStringToPort:request.gameStreamRoute];
+                if (reqPort == 0) reqPort = PLGameStreamDedicatedHTTPPort;
                 for (NSString *route in routes) {
-                    if ([request.address isEqualToString:[Utils addressPortStringToAddress:route]]) {
+                    NSString *invHost = [Utils addressPortStringToAddress:route];
+                    uint16_t invPort = [Utils addressPortStringToPort:route];
+                    if (invPort == 0) invPort = PLGameStreamDedicatedHTTPPort;
+                    if (invHost.length && [request.address caseInsensitiveCompare:invHost] == NSOrderedSame &&
+                        (reqPort == invPort ||
+                         (reqPort == PLGameStreamDedicatedHTTPPort && invPort == PLGameStreamLegacyHTTPPort) ||
+                         (reqPort == PLGameStreamLegacyHTTPPort && invPort == PLGameStreamDedicatedHTTPPort))) {
                         allowed = YES;
                         break;
                     }
                 }
+            }
+            if (!allowed && saved.length && [saved isEqualToString:invite.hostKey] &&
+                request.address.length && ![DiscoveryManager isProhibitedAddress:request.address]) {
+                // A paired LAN-only host retains its pinned TLS certificate across DHCP LAN IP or port changes.
+                allowed = YES;
             }
             if (!allowed) {
                 PLConnectionFailureDetail(@"auth", @"lan_only_mismatch", @"LanOnlyRouteMismatch", 0, -1, 0);
@@ -544,9 +611,7 @@ static NSString * const PLRememberedPasswordService = @"com.atipiu.piulink.remem
                 return;
             }
         }
-        BOOL isLoopback = [request.address isEqualToString:@"127.0.0.1"] ||
-            [request.address isEqualToString:@"::1"] ||
-            [request.address caseInsensitiveCompare:@"localhost"] == NSOrderedSame;
+        BOOL isLoopback = PLTunnelLoopback(request.address);
         // Already-paired hosts on direct LAN routes must not present a stale 120s invitation secret.
         request.secret = (saved.length && !isLoopback) ? nil : invite.secret;
         request.pin = saved.length ? saved : invite.hostKey;
@@ -756,6 +821,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
     self.host.pairState = PairStateUnpaired;
     [PLDeviceAccess clearPermitForHostID:self.hostID];
     [PLDeviceAccess clearRememberedPasswordForHostID:self.hostID];
+    [PLDeviceAccess clearSessionReconnectPasswordForHostID:self.hostID];
     [PLDeviceAccess clearWarmAuthRejectionForHostID:self.hostID];
     if (self.host) {
         [NSUserDefaults.standardUserDefaults removeObjectForKey:[PLDeviceAccess marker:self.host]];
@@ -810,6 +876,9 @@ static NSString *PLConfirmedHostPin(NSString *text) {
     grant.gameStreamRoute = self.gameStreamRoute;
     grant.companionPort = self.companionPort;
     grant.gameStreamHTTPSPort = self.httpsPort;
+    if (self.lastSubmittedPassword.length) {
+        [PLDeviceAccess setSessionReconnectPassword:self.lastSubmittedPassword forHostID:self.hostID];
+    }
     [PLDeviceAccess consumePendingPasswordForHostId:self.hostID];
     NSString *toRemember = [PLDeviceAccess consumePendingRememberPasswordForHostID:self.hostID];
     if (toRemember.length) {
@@ -923,6 +992,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
 
 - (void)verifyPasswordConcurrently:(NSString *)password {
     if (self.completed || self.attempt.cancelled || self.passwordInFlight || !password.length) return;
+    self.lastSubmittedPassword = password;
     NSString *deviceName = self.deviceName.length ? self.deviceName : @"iOS";
     PLAuthorizeCancelToken *token = [PLAuthorizeCancelToken new];
     self.passwordCancelToken = token;
@@ -1074,6 +1144,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 }
             }
         }
+        self.lastSubmittedPassword = effectivePassword;
         NSTimeInterval authStarted = NSDate.date.timeIntervalSinceReferenceDate;
         MobileAccessGrant *grant = MobileAuthorizeDevice(self.address, self.companionPort, self.pin,
             certificate, key, [PLDeviceSigner new], deviceName, effectivePassword, self.secret, once, &error);
@@ -1126,6 +1197,8 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 return;
             } else if ([grant.status isEqualToString:@"PasswordRejected"]) {
                 PLConnectionFailureDetail(@"auth", @"password_rejected", @"PasswordRejected", self.companionPort, elapsedMs, 0);
+                self.lastSubmittedPassword = nil;
+                [PLDeviceAccess clearSessionReconnectPasswordForHostID:self.hostID];
                 [PLDeviceAccess clearRememberedPasswordForHostID:self.hostID];
                 [PLDeviceAccess consumePendingRememberPasswordForHostID:self.hostID];
                 if (!usedRememberedPassword) {

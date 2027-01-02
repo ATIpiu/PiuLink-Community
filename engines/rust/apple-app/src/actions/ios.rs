@@ -144,7 +144,7 @@ impl AppleAppController {
                 }
                 DispatchResult::ok(command, "已向主机请求机主批准。")
             }
-            "submitAccessPassword" => {
+            "submitAccessPassword" | "submitAccessPasswordWithRemember" => {
                 let pwd = payload.get("password").and_then(Value::as_str).unwrap_or("");
                 if pwd.is_empty() {
                     if let Some(ref mut prompt) = self.state.prompt {
@@ -441,6 +441,39 @@ impl AppleAppController {
                     self.state.prefs.insert(key.to_owned(), val);
                 }
                 DispatchResult::ok(command, "已保存偏好设置。")
+            }
+            "resetHostPrefs" => {
+                let target_host = payload
+                    .get("hostUuid")
+                    .or_else(|| payload.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .or_else(|| {
+                        self.state
+                            .selected_device_id
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| s.trim().to_ascii_lowercase())
+                    });
+                if let Some(host_id) = target_host {
+                    let prefix = format!("host:{host_id}:");
+                    self.state.prefs.retain(|k, _| !k.starts_with(&prefix));
+                }
+                DispatchResult::ok(command, "已重置该主机专属偏好设置。")
+            }
+            "setSettingsScope" => {
+                let scope = payload
+                    .get("scope")
+                    .or_else(|| payload.get("hostUuid"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("__global__");
+                self.state
+                    .prefs
+                    .insert("ios_settings_scope".into(), Value::String(scope.to_owned()));
+                DispatchResult::ok(command, "已切换设置作用范围。")
             }
             "openExternalUrl" => {
                 let url = payload.get("url").and_then(Value::as_str).unwrap_or("");

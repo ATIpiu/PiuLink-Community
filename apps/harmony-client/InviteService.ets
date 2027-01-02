@@ -35,6 +35,12 @@ export interface ParsedPiuLinkInvite {
   isPresentation: boolean;
 }
 
+interface TunnelBindings {
+  listenHost?: string;
+  tcpPortMap?: Record<string, number>;
+  udpPortMap?: Record<string, number>;
+}
+
 export interface P2pTunnelSession {
   handle: number;
   localAddress: string;
@@ -551,6 +557,58 @@ export class InviteService {
     throw preferred || new Error('无法解析远程代码，请确认对方已开启主机服务');
   }
 
+  // PeerAddress identifies the remote ICE endpoint. It is never a local
+  // listener. Validate the complete binding set before handing it to NvHttp
+  // and the fixed-port native streaming client.
+  static tunnelListenAddress(handle: number): string {
+    try {
+      const cfg = JSON.parse(InviteService.getTunnelStats(handle)) as TunnelBindings;
+      const host = cfg.listenHost || '';
+      const parts = host.split('.');
+      if (parts.length !== 4 || parts[0] !== '127' || !cfg.tcpPortMap || !cfg.udpPortMap) {
+        return '';
+      }
+      for (const part of parts) {
+        if (!/^(0|[1-9][0-9]{0,2})$/.test(part) || Number(part) > 255) {
+          return '';
+        }
+      }
+      const tcp: number[] = [48989, 48984, 48011, 49010];
+      const udp: number[] = [48998, 48999, 49000, 49010];
+      for (const port of tcp) {
+        if (cfg.tcpPortMap[port.toString()] !== port) {
+          return '';
+        }
+      }
+      for (const port of udp) {
+        if (cfg.udpPortMap[port.toString()] !== port) {
+          return '';
+        }
+      }
+      return host;
+    } catch (_err) {
+      return '';
+    }
+  }
+
+  private static sessionFromHandle(handle: number): P2pTunnelSession | null {
+    try {
+      const address = InviteService.tunnelListenAddress(handle);
+      if (address) {
+        const session: P2pTunnelSession = {
+          handle: handle,
+          localAddress: address,
+          fileTransferPort: MoonBridge.tunnelFileTransferPort(handle)
+        };
+        return session;
+      }
+    } catch (_err) {
+      Logger.warn(TAG, 'Tunnel bindings unavailable');
+    }
+    InviteService.stopP2pTunnel(handle);
+    return null;
+  }
+
   static async startP2pTunnel(inviteUrl: string, localHttpPort?: number): Promise<P2pTunnelSession | null> {
     const trimmed = inviteUrl ? inviteUrl.trim() : '';
     if (!trimmed) {
@@ -562,14 +620,7 @@ export class InviteService {
         Logger.warn(TAG, `startP2pTunnel failed: native handle=${handle}`);
         return null;
       }
-      const localAddress = MoonBridge.tunnelPeerAddress(handle);
-      const fileTransferPort = MoonBridge.tunnelFileTransferPort(handle);
-      const session: P2pTunnelSession = {
-        handle: handle,
-        localAddress: localAddress,
-        fileTransferPort: fileTransferPort
-      };
-      return session;
+      return InviteService.sessionFromHandle(handle);
     } catch (err) {
       Logger.warn(TAG, `startP2pTunnel exception: ${(err as Error).message}`);
       return null;
@@ -592,13 +643,7 @@ export class InviteService {
         Logger.warn(TAG, `startP2pTunnelWithIdentity failed: native handle=${handle}`);
         return null;
       }
-      const localAddress = MoonBridge.tunnelPeerAddress(handle);
-      const fileTransferPort = MoonBridge.tunnelFileTransferPort(handle);
-      return {
-        handle: handle,
-        localAddress: localAddress,
-        fileTransferPort: fileTransferPort
-      };
+      return InviteService.sessionFromHandle(handle);
     } catch (err) {
       Logger.warn(TAG, `startP2pTunnelWithIdentity exception: ${(err as Error).message}`);
       return null;
@@ -615,14 +660,7 @@ export class InviteService {
         Logger.warn(TAG, `startP2pTunnelJson failed: native handle=${handle}`);
         return null;
       }
-      const localAddress = MoonBridge.tunnelPeerAddress(handle);
-      const fileTransferPort = MoonBridge.tunnelFileTransferPort(handle);
-      const session: P2pTunnelSession = {
-        handle: handle,
-        localAddress: localAddress,
-        fileTransferPort: fileTransferPort
-      };
-      return session;
+      return InviteService.sessionFromHandle(handle);
     } catch (err) {
       Logger.warn(TAG, `startP2pTunnelJson exception: ${(err as Error).message}`);
       return null;

@@ -107,7 +107,7 @@ impl Client {
             .transaction
             .lock()
             .map_err(|_| io::Error::other("owned virtual display transaction failed"))?;
-        let initial = match self.exchange(action) {
+        let initial = match retry_busy_action(action, || self.exchange(action)) {
             Err(error)
                 if action == Action::Status
                     && error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) =>
@@ -178,6 +178,19 @@ impl Client {
             received += read as usize;
         }
         State::parse(reply)
+    }
+}
+
+fn retry_busy_action(action: Action, mut exchange: impl FnMut() -> io::Result<State>) -> io::Result<State> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match exchange() {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock
+                && action != Action::Enable && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(120));
+            }
+            result => return result,
+        }
     }
 }
 
@@ -282,6 +295,19 @@ fn system_owned(pipe: &OwnedHandle) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_status_and_disable_retry_the_original_operation() {
+        for action in [Action::Disable, Action::Status] {
+            let mut calls = 0;
+            let state = retry_busy_action(action, || {
+                calls += 1;
+                if calls == 1 { Err(io::ErrorKind::WouldBlock.into()) } else { Ok(State::Disabled) }
+            }).unwrap();
+            assert_eq!(state, State::Disabled);
+            assert_eq!(calls, 2);
+        }
+    }
 
     #[test]
     fn accepts_only_the_fixed_broker_states() {

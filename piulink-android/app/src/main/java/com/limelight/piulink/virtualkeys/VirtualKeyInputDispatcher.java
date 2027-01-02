@@ -17,6 +17,7 @@ public final class VirtualKeyInputDispatcher {
         void sendMouseButton(byte button, boolean down);
         void sendMouseScroll(byte clicks);
         void sendMouseMove(int deltaX, int deltaY);
+        default void sendCameraMove(int dx, int dy) { sendMouseMove(dx, dy); }
     }
 
     private final Sink sink;
@@ -126,6 +127,10 @@ public final class VirtualKeyInputDispatcher {
         if (clicks != 0 && sink != null) {
             sink.sendMouseScroll(clicks);
         }
+    }
+
+    public void sendCameraMove(int dx, int dy) {
+        if (sink != null && (dx != 0 || dy != 0)) sink.sendCameraMove(dx, dy);
     }
 
     public void sendMouseMove(int deltaX, int deltaY) {

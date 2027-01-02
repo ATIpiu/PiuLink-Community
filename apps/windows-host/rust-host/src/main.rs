@@ -504,7 +504,10 @@ fn run() -> Result<()> {
             config.root_dir.join("staging"),
         );
         for path in &args.send_files {
-            let (sent, _errs) = send_file_to_paired_peers(&ft, &config.root_dir, path);
+            let (sent, errors) = send_file_to_paired_peers(&ft, &config.root_dir, path);
+            if !errors.is_empty() {
+                eprintln!("{} transfer(s) failed. Check the receiver and reconnect the P2P session.", errors.len());
+            }
             if sent > 0 {
                 println!("Sent file to {sent} paired peer(s): {}", path.display());
             } else {
@@ -542,7 +545,10 @@ fn run() -> Result<()> {
             config.root_dir.join("staging"),
         );
         let file_name = format!("piulink-shared-text-{}.txt", id.simple());
-        let (sent, _errs) = send_text_to_paired_peers(&ft, &config.root_dir, &file_name, &text);
+        let (sent, errors) = send_text_to_paired_peers(&ft, &config.root_dir, &file_name, &text);
+        if !errors.is_empty() {
+            eprintln!("{} transfer(s) failed. Check the receiver and reconnect the P2P session.", errors.len());
+        }
         if sent > 0 {
             shared_text::delete_shared_text(id);
             println!("Sent shared text ({} bytes) to {sent} paired peer(s).", text.len());
@@ -730,7 +736,9 @@ fn run() -> Result<()> {
     runtime.invite_bridge = Some(invite_bridge);
     runtime.on_session_revoked = Some(Arc::new({
         let mgr = terminal_mgr.clone();
+        let comp_ctx = companion_ctx.clone();
         move |peer_fp| {
+            comp_ctx.invalidate_authorized_peers(peer_fp);
             let terminated = mgr.revoke_peer_sessions(peer_fp);
             if terminated > 0 {
                 eprintln!(
@@ -810,6 +818,7 @@ fn run() -> Result<()> {
         let stop_probe = stop.clone();
         bg_threads.push(std::thread::spawn(move || {
             let vdev = vdev_mgr_for_probe.probe();
+            let mut last_has_phys = piulink_host_core::companion::has_active_physical_display();
             let ssh = ssh_for_probe.probe_status();
             let (mut last_ts_ready, mut last_ts_ip) = HostRuntimeState::probe_tailscale_status();
             let active_streams = piulink_host_core::stream_admin::get_stream_state_on_port(
@@ -820,15 +829,16 @@ fn run() -> Result<()> {
             .unwrap_or(0);
             if let Ok(mut rt) = state_probe.lock() {
                 rt.cached_vdev = vdev;
+                rt.cached_has_physical_display = last_has_phys;
                 rt.cached_ssh = ssh;
                 rt.cached_tailscale_ready = last_ts_ready;
                 rt.cached_tailscale_ip = last_ts_ip.clone();
                 rt.active_stream_count = active_streams;
             }
 
-            // Continue re-probing Tailscale with boot-time backoff (5s/15s/30s/60s)
-            // and 60s steady-state refresh so co-boot race with tailscaled or later
-            // network/VPN changes automatically update cached status.
+            // Continue re-probing Tailscale & physical display presence with boot-time backoff
+            // (5s/15s/30s/60s) and 60s steady-state refresh so co-boot races or display/VPN
+            // topology changes automatically update cached status.
             let mut attempt = 0usize;
             while !stop_probe.load(std::sync::atomic::Ordering::Relaxed) {
                 let wait = next_tailscale_probe_delay(attempt, last_ts_ready);
@@ -845,12 +855,15 @@ fn run() -> Result<()> {
                     return;
                 }
                 let (ts_ready, ts_ip) = HostRuntimeState::probe_tailscale_status();
-                if ts_ready != last_ts_ready || ts_ip != last_ts_ip {
+                let has_phys = piulink_host_core::companion::has_active_physical_display();
+                if ts_ready != last_ts_ready || ts_ip != last_ts_ip || has_phys != last_has_phys {
                     last_ts_ready = ts_ready;
                     last_ts_ip = ts_ip.clone();
+                    last_has_phys = has_phys;
                     if let Ok(mut rt) = state_probe.lock() {
                         rt.cached_tailscale_ready = ts_ready;
                         rt.cached_tailscale_ip = ts_ip;
+                        rt.cached_has_physical_display = has_phys;
                     }
                 }
                 attempt = attempt.saturating_add(1);
@@ -978,6 +991,11 @@ fn run() -> Result<()> {
                                 match recovery_watch.repair_desktop() {
                                     Ok(report) if report.succeeded => {
                                         companion_ctx_watch.clear_stale_display_mode_flags();
+                                        let has_phys =
+                                            piulink_host_core::companion::has_active_physical_display();
+                                        if let Ok(mut rt) = state_watch.lock() {
+                                            rt.cached_has_physical_display = has_phys;
+                                        }
                                         watcher.record_repair_success();
                                     }
                                     Ok(report) if report.deferred => {
@@ -1564,6 +1582,9 @@ fn main() -> ExitCode {
     #[cfg(windows)]
     enable_per_monitor_v2_dpi_awareness();
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.first().map(String::as_str) == Some("mcp") {
+        return ExitCode::from(cli::run_cli(&raw_args));
+    }
     if raw_args.first().map(String::as_str) == Some("--cli") {
         #[cfg(windows)]
         attach_parent_console_preserving_stdio();
@@ -1666,6 +1687,7 @@ mod tests {
 
         let mk = |active: u32, launch_pending: bool, display_prepared: bool| StreamHostState {
             active_streams: active,
+            active_stream_fingerprints: Vec::new(),
             current_application_id: 0,
             launch_pending,
             display_prepared,

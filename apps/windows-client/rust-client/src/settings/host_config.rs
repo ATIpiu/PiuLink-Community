@@ -506,50 +506,71 @@ pub(crate) fn diagnostic_events_json() -> Vec<serde_json::Value> {
     logs::recent_events_json()
 }
 
-pub(crate) fn upload_diagnostics(preview: &str) -> Result<String, String> {
+pub(crate) fn upload_diagnostics(preview: &str, active: Option<&str>) -> Result<String, String> {
     let receipt = logs::upload_preview(preview)?;
-    trigger_local_or_paired_joint_upload(&receipt);
+    let _ = trigger_local_or_paired_joint_upload(&receipt, active);
     Ok(receipt)
+}
+
+pub(crate) fn upload_diagnostics_cli(preview: &str) -> Result<String, String> {
+    let receipt = logs::upload_preview(preview)?;
+    if let Some(done) = trigger_local_or_paired_joint_upload(&receipt, None) {
+        // The GUI owns a long-lived process. The CLI must give the worker
+        // time to signal the host before process exit, even on a slow LAN.
+        let _ = done.recv_timeout(std::time::Duration::from_secs(10));
+    }
+    Ok(receipt)
+}
+
+fn diagnostic_local_target(addr: &str) -> bool {
+    addr.eq_ignore_ascii_case("localhost")
+        || addr.split_once(':').is_some_and(|(name, _)| name.eq_ignore_ascii_case("localhost"))
+        || addr.parse::<std::net::SocketAddr>().map(|a| a.ip())
+            .or_else(|_| addr.parse::<std::net::IpAddr>())
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
+// Outer None suppresses an unrelated fallback when an active session
+// has no eligible pairing. Some(None) permits a local-only installation.
+fn joint_target(
+    mut paired: Vec<(String, String, Option<String>)>,
+    active: Option<&str>,
+) -> Option<Option<String>> {
+    paired.retain(|(_, address, _)| {
+        let address = address.trim();
+        crate::devices::routes::is_p2p_loopback_address(address)
+            || address.is_empty()
+            || (!diagnostic_local_target(address) && !crate::devices::matches_self_host_address(address))
+    });
+    if let Some(key) = active {
+        let mut matches = paired.iter().filter(|(id, addr, _)| id == key || addr == key);
+        let id = matches.next()?.0.clone();
+        return matches.next().is_none().then_some(Some(id));
+    }
+    if !paired.is_empty() && paired.iter().all(|p| p.2.is_none()) {
+        return None;
+    }
+    let latest = paired.into_iter().filter(|p| p.2.is_some()).max_by(|a, b| a.2.cmp(&b.2));
+    Some(latest.map(|p| p.0))
 }
 
 /// Best-effort joint diagnostic upload signal (`POST /v1/diagnostics/upload`) when a paired
 /// host is online and reachable via Companion mTLS (port 48011 or discovered companion port).
-fn trigger_local_or_paired_joint_upload(receipt_id: &str) {
+fn trigger_local_or_paired_joint_upload(
+    receipt_id: &str,
+    active: Option<&str>,
+) -> Option<std::sync::mpsc::Receiver<()>> {
     let corr = receipt_id.trim().to_string();
     if corr.is_empty() {
-        return;
+        return None;
     }
-    let mut candidates: Vec<String> = Vec::new();
-    if let Ok(mut saved) = crate::devices::cli::hosts() {
-        saved.sort_by(|a, b| b.last_connected_at.cmp(&a.last_connected_at));
-        for profile in saved {
-            let addr = profile.address.trim();
-            if !addr.is_empty()
-                && !addr.contains("://")
-                && !candidates.iter().any(|c| c.eq_ignore_ascii_case(addr))
-            {
-                candidates.push(addr.to_string());
-                if candidates.len() >= 3 {
-                    break;
-                }
-            }
-        }
+    // Select by profile ID. Cached P2P addresses are never direct upload
+    // targets, since a wildcard listener can belong to the local machine.
+    let target = joint_target(crate::devices::routes::diagnostic_candidates().ok()?, active)?;
+    if target.is_none() && !super::local_host_installed(&std::env::current_exe().ok()?) {
+        return None;
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if super::local_host_installed(&exe) {
-            let local_target = match crate::devices::custom_port() {
-                Some(port) => format!("127.0.0.1:{port}"),
-                None => "127.0.0.1".to_string(),
-            };
-            if !candidates.iter().any(|c| c.starts_with("127.0.0.1")) {
-                candidates.insert(0, local_target);
-            }
-        }
-    }
-    if candidates.is_empty() {
-        return;
-    }
-
+    let (notify, done) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("piulink-win-joint-diag".into())
         .spawn(move || {
@@ -560,28 +581,51 @@ fn trigger_local_or_paired_joint_upload(receipt_id: &str) {
                 "reason": "user_diagnostic_upload",
             })
             .to_string();
-            for addr in candidates {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-                let Ok(peer) = crate::native_session::PairedHost::discover_cancellable(&addr, None)
-                else {
-                    continue;
-                };
-                if let Ok(resp) = peer.request_until(
-                    peer.companion_port(),
-                    "POST",
-                    "/v1/diagnostics/upload",
-                    &[("Content-Type", "application/json; charset=utf-8")],
-                    body.as_bytes(),
-                    4096,
-                    deadline,
-                ) {
-                    if (200..300).contains(&resp.status) {
-                        break;
-                    }
-                }
-            }
+            // Keep the verified route (and its tunnel Arc) alive through the POST.
+            let _ = send_joint_signal(target.as_deref(), body.as_bytes());
+            let _ = notify.send(());
         })
-        .ok();
+        .ok()?;
+    Some(done)
+}
+
+fn send_joint_signal(profile: Option<&str>, body: &[u8]) -> Option<()> {
+    use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(9);
+    let stop = Arc::new(AtomicBool::new(false));
+    let cancel = stop.clone();
+    let (_guard, finished) = std::sync::mpsc::channel::<()>();
+    std::thread::Builder::new().name("piulink-diag-deadline".into()).spawn(move || {
+        if matches!(finished.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+            cancel.store(true, Ordering::Release);
+        }
+    }).ok()?;
+    let route;
+    let local;
+    let (peer, port) = if let Some(id) = profile {
+        route = crate::devices::routes::resolve_for_stream(id, &stop).ok()?;
+        let paired = route.paired_peer.as_ref()?;
+        let port = route.tunnel.as_ref()
+            .and_then(crate::invite::Route::forwarded_companion_port)
+            .unwrap_or_else(|| paired.companion_port());
+        (paired, port)
+    } else {
+        let address = crate::devices::custom_port()
+            .map_or_else(|| "127.0.0.1".to_owned(), |port| format!("127.0.0.1:{port}"));
+        local = crate::native_session::PairedHost::discover_cancellable(&address, Some(&stop)).ok()?;
+        (&local, local.companion_port())
+    };
+    if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+        return None;
+    }
+    let resp = peer.request_until(
+        port, "POST", "/v1/diagnostics/upload",
+        &[("Content-Type", "application/json; charset=utf-8")],
+        body, 4096, deadline,
+    ).ok()?;
+    (200..300).contains(&resp.status).then_some(())
 }
 
 #[derive(Clone, Debug)]
@@ -649,6 +693,21 @@ pub(crate) fn record_event_detail(code: &str, detail: impl AsRef<str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joint_diagnostics_prioritizes_recent_remote_hosts() {
+        let paired = vec![
+            ("suite".into(), "127.0.0.1:48989".into(), Some("2027-01-04".into())),
+            ("inv".into(), "127.254.35.226".into(), Some("2027-01-03".into())),
+            ("lan".into(), "pc.example".into(), Some("2027-01-01".into())),
+        ];
+        assert_eq!(joint_target(paired.clone(), None), Some(Some("inv".into())));
+        assert_eq!(joint_target(paired.clone(), Some("lan")), Some(Some("lan".into())));
+        assert_eq!(joint_target(paired, Some("unknown")), None);
+        assert_eq!(joint_target(Vec::new(), None), Some(None));
+        assert!(!diagnostic_local_target("127.0.0.1.example"));
+        assert!(trigger_local_or_paired_joint_upload(" ", None).is_none());
+    }
 
     #[test]
     fn localized_enum_values_are_dropped_on_parse_and_merge() {

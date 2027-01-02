@@ -135,6 +135,10 @@ fn cli_help_hosts_probe_diagnose_wake_and_invalid_args_matrix() {
     assert!(String::from_utf8_lossy(&hosts_plain.stdout).contains("No saved Hosts."));
 
     let hosts_json = env.run(&["hosts", "--json"], None);
+    let prefixed = env.run(&["--json", "hosts"], None);
+    assert_eq!(prefixed.status.code(), Some(0));
+    assert_eq!(serde_json::from_slice::<Value>(&prefixed.stdout).unwrap(),
+               serde_json::from_slice::<Value>(&hosts_json.stdout).unwrap());
     assert_eq!(hosts_json.status.code(), Some(0));
     assert_eq!(serde_json::from_slice::<Value>(&hosts_json.stdout).unwrap(), json!([]));
 
@@ -224,10 +228,9 @@ fn cli_help_hosts_probe_diagnose_wake_and_invalid_args_matrix() {
     let rm = env.run(&["remove-host", &id, "--json"], None);
     assert_eq!(rm.status.code(), Some(0));
 
-    // 8. Invalid usage matrix -> exit 64, empty stdout, non-empty stderr
+    // 8. Usage errors are JSON on stdout when requested, otherwise text on stderr.
     for bad_args in [
         &["unknown-subcommand"][..],
-        &["--json", "hosts"],
         &["probe", "127.0.0.1:0", "--json"],
         &["wake", "127.0.0.1", "not-a-mac"],
         &["stream", "127.0.0.1", "--bad-app"],
@@ -235,7 +238,13 @@ fn cli_help_hosts_probe_diagnose_wake_and_invalid_args_matrix() {
     ] {
         let out = env.run(bad_args, None);
         assert_eq!(out.status.code(), Some(64), "bad_args={bad_args:?}");
-        assert!(out.stdout.is_empty(), "bad_args={bad_args:?}");
-        assert!(!out.stderr.is_empty(), "bad_args={bad_args:?}");
+        if bad_args.contains(&"--json") {
+            let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert!(error["error"].as_str().is_some_and(|s| !s.is_empty()));
+            assert!(out.stderr.is_empty());
+        } else {
+            assert!(out.stdout.is_empty(), "bad_args={bad_args:?}");
+            assert!(!out.stderr.is_empty(), "bad_args={bad_args:?}");
+        }
     }
 }

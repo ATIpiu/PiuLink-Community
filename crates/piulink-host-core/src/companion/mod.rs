@@ -3,7 +3,7 @@
 //! Protocol markers:
 //! - `0x02`: Returns the 64-byte uppercase ASCII SHA-256 host fingerprint
 //!   (matches `apps/windows-client/rust-client/src/stream/access.rs:175`).
-//! - `0x03`: Returns a 4-byte big-endian length-prefixed JSON `DisplayInventoryResponse`.
+//! - `0x03` (inside paired mTLS only): Returns a 4-byte big-endian length-prefixed JSON `DisplayInventoryResponse`.
 
 
 mod auto_fit;
@@ -30,6 +30,7 @@ pub use http::{
     DEFAULT_DIAGNOSTICS_ENDPOINTS,
 };
 pub use server::DisplayCompanionServer;
+pub(crate) use server::bind_companion_listener;
 #[allow(unused_imports)]
 pub(crate) use types::{PeerConnectionLimiter, PeerSlotGuard};
 pub use types::{

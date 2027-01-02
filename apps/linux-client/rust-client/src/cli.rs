@@ -10,13 +10,68 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::{
-    clipboard, export_ui_bundle, files, gamestream, guard_app_list_fetch, host_primary_action, launch_gui, load_prefs, load_registry,
-    local_host, parse_invite_link, player::PlayerManager, probe_companion_fingerprint,
+    clipboard, companion, discovery, export_ui_bundle, files, find_host_record, gamestream,
+    guard_app_list_fetch, host_primary_action, invite, ipc_server, launch_gui, load_prefs,
+    load_registry, local_host, parse_invite_link, player::PlayerManager,
+    probe_companion_fingerprint, remove_host_invite_url, rewrite_rtsp_url_for_tunnel,
     run_diagnostics, save_host_record, save_prefs, save_registry, ssh, ClientPaths,
     HostPrimaryAction, DEFAULT_COMPANION_PORT,
 };
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+static CLI_STREAM_CANCEL: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn on_cli_stream_signal(_sig: libc::c_int) {
+    CLI_STREAM_CANCEL.store(true, Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+fn install_cli_stream_signal_handlers() {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_cli_stream_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        let _ = libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        let _ = libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+    }
+}
+
+#[cfg(not(unix))]
+fn install_cli_stream_signal_handlers() {}
+
+/// Returns `true` when `--json` appears as an active CLI flag (before `--`).
+pub fn wants_json_output(raw: &[String]) -> bool {
+    for arg in raw {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--json" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Formats and prints a top-level CLI error, emitting structured `{"error": "..."}` JSON
+/// to stdout when `--json` was requested so JSON CLI callers never receive raw plaintext.
+pub fn emit_cli_error(err: &anyhow::Error, json_mode: bool) {
+    if json_mode {
+        if let Ok(text) = serde_json::to_string_pretty(&serde_json::json!({
+            "error": err.to_string(),
+        })) {
+            println!("{text}");
+            return;
+        }
+    }
+    eprintln!("error: {err}");
+}
 
 #[derive(Debug, Default)]
 pub struct GlobalOpts {
@@ -40,18 +95,19 @@ pub fn print_help(bin_name: &str) {
          Commands:\n\
            gui [--smoke-gui] [--lang <tag>] [--theme <light|dark>]\n\
                                      Launch unified Matte Glass desktop GUI (GTK3 + WebKit2GTK)\n\
+           discover                  Discover PiuLink / GameStream hosts on LAN ([--port <48989>] [--timeout-ms <1500>] [--save])\n\
            hosts                     List saved PiuLink hosts\n\
-           save-host                 Save or update a host (--uuid <id> --name <n> --address <ip> [--port <p>] [--mac <m>])\n\
+           save-host                 Save or update a host (--uuid <id> [--name <n>] --address <ip> [--port <p>] [--mac <m>])\n\
            authorize-connect <uuid>  Authorize & connect a first-time host ([--port <48011>] [--password-stdin] or PIULINK_ACCESS_PASSWORD)\n\
            pair <uuid>               Alias for authorize-connect\n\
            remove-host <uuid>        Remove a saved host by UUID\n\
            apps <uuid>               Fetch remote app list from an authorized host\n\
-           launch <uuid> <app-id>    Negotiate and launch stream via piulink-linux-player ([--title <t>] [--key-map <spec>] [--key-map-preset <none|auto|swap>] [--password-stdin] or PIULINK_ACCESS_PASSWORD)\n\
+           launch <uuid> <app-id>    Negotiate and launch stream via piulink-linux-player ([--detach] [--replace-session] [--request-approval] [--title <t>] [--key-map <spec>] [--key-map-preset <none|auto|swap>] [--password-stdin] or PIULINK_ACCESS_PASSWORD)\n\
            stream <uuid> <app-id>    Alias for launch\n\
            quit <uuid>               Quit the currently running app on a paired host\n\
            wake <uuid-or-mac>        Send Wake-on-LAN magic packet ([--address <255.255.255.255>] [--port <9>])\n\
-           probe <host>              Query Companion TCP Marker 0x02 host fingerprint ([--port <48011>])\n\
-           displays <host>           Query Companion TCP Marker 0x03 display inventory ([--port <48011>])\n\
+           probe <host>              Query Companion TCP Marker 0x02 host fingerprint (saved UUID, host[:port], or [ipv6]:port)\n\
+           displays <host>           Query Companion display inventory via mTLS HTTP /v1/displays ([--port <48011>])\n\
            prefs [show|set|reset]    View or update streaming preferences\n\
            local-host [status|start|stop|mode <desktop|niri|headless>|invite <...>]\n\
                                      Control the built-in Linux Integrated Suite local host\n\
@@ -73,8 +129,18 @@ pub fn parse_global(raw: &[String]) -> Result<(GlobalOpts, Vec<String>)> {
     let mut opts = GlobalOpts::default();
     let mut rest = Vec::new();
     let mut i = 0;
+    let mut after_double_dash = false;
     while i < raw.len() {
+        if after_double_dash {
+            rest.push(raw[i].clone());
+            i += 1;
+            continue;
+        }
         match raw[i].as_str() {
+            "--" => {
+                after_double_dash = true;
+                rest.push("--".to_string());
+            }
             "--json" => opts.json = true,
             "--data-dir" => {
                 i += 1;
@@ -88,6 +154,31 @@ pub fn parse_global(raw: &[String]) -> Result<(GlobalOpts, Vec<String>)> {
         i += 1;
     }
     Ok((opts, rest))
+}
+
+fn has_unescaped_help_flag(cmd: &[String]) -> bool {
+    for tok in cmd {
+        if tok == "--" {
+            break;
+        }
+        if matches!(tok.as_str(), "-h" | "--help") {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_double_dash_tokens(cmd: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(cmd.len());
+    let mut stripped_first = false;
+    for tok in cmd {
+        if !stripped_first && tok == "--" {
+            stripped_first = true;
+            continue;
+        }
+        out.push(tok);
+    }
+    out
 }
 
 fn print_json<T: serde::Serialize>(val: &T) -> Result<()> {
@@ -115,13 +206,25 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
         print_help(bin_name);
         return Ok(());
     }
-    if matches!(cmd[0].as_str(), "-h" | "--help") {
+    if has_unescaped_help_flag(&cmd) {
         print_help(bin_name);
         return Ok(());
     }
-    if cmd[0] == "--version" {
-        println!("{VERSION}");
+    if cmd[0] == "--version" || cmd[0] == "-V" {
+        if cmd.len() > 1 {
+            bail!("--version does not accept extra arguments: {}", cmd[1..].join(" "));
+        }
+        if opts.json {
+            print_json(&serde_json::json!({ "version": VERSION }))?;
+        } else {
+            println!("{VERSION}");
+        }
         return Ok(());
+    }
+
+    let cmd = strip_double_dash_tokens(cmd);
+    if cmd.is_empty() {
+        bail!("expected a command after --");
     }
 
     // Allow `piulink-linux-client --smoke-gui [--lang ...] [--theme ...]` directly without `gui` subcommand
@@ -207,6 +310,73 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 }
             }
         }
+        ["discover", rest @ ..] => {
+            let mut port = 48989u16;
+            let mut timeout_ms = 1500u64;
+            let mut save_found = false;
+            let mut include_self = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--port" => {
+                        i += 1;
+                        port = next_arg(rest, i, "--port")?.parse()?;
+                    }
+                    "--timeout-ms" => {
+                        i += 1;
+                        timeout_ms = next_arg(rest, i, "--timeout-ms")?.parse()?;
+                    }
+                    "--save" => save_found = true,
+                    "--include-self" => include_self = true,
+                    flag => bail!("Unknown discover option: {flag}"),
+                }
+                i += 1;
+            }
+            let reg = load_registry(&paths).ok();
+            let found = discovery::discover_lan_hosts(
+                &discovery::DiscoverOptions {
+                    port,
+                    timeout: Duration::from_millis(timeout_ms.clamp(200, 15_000)),
+                    include_self,
+                },
+                reg.as_ref(),
+            );
+            if save_found {
+                for h in &found {
+                    let _ = crate::merge_host_record(
+                        &paths,
+                        &h.uuid,
+                        &h.name,
+                        &h.address,
+                        Some(h.http_port),
+                        h.mac_address.clone(),
+                        false,
+                    );
+                }
+            }
+            if opts.json {
+                print_json(&serde_json::json!({
+                    "count": found.len(),
+                    "saved": save_found,
+                    "hosts": found,
+                }))?;
+            } else if found.is_empty() {
+                println!("No LAN hosts discovered.");
+            } else {
+                for h in &found {
+                    println!(
+                        "{}  {}  {}:{}  mac={}  source={}  paired={}",
+                        h.uuid,
+                        h.name,
+                        h.address,
+                        h.http_port,
+                        h.mac_address.as_deref().unwrap_or("-"),
+                        h.source,
+                        h.paired
+                    );
+                }
+            }
+        }
         ["save-host", rest @ ..] => {
             let mut uuid = None;
             let mut name = None;
@@ -241,7 +411,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 i += 1;
             }
             let uuid = uuid.ok_or_else(|| anyhow::anyhow!("save-host requires --uuid"))?;
-            let name = name.ok_or_else(|| anyhow::anyhow!("save-host requires --name"))?;
+            let name = name.unwrap_or_else(|| format!("Host-{uuid}"));
             let address = address.ok_or_else(|| anyhow::anyhow!("save-host requires --address"))?;
             let saved = save_host_record(&paths, &uuid, &name, &address, port, mac)?;
             print_json(&saved)?;
@@ -274,14 +444,16 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 i += 1;
             }
             let password = resolve_cli_access_password(password_from_stdin)?;
+            let request_approval = password.is_none() && invitation.is_none();
             let res = crate::authorize_and_connect_host_with_options(
                 &paths,
                 uuid,
                 port,
                 password.as_deref(),
                 invitation.as_deref(),
-                password.is_none() && invitation.is_none(),
-                Duration::from_secs(10),
+                request_approval,
+                // Interactive host confirmation may take longer than a network probe.
+                Duration::from_secs(if request_approval { 120 } else { 10 }),
             )?;
             if opts.json {
                 print_json(&res)?;
@@ -304,18 +476,18 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             if removed {
                 save_registry(&paths, &reg)?;
             }
+            remove_host_invite_url(&paths, uuid);
             print_json(&serde_json::json!({ "uuid": uuid, "removed": removed }))?;
         }
         ["apps", uuid] => {
             let reg = load_registry(&paths)?;
-            let rec = reg
-                .get_by_uuid(uuid)
+            let rec = find_host_record(&reg, uuid, true)
                 .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' not found"))?;
             guard_app_list_fetch(rec)?;
             let pinned_fp = crate::require_pinned_host_fp(rec)?;
             let host = rec
                 .preferred_address()
-                .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' has no address"))?;
+                .ok_or_else(|| anyhow::anyhow!("saved host '{}' has no address", rec.uuid))?;
             let identity = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
             let apps = gamestream::fetch_app_list(
                 host,
@@ -337,6 +509,9 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             let app_id: u32 = app_id_str.parse()?;
             let mut title = "Desktop".to_string();
             let mut headless_frames: Option<u32> = None;
+            let mut detach = false;
+            let mut replace_session = false;
+            let mut request_approval = false;
             let mut password_from_stdin = false;
             let mut cli_key_map: Option<String> = None;
             let mut cli_key_map_preset: Option<KeyMapPreset> = None;
@@ -346,6 +521,11 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                     "--title" => {
                         i += 1;
                         title = next_arg(rest, i, "--title")?.to_string();
+                    }
+                    "--request-approval" => request_approval = true,
+                    "--replace-session" => replace_session = true,
+                    "--detach" => {
+                        detach = true;
                     }
                     "--headless-frames" => {
                         i += 1;
@@ -383,14 +563,14 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             }
             let password = resolve_cli_access_password(password_from_stdin)?;
             let reg = load_registry(&paths)?;
-            let rec = reg
-                .get_by_uuid(uuid)
+            let rec = find_host_record(&reg, uuid, true)
                 .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' not found"))?;
+            let host_uuid = rec.uuid.clone();
             let pinned_fp = crate::require_pinned_host_fp(rec)?;
             let host = rec
                 .preferred_address()
-                .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' has no address"))?;
-            let prefs = load_prefs(&paths)?;
+                .ok_or_else(|| anyhow::anyhow!("saved host '{host_uuid}' has no address"))?;
+            let prefs = rec.effective_stream_prefs(&load_prefs(&paths)?);
             let ui_prefs = crate::load_ui_prefs(&paths);
             let smart_super_screen = rec
                 .smart_super_screen
@@ -398,34 +578,47 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             let companion_port = rec.companion_port.unwrap_or(DEFAULT_COMPANION_PORT);
             let identity = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
             let dev_key = crate::device_access::DeviceKey::load_or_create(&paths.identity_dir())?;
-            let prepared_id = crate::companion::prepare_host_display_select(
-                host,
-                companion_port,
-                &identity,
-                pinned_fp,
-                &dev_key,
-                prefs.preferred_display_id.as_deref(),
-                smart_super_screen,
-                password.as_deref(),
-                Duration::from_secs(10),
+            let access = crate::device_access::exchange_device_access(
+                host, companion_port, &companion::fp_bytes_to_hex(&pinned_fp), &identity,
+                &dev_key, password.as_deref(), None, request_approval,
+                Duration::from_secs(if request_approval { 120 } else { 10 }),
             )?;
-            let mut cfg = gamestream::negotiate_stream_launch(
+            if !access.authorized {
+                bail!("Host did not authorize launch ({}). Use --request-approval for one-time access.", access.status);
+            }
+            let prepared_id = match access.launch_permit {
+                Some(permit) => companion::prepare_display_with_takeover(
+                    host, companion_port, &identity, pinned_fp,
+                    prefs.preferred_display_id.as_deref(), smart_super_screen, &permit,
+                    Duration::from_secs(10), replace_session,
+                )?,
+                None => None,
+            };
+            let mut cfg = gamestream::negotiate_stream_launch_with_takeover(
                 host,
                 rec.http_port,
                 rec.https_port,
                 app_id,
                 &title,
                 &prefs,
+                None,
                 &identity,
                 Some(pinned_fp),
                 prepared_id.as_deref(),
                 Duration::from_secs(25),
+                replace_session,
             )
             .map_err(|e| anyhow::anyhow!("negotiate_stream_launch failed for {host}: {e:#}"))?;
+            cfg.smart_super_screen = smart_super_screen;
+            cfg.privacy_screen = rec.privacy_screen.unwrap_or(ui_prefs.privacy_screen);
+            cfg.lock_on_disconnect = rec.lock_on_disconnect.unwrap_or(ui_prefs.lock_on_disconnect);
+            cfg.capture_system_keys = rec
+                .capture_system_keys
+                .unwrap_or(ui_prefs.capture_system_keys);
             let remote_is_macos = crate::infer_remote_is_macos(&rec.name, cfg.app_version.as_deref());
             cfg.key_map = crate::resolve_effective_key_map_spec(
                 &ui_prefs,
-                Some(uuid),
+                Some(&host_uuid),
                 remote_is_macos,
                 cli_key_map_preset,
                 cli_key_map.as_deref(),
@@ -436,6 +629,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 let bin = crate::player::resolve_linux_player_binary()
                     .ok_or_else(|| anyhow::anyhow!("piulink-linux-player binary not found"))?;
                 let mut cmd = std::process::Command::new(&bin);
+                crate::player::tie_player_to_parent(&mut cmd);
                 cmd.args([
                     "--stdin-config",
                     "--headless",
@@ -461,22 +655,45 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 if !status.success() {
                     bail!("piulink-linux-player exited with {status}");
                 }
-            } else {
+            } else if detach {
                 let mgr = PlayerManager::new();
-                let session = mgr.launch(&cfg)?;
+                let session = mgr.launch_detached(&cfg)?;
                 print_json(&session)?;
-                std::mem::forget(mgr);
+            } else {
+                CLI_STREAM_CANCEL.store(false, Ordering::Release);
+                install_cli_stream_signal_handlers();
+                let mgr = Arc::new(PlayerManager::new());
+                ipc_server::wire_standalone_player_handlers(&mgr, paths.clone());
+                let session = mgr.launch_for_prepared_host(&cfg, Some(host_uuid.clone()), prepared_id)?;
+                ipc_server::push_remote_displays_snapshot_async(
+                    Arc::clone(&mgr),
+                    session.session_id.clone(),
+                    host.to_string(),
+                    companion_port,
+                    identity,
+                    pinned_fp,
+                    prefs.preferred_display_id.clone(),
+                    None,
+                );
+                let final_session = mgr
+                    .wait_for_session(&session.session_id, &CLI_STREAM_CANCEL)?
+                    .unwrap_or(session);
+                print_json(&final_session)?;
+                if let Some(code) = final_session.exit_code {
+                    if code != 0 && !CLI_STREAM_CANCEL.load(Ordering::Acquire) {
+                        bail!("piulink-linux-player exited with code {code}");
+                    }
+                }
             }
         }
         ["quit", uuid] => {
             let reg = load_registry(&paths)?;
-            let rec = reg
-                .get_by_uuid(uuid)
+            let rec = find_host_record(&reg, uuid, true)
                 .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' not found"))?;
             let pinned_fp = crate::require_pinned_host_fp(rec)?;
             let host = rec
                 .preferred_address()
-                .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' has no address"))?;
+                .ok_or_else(|| anyhow::anyhow!("saved host '{}' has no address", rec.uuid))?;
             let identity = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
             gamestream::quit_remote_app(
                 host,
@@ -486,7 +703,7 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 Some(pinned_fp),
                 Duration::from_secs(5),
             )?;
-            print_json(&serde_json::json!({ "uuid": uuid, "quit": true }))?;
+            print_json(&serde_json::json!({ "uuid": rec.uuid, "quit": true }))?;
         }
         ["wake", target, rest @ ..] => {
             let mut broadcast = "255.255.255.255".to_string();
@@ -510,10 +727,10 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 (*target).to_string()
             } else {
                 let reg = load_registry(&paths)?;
-                reg.get_by_uuid(target)
+                find_host_record(&reg, target, true)
                     .and_then(|c| c.mac_address.clone())
                     .ok_or_else(|| {
-                        anyhow::anyhow!("No MAC address found for saved host UUID '{target}'")
+                        anyhow::anyhow!("No MAC address found for saved host '{target}'")
                     })?
             };
             let bytes = send_wol(&mac, &broadcast, port)?;
@@ -525,8 +742,8 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             }))?;
         }
         ["probe", host, rest @ ..] => {
-            let port = parse_optional_port(rest, DEFAULT_COMPANION_PORT)?;
-            let res = probe_companion_fingerprint(host, port, Duration::from_secs(5))?;
+            let explicit_port = parse_optional_port_opt(rest)?;
+            let res = probe_companion_with_registry(Some(&paths), host, explicit_port)?;
             if opts.json {
                 print_json(&res)?;
             } else {
@@ -534,16 +751,21 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             }
         }
         ["displays", host, rest @ ..] => {
-            let port = parse_optional_port(rest, DEFAULT_COMPANION_PORT)?;
+            let explicit_port = parse_optional_port_opt(rest)?;
             let reg = load_registry(&paths)?;
-            let rec = reg
-                .get_by_uuid(host)
-                .or_else(|| reg.get_by_address(host))
-                .ok_or_else(|| anyhow::anyhow!("host '{host}' must be saved and authorized before querying displays"))?;
+            let rec = find_host_record(&reg, host, true).ok_or_else(|| {
+                anyhow::anyhow!("host '{host}' must be saved and authorized before querying displays")
+            })?;
             let pinned_fp = crate::require_pinned_host_fp(rec)?;
             let addr = rec
                 .preferred_address()
                 .ok_or_else(|| anyhow::anyhow!("saved host '{}' has no address", rec.name))?;
+            let (_, inline_port) = companion::parse_host_and_optional_port(host)
+                .unwrap_or_else(|_| (host.to_string(), None));
+            let port = explicit_port
+                .or(inline_port)
+                .or(rec.companion_port)
+                .unwrap_or(DEFAULT_COMPANION_PORT);
             let id = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
             let inv = fetch_displays_with_fallback(
                 addr,
@@ -701,19 +923,9 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
             print_json(&prefs)?;
         }
         ["local-host"] | ["local-host", "status"] => {
-            let mut status = local_host::inspect_local_host();
-            if let Some(inv) = status.invite_status.as_mut() {
-                if let Some(link) = inv.get("link").and_then(|v| v.as_str()).map(str::to_string) {
-                    let redacted = link
-                        .split_once('#')
-                        .map(|(base, _)| format!("{base}#<redacted>"))
-                        .unwrap_or(link);
-                    inv["link"] = serde_json::Value::String(redacted);
-                }
-            }
-            print_json(&status)?;
+            print_json(&local_host_status_json())?;
         }
-        ["local-host", "status", "--show-secret"] => {
+        ["local-host", "status", "--show-secret"] | ["local-host", "status", "--reveal"] => {
             print_json(&local_host::inspect_local_host())?;
         }
         ["local-host", "start"] => {
@@ -725,11 +937,23 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
         ["local-host", "mode", mode] => {
             print_json(&local_host::set_local_host_mode(mode)?)?;
         }
+        ["local-host", "invite", "status", "--show-secret"]
+        | ["local-host", "invite", "status", "--reveal"] => {
+            print_json(&local_host::local_host_invite_action("status", None)?)?;
+        }
         ["local-host", "invite", action] => {
-            print_json(&local_host::local_host_invite_action(action, None)?)?;
+            let mut res = local_host::local_host_invite_action(action, None)?;
+            if *action == "status" {
+                invite::redact_invite_secrets_in_json(&mut res);
+            }
+            print_json(&res)?;
         }
         ["local-host", "invite", action, arg] => {
-            print_json(&local_host::local_host_invite_action(action, Some(arg))?)?;
+            let mut res = local_host::local_host_invite_action(action, Some(arg))?;
+            if *action == "status" {
+                invite::redact_invite_secrets_in_json(&mut res);
+            }
+            print_json(&res)?;
         }
         ["local-host", "rotate-temp-password"] => {
             print_json(&local_host::rotate_local_host_temp_password()?)?;
@@ -787,11 +1011,57 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
         ["files"] | ["files", "list"] => {
             print_json(&files::FileTransferStore::load(&paths.files_file())?)?;
         }
-        ["files", "send", host_uuid, local_path] => {
+        ["files", "send", host_target, local_path, rest @ ..] => {
+            let explicit_port = parse_optional_port_opt(rest)?;
+            let local_file = PathBuf::from(local_path);
+            let reg = load_registry(&paths)?;
+            let rec = find_host_record(&reg, host_target, true).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "saved host '{host_target}' not found; save and authorize the host first"
+                )
+            })?;
+            let pinned_fp = crate::require_pinned_host_fp(rec)?;
+            let addr = rec
+                .preferred_address()
+                .ok_or_else(|| anyhow::anyhow!("saved host '{}' has no address", rec.name))?;
+            if local_host::is_self_host_address(addr) {
+                bail!("不能向本机自身发起远程文件传输。");
+            }
+            let companion_port = explicit_port
+                .or(rec.companion_port)
+                .unwrap_or(DEFAULT_COMPANION_PORT);
+            let identity = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
+
             let mut store = files::FileTransferStore::load(&paths.files_file())?;
-            let item = store.enqueue_send(host_uuid, &PathBuf::from(local_path))?;
+            let item = store.enqueue_send(&rec.uuid, &local_file)?;
+            store.mark_in_progress(&item.id);
             store.save(&paths.files_file())?;
-            print_json(&item)?;
+
+            match companion::upload_transfer_file(
+                addr,
+                companion_port,
+                &identity,
+                pinned_fp,
+                &local_file,
+                Duration::from_secs(60),
+            ) {
+                Ok(uploaded) => {
+                    store.mark_completed(&item.id, uploaded.size_bytes);
+                    store.save(&paths.files_file())?;
+                    let updated = store
+                        .items
+                        .iter()
+                        .find(|i| i.id == item.id)
+                        .cloned()
+                        .unwrap_or(item);
+                    print_json(&updated)?;
+                }
+                Err(err) => {
+                    store.mark_failed(&item.id, err.to_string());
+                    let _ = store.save(&paths.files_file());
+                    return Err(err);
+                }
+            }
         }
         ["files", "cancel", id] => {
             let mut store = files::FileTransferStore::load(&paths.files_file())?;
@@ -971,17 +1241,14 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
 
             let prefs = load_prefs(&paths)?;
             let ui_prefs = crate::load_ui_prefs(&paths);
-            let prepared_id = crate::companion::prepare_host_display_select(
-                &addr,
-                mapped_companion,
-                &identity,
-                p2p_pinned_fp,
-                &dev_key,
-                prefs.preferred_display_id.as_deref(),
-                ui_prefs.smart_super_screen,
-                password.as_deref(),
-                Duration::from_secs(10),
-            )?;
+            let prepared_id = match access.launch_permit {
+                Some(permit) => companion::prepare_display_with_permit(
+                    &addr, mapped_companion, &identity, p2p_pinned_fp,
+                    prefs.preferred_display_id.as_deref(), ui_prefs.smart_super_screen, &permit,
+                    Duration::from_secs(10),
+                )?,
+                None => None,
+            };
 
             let mut cfg = gamestream::negotiate_stream_launch(
                 &addr,
@@ -995,6 +1262,9 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 prepared_id.as_deref(),
                 Duration::from_secs(10),
             )?;
+            cfg.rtsp_url = rewrite_rtsp_url_for_tunnel(&cfg.rtsp_url, &addr, |p| {
+                tunnel.session.local_tcp_port(p)
+            });
             let remote_is_macos =
                 crate::infer_remote_is_macos(&parsed.host_id, cfg.app_version.as_deref());
             cfg.key_map = crate::resolve_effective_key_map_spec(
@@ -1035,8 +1305,8 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 let status = child.wait()?;
                 let _ = gamestream::quit_remote_app(
                     &addr,
-                    http_port,
-                    https_port,
+                    mapped_http,
+                    mapped_https,
                     &identity,
                     Some(p2p_pinned_fp),
                     Duration::from_secs(5),
@@ -1055,8 +1325,8 @@ pub fn run_cli(bin_name: &str, raw: &[String], default_to_gui: bool) -> Result<(
                 }))?;
                 let _ = gamestream::quit_remote_app(
                     &addr,
-                    http_port,
-                    https_port,
+                    mapped_http,
+                    mapped_https,
                     &identity,
                     Some(p2p_pinned_fp),
                     Duration::from_secs(5),
@@ -1133,20 +1403,28 @@ fn next_arg<'a>(args: &'a [&'a str], idx: usize, flag: &str) -> Result<&'a str> 
         .ok_or_else(|| anyhow::anyhow!("{flag} requires a value"))
 }
 
-fn parse_optional_port(rest: &[&str], default: u16) -> Result<u16> {
-    let mut port = default;
+fn parse_optional_port_opt(rest: &[&str]) -> Result<Option<u16>> {
+    let mut port = None;
     let mut i = 0;
     while i < rest.len() {
         match rest[i] {
             "--port" => {
                 i += 1;
-                port = next_arg(rest, i, "--port")?.parse()?;
+                let p: u16 = next_arg(rest, i, "--port")?.parse()?;
+                if p == 0 {
+                    bail!("--port must be between 1 and 65535");
+                }
+                port = Some(p);
             }
             flag => bail!("Unknown option: {flag}"),
         }
         i += 1;
     }
     Ok(port)
+}
+
+fn parse_optional_port(rest: &[&str], default: u16) -> Result<u16> {
+    Ok(parse_optional_port_opt(rest)?.unwrap_or(default))
 }
 
 pub fn diagnose_report_json(paths: &ClientPaths) -> Result<serde_json::Value> {
@@ -1187,7 +1465,10 @@ pub fn prefs_report_json(paths: &ClientPaths) -> Result<serde_json::Value> {
 }
 
 pub fn local_host_status_json() -> serde_json::Value {
-    serde_json::to_value(local_host::inspect_local_host()).unwrap_or_else(|_| serde_json::json!({}))
+    let mut val = serde_json::to_value(local_host::inspect_local_host())
+        .unwrap_or_else(|_| serde_json::json!({}));
+    invite::redact_invite_secrets_in_json(&mut val);
+    val
 }
 
 pub fn clipboard_status_json() -> serde_json::Value {
@@ -1195,25 +1476,64 @@ pub fn clipboard_status_json() -> serde_json::Value {
         .unwrap_or_else(|_| serde_json::json!({}))
 }
 
-pub fn probe_report_json(host: &str, port: u16) -> Result<serde_json::Value> {
-    let trimmed = host.trim();
-    if trimmed.is_empty() {
-        bail!("Host must be non-empty.");
+pub fn discover_report_json(
+    paths: &ClientPaths,
+    port: u16,
+    timeout_ms: u64,
+    include_self: bool,
+) -> Result<serde_json::Value> {
+    let reg = load_registry(paths).ok();
+    let found = discovery::discover_lan_hosts(
+        &discovery::DiscoverOptions {
+            port,
+            timeout: Duration::from_millis(timeout_ms.clamp(200, 15_000)),
+            include_self,
+        },
+        reg.as_ref(),
+    );
+    Ok(serde_json::json!({
+        "count": found.len(),
+        "hosts": found,
+    }))
+}
+
+fn probe_companion_with_registry(
+    paths: Option<&ClientPaths>,
+    raw_host: &str,
+    explicit_port: Option<u16>,
+) -> Result<crate::CompanionProbeResult> {
+    let (parsed_host, inline_port) = companion::parse_host_and_optional_port(raw_host)?;
+    let mut target_host = parsed_host.clone();
+    let mut target_port = explicit_port.or(inline_port).unwrap_or(DEFAULT_COMPANION_PORT);
+
+    if let Some(p) = paths {
+        if let Ok(reg) = load_registry(p) {
+            if let Some(rec) = find_host_record(&reg, &parsed_host, true) {
+                if let Some(addr) = rec.preferred_address() {
+                    target_host = addr.to_string();
+                }
+                if explicit_port.is_none() && inline_port.is_none() {
+                    target_port = rec.companion_port.unwrap_or(DEFAULT_COMPANION_PORT);
+                }
+            }
+        }
     }
-    if trimmed.contains("://") || trimmed.contains('#') {
-        bail!("Do not pass raw invite URLs to probe; provide a hostname or IP address.");
-    }
-    let res = probe_companion_fingerprint(trimmed, port, Duration::from_secs(5))?;
+
+    probe_companion_fingerprint(&target_host, target_port, Duration::from_secs(5))
+}
+
+pub fn probe_report_json_with_paths(
+    paths: Option<&ClientPaths>,
+    host: &str,
+    explicit_port: Option<u16>,
+) -> Result<serde_json::Value> {
+    let res = probe_companion_with_registry(paths, host, explicit_port)?;
     Ok(serde_json::to_value(res)?)
 }
 
-fn combine_displays_fallback_errors(
-    http_err: anyhow::Error,
-    legacy_err: anyhow::Error,
-) -> anyhow::Error {
-    anyhow::anyhow!(
-        "display query failed (HTTP mTLS: {http_err:#}; Marker 0x03 fallback: {legacy_err:#})"
-    )
+pub fn probe_report_json(host: &str, port: u16) -> Result<serde_json::Value> {
+    let explicit = (port != DEFAULT_COMPANION_PORT).then_some(port);
+    probe_report_json_with_paths(None, host, explicit)
 }
 
 fn fetch_displays_with_fallback(
@@ -1223,43 +1543,40 @@ fn fetch_displays_with_fallback(
     pinned_fp: [u8; 32],
     timeout: Duration,
 ) -> Result<piulink_client_app::CompanionInventory> {
-    match crate::companion::fetch_companion_displays_http_mtls(addr, port, id, pinned_fp, timeout) {
-        Ok(inv) => Ok(inv),
-        Err(http_err) => {
-            crate::append_client_log(&format!(
-                "[WARN] companion HTTP mTLS displays query failed for {addr}:{port}: {http_err:#}; falling back to Marker 0x03"
-            ));
-            crate::companion::fetch_companion_displays_mtls(addr, port, id, pinned_fp, timeout)
-                .map_err(|legacy_err| combine_displays_fallback_errors(http_err, legacy_err))
-        }
-    }
+    companion::fetch_companion_displays_prefer_http_mtls(addr, port, id, pinned_fp, timeout)
 }
 
 pub fn displays_report_json(paths: &ClientPaths, host: &str, port: u16) -> Result<serde_json::Value> {
     let reg = load_registry(paths)?;
-    let rec = reg
-        .get_by_uuid(host)
-        .or_else(|| reg.get_by_address(host))
+    let rec = find_host_record(&reg, host, true)
         .ok_or_else(|| anyhow::anyhow!("host '{host}' must be saved and authorized before querying displays"))?;
     let pinned_fp = crate::require_pinned_host_fp(rec)?;
     let addr = rec
         .preferred_address()
         .ok_or_else(|| anyhow::anyhow!("saved host '{}' has no address", rec.name))?;
+    let (_, inline_port) =
+        companion::parse_host_and_optional_port(host).unwrap_or_else(|_| (host.to_string(), None));
+    let effective_port = if port != DEFAULT_COMPANION_PORT {
+        port
+    } else {
+        inline_port
+            .or(rec.companion_port)
+            .unwrap_or(DEFAULT_COMPANION_PORT)
+    };
     let id = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
-    let inv = fetch_displays_with_fallback(addr, port, &id, pinned_fp, Duration::from_secs(5))?;
+    let inv = fetch_displays_with_fallback(addr, effective_port, &id, pinned_fp, Duration::from_secs(5))?;
     Ok(serde_json::to_value(inv)?)
 }
 
 pub fn apps_report_json(paths: &ClientPaths, uuid: &str) -> Result<serde_json::Value> {
     let reg = load_registry(paths)?;
-    let rec = reg
-        .get_by_uuid(uuid)
+    let rec = find_host_record(&reg, uuid, true)
         .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' not found"))?;
     guard_app_list_fetch(rec)?;
     let pinned_fp = crate::require_pinned_host_fp(rec)?;
     let host = rec
         .preferred_address()
-        .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' has no address"))?;
+        .ok_or_else(|| anyhow::anyhow!("saved host '{}' has no address", rec.uuid))?;
     let identity = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
     let apps = gamestream::fetch_app_list(
         host,
@@ -1269,7 +1586,7 @@ pub fn apps_report_json(paths: &ClientPaths, uuid: &str) -> Result<serde_json::V
         Some(pinned_fp),
         Duration::from_secs(5),
     )?;
-    Ok(serde_json::json!({ "uuid": uuid, "count": apps.len(), "apps": apps }))
+    Ok(serde_json::json!({ "uuid": rec.uuid, "count": apps.len(), "apps": apps }))
 }
 
 #[cfg(test)]
@@ -1308,15 +1625,87 @@ mod tests {
     }
 
     #[test]
-    fn combine_displays_fallback_errors_preserves_http_mtls_and_legacy_errors() {
-        let err = combine_displays_fallback_errors(
-            anyhow::anyhow!("certificate fingerprint mismatch"),
-            anyhow::anyhow!("connection reset by peer"),
+    fn subcommand_help_intercepts_before_mutating_state_and_probe_blocks_invite_secrets() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-cli-safety-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = ClientPaths::resolve(Some(dir.clone()));
+
+        // Save a host named "--help" to prove `remove-host --help` never deletes it!
+        save_host_record(&paths, "--help", "HelpTrap", "192.168.1.250", None, None).unwrap();
+        run_cli(
+            "piulink-linux",
+            &[
+                "--data-dir".into(),
+                dir.to_string_lossy().into_owned(),
+                "remove-host".into(),
+                "--help".into(),
+            ],
+            false,
+        )
+        .unwrap();
+        assert!(
+            load_registry(&paths).unwrap().get_by_uuid("--help").is_some(),
+            "remove-host --help must display help without mutating hosts.json"
         );
-        let msg = err.to_string();
-        assert!(msg.contains("HTTP mTLS"), "missing HTTP mTLS context: {msg}");
-        assert!(msg.contains("certificate fingerprint mismatch"), "swallowed HTTP mTLS error: {msg}");
-        assert!(msg.contains("connection reset by peer"), "missing fallback error: {msg}");
+
+        // `probe --help` must succeed cleanly with zero DNS lookup
+        run_cli("piulink-linux", &["probe".into(), "--help".into()], false).unwrap();
+
+        // `probe` with raw invite URL must fail without echoing the secret fragment
+        let secret_err = run_cli(
+            "piulink-linux",
+            &[
+                "--data-dir".into(),
+                dir.to_string_lossy().into_owned(),
+                "probe".into(),
+                "https://47.93.41.226:8443/piulink/join#TOP_SECRET_TOKEN_XYZ".into(),
+            ],
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            !secret_err.to_string().contains("TOP_SECRET_TOKEN_XYZ"),
+            "CLI probe must never leak raw invite secret: {secret_err}"
+        );
+
+        // `probe <saved-uuid>` and `probe 127.0.0.1:<port>` both resolve and succeed!
+        let fp = "EF".repeat(32);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fp_srv = fp.clone();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut m = [0u8; 1];
+                s.read_exact(&mut m).unwrap();
+                assert_eq!(m[0], crate::MARKER_FINGERPRINT);
+                s.write_all(fp_srv.as_bytes()).unwrap();
+            }
+        });
+
+        let mut saved = save_host_record(&paths, "5090-48989", "Win5090", "127.0.0.1", None, None).unwrap();
+        saved.companion_port = Some(port);
+        let mut reg = load_registry(&paths).unwrap();
+        reg.upsert(saved).unwrap();
+        save_registry(&paths, &reg).unwrap();
+
+        let by_uuid = probe_report_json_with_paths(Some(&paths), "5090-48989", None).unwrap();
+        assert_eq!(by_uuid["fingerprint"], fp);
+        assert_eq!(by_uuid["port"], port);
+
+        let by_host_port =
+            probe_report_json_with_paths(Some(&paths), &format!("127.0.0.1:{port}"), None).unwrap();
+        assert_eq!(by_host_port["fingerprint"], fp);
+        assert_eq!(by_host_port["port"], port);
+
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

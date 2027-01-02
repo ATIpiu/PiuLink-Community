@@ -173,6 +173,37 @@ fn resolve_packet_size(cfg: &PlayerConfig) -> i32 {
     }
 }
 
+fn startup_bitrate_policy(enabled: Option<&str>, mode: Option<&str>) -> Option<i32> {
+    // Preserve the standalone CLI's explicit target when not launched by the app.
+    if enabled != Some("1") {
+        return None;
+    }
+    match mode {
+        Some("manual" | "fixed") => None,
+        Some("quality") => Some(1),
+        Some("stable" | "smooth") => Some(2),
+        _ => Some(0),
+    }
+}
+
+fn apply_stick_deadzone(x: i16, y: i16, percent: u8) -> (i16, i16) {
+    if percent == 0 {
+        return (x, y);
+    }
+    // Radial deadzone retains diagonal direction and continuous motion at the edge.
+    let radius = f32::from(x).hypot(f32::from(y));
+    let threshold = f32::from(i16::MAX) * f32::from(percent.min(50)) / 100.0;
+    if radius <= threshold {
+        return (0, 0);
+    }
+    if radius >= f32::from(i16::MAX) {
+        return (x, y);
+    }
+    let gain = (radius - threshold) / radius * f32::from(i16::MAX)
+        / (f32::from(i16::MAX) - threshold);
+    ((f32::from(x) * gain).round() as i16, (f32::from(y) * gain).round() as i16)
+}
+
 fn build_start_params(cfg: &PlayerConfig) -> StartParams {
     StartParams {
         address: cfg.target_host(),
@@ -341,7 +372,15 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
         });
     }
 
-    let start_rc = session::start_connection(build_start_params(&cfg));
+    let policy = startup_bitrate_policy(
+        std::env::var("PIULINK_AUTO_BITRATE").ok().as_deref(),
+        std::env::var("PIULINK_AUTO_BITRATE_MODE").ok().as_deref(),
+    );
+    let gamepad_deadzone = std::env::var("PIULINK_GAMEPAD_DEADZONE")
+        .ok()
+        .and_then(|v| v.parse::<u8>().ok())
+        .unwrap_or(0);
+    let start_rc = session::start_connection_with_bitrate(build_start_params(&cfg), policy);
     if start_rc != 0 {
         let snap = bridge.snapshot(0);
         if cfg.json_stats {
@@ -364,6 +403,8 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
     let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
     let mut hud_mode: u8 = if cfg.show_performance_overlay { 1 } else { 0 };
     let mut view_only = false;
+    let mut muted = false;
+    let mut local_cursor = true;
     let mut viewport_zoom = ViewportZoom::default();
     let mut held_keys: std::collections::HashSet<i16> = std::collections::HashSet::new();
     let mut local_hotkeys = LocalHotkeyTracker::default();
@@ -425,6 +466,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
             last_mic_snapshot.available,
         );
         win.set_capture_system_keys(&cfg.capture_system_keys);
+        win.set_cursor_style(local_cursor, cfg.cursor_scale_percent);
         if win.is_desktop_mouse_mode() {
             let _ = session::send_piulink_control(2, 1);
             host_cursor_hidden_sent = true;
@@ -570,8 +612,37 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                             viewport_zoom = next;
                         }
                     }
-                    IpcCommand::ToggleViewOnly => {
-                        view_only = !view_only;
+                    IpcCommand::SetMuted(value) => {
+                        muted = value;
+                        bridge.set_audio_muted(muted);
+                    }
+                    IpcCommand::SetFullscreen(value) => {
+                        if let Some(ref win) = window { win.set_fullscreen(value); }
+                    }
+                    IpcCommand::SetCompact(value) => {
+                        if let Some(ref win) = window { win.set_compact(value); }
+                    }
+                    IpcCommand::SetLocalCursor(value) => {
+                        local_cursor = value;
+                        if let Some(ref win) = window {
+                            win.set_cursor_style(local_cursor, cfg.cursor_scale_percent);
+                        }
+                    }
+                    IpcCommand::SetCursorScale(value) => {
+                        cfg.cursor_scale_percent = value;
+                        if let Some(ref win) = window { win.set_cursor_style(local_cursor, value); }
+                    }
+                    IpcCommand::SetHud(mode) => {
+                        hud_mode = mode;
+                        if mode == 0 {
+                            if let Some(ref win) = window { win.set_hud(None); }
+                        }
+                    }
+                    IpcCommand::ToggleViewOnly | IpcCommand::SetViewOnly(_) => {
+                        view_only = match cmd {
+                            IpcCommand::SetViewOnly(value) => value,
+                            _ => !view_only,
+                        };
                         if view_only {
                             key_mapping.clear_held();
                             for vk in held_keys.drain() {
@@ -1043,7 +1114,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                 }
             }
 
-            let should_hide_host_cursor = win.is_desktop_mouse_mode();
+            let should_hide_host_cursor = local_cursor && win.is_desktop_mouse_mode();
             if should_hide_host_cursor != host_cursor_hidden_sent {
                 let _ = session::send_piulink_control(
                     2,
@@ -1060,7 +1131,7 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
 
             let focused = win.is_focused();
             if cfg.mute_on_focus_loss {
-                bridge.set_audio_muted(!focused);
+                bridge.set_audio_muted(muted || !focused);
             }
 
             // Poll connected macOS GameControllers
@@ -1074,16 +1145,18 @@ fn run_session(mut cfg: PlayerConfig) -> ExitCode {
                     } else {
                         gp.active_mask & 0x1
                     };
+                    let (lx, ly) = apply_stick_deadzone(gp.lx, gp.ly, gamepad_deadzone);
+                    let (rx, ry) = apply_stick_deadzone(gp.rx, gp.ry, gamepad_deadzone);
                     session::send_multi_controller(
                         gp.slot,
                         active_mask,
                         gp.button_flags,
                         gp.lt,
                         gp.rt,
-                        gp.lx,
-                        gp.ly,
-                        gp.rx,
-                        gp.ry,
+                        lx,
+                        ly,
+                        rx,
+                        ry,
                     );
                 }
             }
@@ -1379,6 +1452,25 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_policy_respects_fixed_and_app_modes() {
+        assert_eq!(startup_bitrate_policy(None, None), None);
+        assert_eq!(startup_bitrate_policy(Some("0"), Some("quality")), None);
+        assert_eq!(startup_bitrate_policy(Some("1"), Some("fixed")), None);
+        assert_eq!(startup_bitrate_policy(Some("1"), Some("balanced")), Some(0));
+        assert_eq!(startup_bitrate_policy(Some("1"), Some("quality")), Some(1));
+        assert_eq!(startup_bitrate_policy(Some("1"), Some("stable")), Some(2));
+    }
+
+    #[test]
+    fn radial_deadzone_keeps_full_scale_and_direction() {
+        assert_eq!(apply_stick_deadzone(1000, -1400, 7), (0, 0));
+        assert_eq!(apply_stick_deadzone(1, -1, 0), (1, -1));
+        assert_eq!(apply_stick_deadzone(i16::MIN, i16::MAX, 50), (i16::MIN, i16::MAX));
+        let (x, y) = apply_stick_deadzone(1800, -1800, 7);
+        assert!(x > 0 && x < 1800 && x == -y);
+    }
 
     #[test]
     fn resolve_packet_size_uses_1024_for_loopback_overlay_and_remote() {

@@ -563,6 +563,7 @@ public final class VirtualControlPresetStore {
                 }
                 entry.put(key, value);
             }
+            VirtualControllerLayoutSnapshot.copyContainer(source, entry);
             sorted.put(id, entry);
         }
         JSONArray output = new JSONArray();

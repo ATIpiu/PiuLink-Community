@@ -44,7 +44,7 @@ target_link_options(moonlight_nativelib PRIVATE $<$<CONFIG:Release>:-Wl,--gc-sec
 if(Python3_EXECUTABLE)
     add_custom_command(TARGET moonlight_nativelib POST_BUILD
         COMMAND "${Python3_EXECUTABLE}" -c
-                "import struct, sys; d = open(sys.argv[1], 'rb').read(20); assert d[:4] == b'\\x7fELF' and struct.unpack('<H', d[18:20])[0] == int(sys.argv[2]), f'ELF arch mismatch for {sys.argv[1]}'"
+                "import sys; d = open(sys.argv[1], 'rb').read(20); assert d[:4] == b'\\x7fELF' and int.from_bytes(d[18:20], 'little') == int(sys.argv[2]), f'ELF arch mismatch for {sys.argv[1]}'"
                 "$<TARGET_FILE:moonlight_nativelib>" "${PIULINK_ELF_MACHINE}"
         COMMENT "Verifying ELF architecture (${OHOS_ARCH}) of $<TARGET_FILE_NAME:moonlight_nativelib>"
         VERBATIM)

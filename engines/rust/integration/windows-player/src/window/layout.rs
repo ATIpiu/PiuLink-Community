@@ -201,6 +201,7 @@ impl State {
             return false;
         };
         let mut rect = RECT::default();
+        self.release(window);
         let has_rect = GetWindowRect(window, &mut rect) != 0;
         let restored_style = restore_windowed_style(saved.previous_style);
         self.show_toolbar.set(false);
@@ -242,6 +243,7 @@ impl State {
         }
         Chrome::set_fullscreen(window, false);
         self.update_system_keys(window);
+        self.update_pointer_lock(window);
         if notify_toast {
             crate::stream_bar::push_hot_apply_toast("无边框窗口 · 已关闭");
         }
@@ -395,9 +397,7 @@ impl State {
         }
         let now = std::time::Instant::now();
         let mut debouncer = self.auto_fit_debouncer.borrow_mut();
-        if let Some(target) = self.compute_auto_fit_target(window) {
-            debouncer.observe(target, now);
-        }
+        // WM_SIZE already queued the last size. A title-bar move has no resize intent.
         KillTimer(window, super::AUTO_FIT_DEBOUNCE);
         if let Some(ready) = debouncer.end_interactive_drag(now) {
             if let Ok(mut slot) = self.controls.auto_fit_intent.lock() {

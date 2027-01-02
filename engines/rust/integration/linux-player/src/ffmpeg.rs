@@ -332,6 +332,10 @@ impl FfmpegApi {
     }
 }
 
+// FFmpeg's native "av1" decoder can be a hardware-only wrapper. The Linux
+// software path needs a decoder returning CPU-readable pixel buffers.
+const AV1_SOFTWARE_DECODERS: &[&str] = &["libdav1d", "libaom-av1"];
+
 pub fn probe_ffmpeg() -> CodecProbeReport {
     match FfmpegApi::load() {
         Ok(api) => CodecProbeReport {
@@ -341,7 +345,7 @@ pub fn probe_ffmpeg() -> CodecProbeReport {
             avutil_soname: Some(api._avutil.name().to_string()),
             h264: api.has_decoder(&["h264"]),
             hevc: api.has_decoder(&["hevc"]),
-            av1: api.has_decoder(&["libdav1d", "av1"]),
+            av1: api.has_decoder(AV1_SOFTWARE_DECODERS),
             error: None,
         },
         Err(err) => CodecProbeReport {
@@ -374,7 +378,7 @@ unsafe impl Send for FfmpegDecoder {}
 impl FfmpegDecoder {
     pub fn open_for_video_format(video_format: i32) -> Result<Self, String> {
         let candidates: &[&str] = if video_format & 0xF000 != 0 {
-            &["libdav1d", "av1"]
+            AV1_SOFTWARE_DECODERS
         } else if video_format & 0x0F00 != 0 {
             &["hevc"]
         } else {

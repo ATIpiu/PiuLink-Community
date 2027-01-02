@@ -127,6 +127,23 @@ public class DiagnosticReportTest {
         assertFalse(rows.toString().contains("private data"));
     }
 
+    @Test public void hudBurstKeepsPriorityAndSamplesAtMostFourStats() throws Exception {
+        File current = logs.newFile("piulink-android-20261126-00.jsonl");
+        List<String> lines = new ArrayList<>();
+        lines.add(line("stream.android.video_stalled", 0));
+        lines.add(line("stream.hud.detailed_log_started", 1));
+        for (int i = 0; i < 850; i++) lines.add(line("stream.hud.detailed_stats", 2 + i % 50));
+        lines.add(line("stream.hud.detailed_log_stopped", 53));
+        Files.write(current.toPath(), lines, StandardCharsets.UTF_8);
+        assertTrue(current.length() > 65536);
+        JSONArray rows = new JSONArray();
+        DiagnosticReport.recentEvents(new File[]{current}, rows);
+        assertEquals(7, rows.length());
+        assertEquals("stream.android.video_stalled", rows.getJSONObject(0).getString("code"));
+        assertEquals("stream.hud.detailed_log_started", rows.getJSONObject(1).getString("code"));
+        assertEquals("stream.hud.detailed_log_stopped", rows.getJSONObject(6).getString("code"));
+    }
+
     @Test public void pollingBurstAfterRestartPreservesLastStallAndStart() throws Exception {
         File previous = logs.newFile("piulink-android-20261126-00.jsonl");
         Files.write(previous.toPath(), java.util.Arrays.asList(line("stream.android.video_stalled", 0),

@@ -270,7 +270,25 @@ fn sync_player_display_mode_in(
     modes_path: &std::path::Path,
     profile_id: Uuid,
 ) -> Option<String> {
-    let mode = peek_player_display_mode_at(modes_path, profile_id)?;
+    sync_player_mode_in(repo, modes_path, profile_id, false)
+}
+
+fn sync_player_mode_in(
+    repo: &Repository,
+    modes_path: &std::path::Path,
+    profile_id: Uuid,
+    system_keys: bool,
+) -> Option<String> {
+    let mode = if system_keys {
+        let _lock = JsonModesLock::acquire(modes_path)?;
+        let text = fs::read_to_string(modes_path).ok()?;
+        let values: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let value = values.get(profile_id.to_string())?.as_str()?;
+        if !matches!(value, "always" | "never" | "fullscreen") { return None; }
+        value.to_owned()
+    } else {
+        peek_player_display_mode_at(modes_path, profile_id)?
+    };
     let cancel = AtomicBool::new(false);
     let mut applied = false;
     let result = repo.mutate(&cancel, |profiles| {
@@ -285,7 +303,11 @@ fn sync_player_display_mode_in(
             .as_ref()
             .is_some_and(|s| !s.display_uninitialized);
         let mut settings = existing_settings.unwrap_or_else(load_default_stream_settings);
-        settings.display_mode = mode.clone();
+        if system_keys {
+            settings.extras.capture_system_keys = mode.clone();
+        } else {
+            settings.display_mode = mode.clone();
+        }
         settings.display_uninitialized = !had_initialized;
         if validate_settings(&settings).is_ok() {
             profile.configure(&settings);
@@ -299,6 +321,11 @@ fn sync_player_display_mode_in(
     } else {
         None
     }
+}
+
+pub(crate) fn sync_player_key_mode(profile_id: Uuid) -> Option<String> {
+    let path = player_display_modes_file()?.with_file_name("player-key-modes.json");
+    sync_player_mode_in(&Repository::local().ok()?, &path, profile_id, true)
 }
 
 /// Applies a pending player-toggled display mode recorded specifically for `profile_id`.
@@ -1019,6 +1046,9 @@ fn handle_device_action(action: Action, cancelled: &AtomicBool) -> Result<Reply,
                 removed_host = Some((host_id, address));
                 Ok(Reply::Removed)
             })?;
+            if let Ok(store) = password_store::PasswordStore::local() {
+                store.remove(&id.to_string());
+            }
             if !still_referenced {
                 if let Some((host_id, address)) = removed_host {
                     let _ = crate::stream::access::forget_host(host_id, address.as_deref());
@@ -1084,16 +1114,17 @@ fn save_device(name: &str, input: &str, cancelled: &AtomicBool) -> Result<Reply,
     check_cancelled(cancelled)?;
     let name = validate_name(name)?;
     let link = input.trim().contains("://").then_some(input.trim());
-    let endpoint = if let Some(link) = link {
-        network::Invite::parse(link)?.resolve(cancelled)?
+    let (endpoint, expected) = if let Some(link) = link {
+        let invite = network::Invite::parse(link)?;
+        (invite.resolve(cancelled)?, Some(invite.host_id))
     } else {
-        Endpoint::parse(input)?
+        (Endpoint::parse(input)?, None)
     };
     if network::is_self_host_address(&endpoint.host) {
         return Err(SaveError::Other("不能连接本机作为远程主机。".into()));
     }
     let resolved_name = if is_placeholder_device_name(name) {
-        network::read_host_name(&endpoint, cancelled).unwrap_or_else(|| name.to_owned())
+        network::read_host_name(&endpoint, expected, cancelled).unwrap_or_else(|| name.to_owned())
     } else {
         name.to_owned()
     };
@@ -1127,7 +1158,8 @@ pub(crate) fn save_invite_route(
         let endpoint = Endpoint::parse_persisted(route.address())?;
         let validated = validate_name(name)?;
         let resolved_name = if is_placeholder_device_name(validated) {
-            network::read_host_name(&endpoint, cancelled).unwrap_or_else(|| validated.to_owned())
+            network::read_host_name(&endpoint, Some(invite.host_id), cancelled)
+                .unwrap_or_else(|| validated.to_owned())
         } else {
             validated.to_owned()
         };
@@ -1998,6 +2030,7 @@ mod tests {
 
         let mut settings_a = StreamSettings::default();
         settings_a.display_mode = "windowed".into();
+        settings_a.key_map_preset = "swap_ctrl_meta".into();
         let mut settings_b = StreamSettings::default();
         settings_b.display_mode = "fullscreen".into();
 
@@ -2020,6 +2053,18 @@ mod tests {
         map.insert(id_a.to_string(), serde_json::Value::String("fullscreen".into()));
         write_text_atomic(&modes_path, &serde_json::to_string_pretty(&map).unwrap()).unwrap();
 
+        let keys = dir.join("player-key-modes.json");
+        write_text_atomic(&keys, &serde_json::json!({id_a.to_string(): "never"}).to_string()).unwrap();
+        assert_eq!(sync_player_mode_in(&repo, &keys, id_b, true), None);
+        assert_eq!(sync_player_mode_in(&repo, &keys, id_a, true).as_deref(), Some("never"));
+        assert_eq!(sync_player_mode_in(&repo, &keys, id_a, true), None);
+        repo.mutate(&cancel, |profiles| {
+            let a = profiles.iter().find(|p| p.id() == Some(id_a)).unwrap();
+            let settings = a.device().unwrap().stream_settings.unwrap();
+            assert_eq!(settings.extras.capture_system_keys, "never");
+            assert_eq!(settings.key_map_preset, "swap_ctrl_meta");
+            Ok(())
+        }).unwrap();
         assert_eq!(sync_player_display_mode_in(&repo, &modes_path, id_b), None);
         assert_eq!(
             sync_player_display_mode_in(&repo, &modes_path, id_a).as_deref(),

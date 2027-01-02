@@ -47,6 +47,47 @@ func TestOpeningRetryKeepsOriginalRoleTicket(t *testing.T) {
 	send(room, o, 409)
 }
 
+func TestSupersededHostPollCannotConsumeNewOffer(t *testing.T) {
+	now := time.Now()
+	owner := strings.Repeat("a", 64)
+	hostID := "00000000-0000-4000-8000-000000000001"
+	room := roomKey(owner, hostID)
+	server := httptest.NewTLSServer(nil)
+	defer server.Close()
+	state := punchState{calls: map[string]*call{}, hosts: map[string]hostPoll{}}
+	d := directory{now: func() time.Time { return now }, rooms: map[string]entry{room: {until: now.Add(time.Minute)}}}
+	body, _ := json.Marshal(map[string]string{"hostId": hostID, "cert": base64.StdEncoding.EncodeToString(server.Certificate().Raw)})
+	req := httptest.NewRequest("POST", prefix+"v2/host", bytes.NewReader(body))
+	req.Header.Set("Prefer", "wait=5")
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() { defer close(done); state.serve(w, req, owner, &d) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		state.Lock()
+		if state.hostWake[room] != nil {
+			break
+		}
+		state.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatal("poll did not park")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cur := state.hosts[room]
+	cur.seq++
+	cur.busy = true
+	state.hosts[room] = cur
+	pending := &call{room: room, offer: offer{ID: strings.Repeat("1", 32)}, expires: now.Add(time.Minute)}
+	state.calls[pending.offer.ID] = pending
+	state.wakeHostLocked(room)
+	state.Unlock()
+	<-done
+	if w.Code != 204 || !pending.lastOffered.IsZero() || !state.hosts[room].busy {
+		t.Fatal("stale poll consumed a new offer")
+	}
+}
+
 func TestHostRecoversMissingPollReply(t *testing.T) {
 	now := time.Now()
 	owner := strings.Repeat("a", 64)

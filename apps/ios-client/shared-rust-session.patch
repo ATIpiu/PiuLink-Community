@@ -601,7 +601,17 @@
 +#endif
  
  void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
-@@ -389,9 +434,16 @@
+@@ -389,9 +434,28 @@
++// Interrupt may run while initLock is held inside a blocking start. Use the
++// independent Objective-C monitor only to fence interrupts during handoff.
++static BOOL detachConnection(uintptr_t expected) {
++    @synchronized (initLock) {
++        uintptr_t owner = atomic_load(&activeConnection);
++        if (!owner || (expected && owner != expected)) return NO;
++        atomic_store(&activeConnection, 0);
++        return YES;
++    }
++}
  -(void) terminate
  {
 -    // Interrupt any action blocking LiStartConnection(). This is
@@ -611,23 +621,25 @@
 -    LiInterruptConnection();
 +    atomic_store(&_terminating, true);
 +    uintptr_t identity = (uintptr_t)(__bridge void *)self;
-+    if (atomic_load(&activeConnection) == identity) {
++    @synchronized (initLock) {
++        if (atomic_load(&activeConnection) == identity) {
 +#if !TARGET_OS_TV
-+        if (_useSharedRustClient) {
-+            PLInterruptRustSession();
-+        } else
++            if (_useSharedRustClient) {
++                PLInterruptRustSession();
++            } else
 +#endif
-+        {
-+            LiInterruptConnection();
++            {
++                LiInterruptConnection();
++            }
 +        }
 +    }
      
      // We dispatch this async to get out because this can be invoked
-@@ -400,5 +452,17 @@
+@@ -400,5 +464,16 @@
      dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
          [initLock lock];
 -        LiStopConnection();
-+        if (atomic_load(&activeConnection) == identity) {
++        if (detachConnection(identity)) {
 +#if !TARGET_OS_TV
 +            if (self->_useSharedRustClient) {
 +                PLStopRustSession();
@@ -636,13 +648,12 @@
 +            {
 +                LiStopConnection();
 +            }
-+            atomic_store(&activeConnection, 0);
 +            renderer = nil;
 +            _callbacks = nil;
 +        }
          [initLock unlock];
      });
-@@ -448,6 +512,9 @@
+@@ -448,6 +523,9 @@
      _serverInfo.serverCodecModeSupport = config.serverCodecModeSupport;
  
 -    renderer = myRenderer;
@@ -654,14 +665,14 @@
 +#endif
  
      LiInitializeStreamConfiguration(&_streamConfig);
-@@ -514,4 +581,33 @@
+@@ -514,4 +592,33 @@
  {
      [initLock lock];
 +    if (atomic_load(&_terminating)) {
 +        [initLock unlock];
 +        return;
 +    }
-+    if (atomic_load(&activeConnection) != 0) {
++    if (detachConnection(0)) {
 +#if !TARGET_OS_TV
 +        if (PLRustSessionActive()) PLStopRustSession();
 +        else
@@ -672,7 +683,7 @@
 +    _callbacks = _sessionCallbacks;
 +    atomic_store(&activeConnection, (uintptr_t)(__bridge void *)self);
 +    if (atomic_load(&_terminating)) {
-+        atomic_store(&activeConnection, 0);
++        detachConnection((uintptr_t)(__bridge void *)self);
 +        renderer = nil;
 +        _callbacks = nil;
 +        [initLock unlock];

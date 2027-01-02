@@ -65,7 +65,25 @@ pub(super) fn extract_upstream_http_status(detail: &str) -> Option<u16> {
     digits.parse().ok()
 }
 
-pub(in crate::companion) fn write_json_response<W: Write>(
+pub(in crate::companion) fn drain_bounded_body<R: Read>(reader: &mut R, content_length: usize) {
+    // A rejected JSON request can exceed the route's own payload limit.
+    // Leaving unread TLS records can reset the socket before the client sees
+    // the error body. Never drain arbitrary file uploads or change admission.
+    if content_length == 0 || content_length > MAX_CLIPBOARD_BODY_BYTES {
+        return;
+    }
+    let mut remaining = content_length;
+    let mut buf = [0u8; 4096];
+    while remaining > 0 {
+        let step = remaining.min(buf.len());
+        match reader.read(&mut buf[..step]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => remaining -= n,
+        }
+    }
+}
+
+pub(in crate::companion) fn write_json_response<W: Write + ?Sized>(
     writer: &mut W,
     status: u16,
     body: &serde_json::Value,
@@ -181,19 +199,25 @@ pub(in crate::companion) fn handle_http_request<S: TerminalHttpStream>(
 
     // /v1/displays* and /v1/terminal* require paired mTLS.
     if (path.starts_with("/v1/displays") || path.starts_with("/v1/terminal")) && !paired_tls {
-        if content_length > 0 && content_length <= MAX_HTTP_BODY_BYTES {
-            let mut drain = vec![0u8; content_length];
-            let _ = reader.read_exact(&mut drain);
-        }
+        drain_bounded_body(&mut reader, content_length);
         return write_json_response(
-            &mut reader.into_inner(),
+            reader.into_inner(),
             403,
             &serde_json::json!({"error": "paired_tls_required"}),
         );
     }
 
     if path.starts_with("/v1/terminal") {
+        if !super::http_files::is_permanently_trusted_peer(ctx, peer_fp) {
+            drain_bounded_body(&mut reader, content_length);
+            return write_json_response(
+                reader.into_inner(),
+                403,
+                &serde_json::json!({"error": "permanent_trust_required"}),
+            );
+        }
         let Some(handler) = &ctx.terminal_handler else {
+            drain_bounded_body(&mut reader, content_length);
             return write_json_response(
                 reader.into_inner(),
                 404,
@@ -264,7 +288,9 @@ pub(in crate::companion) fn handle_http_request<S: TerminalHttpStream>(
         ("POST", "/v1/transfer/pair") => {
             handle_transfer_pair_route(ctx, reader, content_length, paired_tls, peer_ip, peer_fp)
         }
-        ("GET", "/v1/transfer/roots") => handle_transfer_roots_route(ctx, reader, paired_tls),
+        ("GET", "/v1/transfer/roots") => {
+            handle_transfer_roots_route(ctx, reader, content_length, paired_tls, peer_fp)
+        }
         ("POST", "/v1/transfer/list") => {
             handle_transfer_list_route(ctx, reader, content_length, paired_tls, peer_fp)
         }
@@ -283,11 +309,14 @@ pub(in crate::companion) fn handle_http_request<S: TerminalHttpStream>(
         ("POST", "/v1/diagnostics/upload") => {
             handle_joint_diagnostics_upload_route(ctx, reader, content_length, paired_tls)
         }
-        _ => write_json_response(
-            reader.into_inner(),
-            404,
-            &serde_json::json!({"error": "not_found"}),
-        ),
+        _ => {
+            drain_bounded_body(&mut reader, content_length);
+            write_json_response(
+                reader.into_inner(),
+                404,
+                &serde_json::json!({"error": "not_found"}),
+            )
+        }
     }
 }
 

@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
+import { MIRRORS, mirrorUrl } from "../../sites/downloads/src/mirror-config.mjs";
 
 const src = resolve("sites/downloads/src");
 const { platforms } = await import(pathToFileURL(resolve(src, "catalog.js")));
@@ -22,7 +23,10 @@ try {
           if (item.standard) await row.locator("select").selectOption(file === item ? "default" : "alternate");
           const link = row.locator(".file-link");
           assert.equal(await row.locator(".download-origin").getAttribute("href"), file.url);
-          assert.equal(await link.getAttribute("href"), "https://gh-proxy.org/" + file.url);
+          const allowed = MIRRORS.filter(m => m.direct || (m.verified && pins[file.url]))
+            .map(m => mirrorUrl(m, file.url));
+          const href = await link.getAttribute("href");
+          assert.ok(allowed.includes(href), "Unexpected mirror or release path: " + href);
           // The two sites share their release assets. Download each binary once via the blog.
           if (base.includes("blog.atipiu.org")) {
             const pending = page.waitForEvent("download", { timeout: 300000 });

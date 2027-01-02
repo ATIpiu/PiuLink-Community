@@ -47,6 +47,16 @@ pub fn candidates(channels: u8, wanted_bits: u16) -> Vec<Vec<u8>> {
     result
 }
 
+// Retain the negotiated output layout. WASAPI capture already upmixes
+// stereo when the selected endpoint rejects a surround loopback stream.
+pub fn virtual_candidates(channels: u8, bits: u16) -> Vec<Vec<u8>> {
+    let mut formats = candidates(channels, bits);
+    if matches!(channels, 6 | 8) {
+        formats.extend(candidates(2, bits));
+    }
+    formats
+}
+
 pub fn valid_bits(bytes: &[u8]) -> Option<u16> {
     if bytes.len() < 18
         || bytes.len() != 18 + usize::from(u16::from_le_bytes([bytes[16], bytes[17]]))
@@ -81,6 +91,18 @@ mod tests {
         let surround_16 = candidates(8, 16);
         let depths: Vec<u16> = surround_16.iter().filter_map(|b| valid_bits(b)).collect();
         assert_eq!(depths, vec![16, 32, 32, 24, 24]);
+    }
+
+    #[test]
+    fn virtual_surround_attempts_native_formats_before_stereo() {
+        for layout in [6, 8] {
+            let list = virtual_candidates(layout, 16);
+            let split = candidates(layout, 16).len();
+            assert_eq!(list[..split], candidates(layout, 16));
+            assert_eq!(list[split..], candidates(2, 16));
+        }
+        assert_eq!(virtual_candidates(2, 24), candidates(2, 24));
+        assert!(virtual_candidates(4, 24).is_empty());
     }
 
     #[test]

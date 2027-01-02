@@ -415,11 +415,9 @@ html, body {
   scrollbar-color: var(--piu-glass-edge) transparent;
 }
 .p-scroll-cue {
-  position: fixed;
-  left: 50%;
-  bottom: calc(10px + var(--safe-bottom));
-  transform: translateX(-50%);
-  z-index: 12;
+  position: static;
+  align-self: center;
+  margin: 2px auto 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -429,15 +427,14 @@ html, body {
   border-radius: 999px;
   font-size: 11.5px;
   white-space: nowrap;
-  color: var(--ink);
-  background: var(--piu-surface-elevated);
+  color: var(--muted);
+  background: var(--piu-glass-soft);
   border: 1px solid var(--piu-glass-edge);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
   opacity: 0.92;
-  transition: opacity 0.22s ease, transform 0.22s ease;
+  transition: opacity 0.22s ease;
   cursor: pointer;
 }
-.p-scroll-cue.is-hidden { opacity: 0; transform: translate(-50%, 6px); pointer-events: none; }
+.p-scroll-cue.is-hidden { display: none; }
 .p-home-inner {
   max-width: 820px;
   margin: 0 auto;
@@ -687,7 +684,7 @@ html, body {
   grid-template-columns: 1fr;
   gap: 10px;
 }
-@media (min-width: 560px) {
+@media (min-width: 680px) {
   .p-hero-input-row {
     grid-template-columns: 1.2fr 1fr;
   }
@@ -696,11 +693,13 @@ html, body {
   position: relative;
   display: flex;
   align-items: center;
+  min-width: 0;
 }
 .p-hero-input {
   width: 100%;
+  min-width: 0;
   min-height: 46px;
-  padding: 10px 14px;
+  padding: 10px 12px;
   border-radius: 13px;
   border: 1px solid rgba(255, 255, 255, 0.18);
   background: rgba(10, 19, 42, 0.46);
@@ -709,12 +708,16 @@ html, body {
   font-weight: 500;
   outline: none;
   box-sizing: border-box;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   -webkit-backdrop-filter: blur(10px);
   backdrop-filter: blur(10px);
 }
 .p-hero-input::placeholder {
-  color: rgba(206, 220, 248, 0.56);
+  color: rgba(206, 220, 248, 0.58);
   font-weight: 400;
+  text-overflow: ellipsis;
 }
 .p-hero-input:focus {
   border-color: rgba(148, 183, 255, 0.82);
@@ -722,18 +725,18 @@ html, body {
   box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.14);
 }
 .p-hero-code-input {
-  font-size: 18px;
+  font-size: 17px;
   font-weight: 650;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.06em;
   font-variant-numeric: tabular-nums;
-  padding-right: 56px;
+  padding-right: 52px;
 }
 .p-hero-code-input::placeholder {
-  font-size: 13px;
+  font-size: 12.5px;
   letter-spacing: 0;
 }
 .p-hero-pwd-input::placeholder {
-  font-size: 13px;
+  font-size: 12.5px;
 }
 .p-hero-history-toggle {
   position: absolute;
@@ -1067,16 +1070,16 @@ html, body {
 }
 @media (max-width: 400px) {
   .p-device-row { gap: 6px; }
-  #piulink-app .p-device-main { gap: 8px; padding: 8px 4px; }
-  .p-device-name { min-width: 72px; font-size: 13.5px; }
-  .p-device-meta { font-size: 11.5px; gap: 4px; }
+  #piulink-app .p-device-main { gap: 10px; padding: 7px 4px; }
+  .p-device-name { font-size: 14px; }
+  .p-device-meta { font-size: 11.5px; gap: 5px; }
   #piulink-app .p-device-connect-pill {
-    min-height: 28px;
-    padding: 0 9px;
-    font-size: 12px;
+    min-height: 30px;
+    padding: 0 10px;
+    font-size: 12.5px;
     border-radius: 8px;
   }
-  #piulink-app .p-icon-button { width: 32px; height: 32px; }
+  #piulink-app .p-icon-button { width: 34px; height: 34px; }
 }
 .p-empty-devices-note {
   text-align: center;
@@ -1275,11 +1278,18 @@ html, body {
   text-align: left; background: transparent; border-radius: 12px; padding: 8px 6px;
 }
 #piulink-app .p-device-main:hover { background: var(--piu-hover-subtle); transform: translateY(-1px); }
-.p-device-name {
-  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  font-weight: 550; font-size: 14.5px;
+.p-device-copy {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+  flex: 1; min-width: 0;
 }
-.p-device-meta { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12.5px; white-space: nowrap; }
+.p-device-name {
+  width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-weight: 580; font-size: 14.5px; line-height: 1.28;
+}
+.p-device-meta {
+  display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px;
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 #piulink-app .p-icon-button {
   display: inline-flex; align-items: center; justify-content: center;
   width: 38px; height: 38px; border-radius: 50%; background: transparent;
@@ -1494,6 +1504,22 @@ html, body {
 .p-modal-foot {
   display: flex; align-items: center; justify-content: flex-end; gap: 9px;
   padding: 12px 22px; border-top: 1px solid var(--piu-modal-foot-border); background: var(--piu-modal-foot-bg); flex: none;
+}
+@media (max-height: 500px) and (orientation: landscape) {
+  #p-overlay { align-items: center; padding: 6px 12px; }
+  #p-modal {
+    max-width: min(680px, calc(100vw - 24px));
+    max-height: calc(100vh - 12px);
+    border-radius: 18px;
+  }
+  .p-modal-head { padding: 8px 16px 6px; }
+  .p-modal-head h2 { font-size: 15.5px; }
+  .p-modal-body { padding: 4px 16px 12px; }
+  .p-modal-foot { padding: 6px 16px; }
+  .p-modal-group { margin-bottom: 8px; }
+  .p-setting-row { padding: 8px 0; }
+  #piulink-app .p-list-item { padding: 9px 6px; }
+  .p-divider-label { margin: 10px 0 6px; }
 }
 
 .p-field {
@@ -1933,15 +1959,15 @@ html, body {
     <div id="p-window">
       <header id="p-topbar">
         <div class="p-topbar-inner">
-          <button class="p-brand-btn pl-interactive" type="button" onclick="openModal('about')" aria-label="关于 PiuLink 与开源社区">
+          <button id="topbar-brand-btn" class="p-brand-btn pl-interactive" type="button" onclick="openModal('about')" aria-label="About PiuLink">
             <div class="p-brand-icon" id="brand-logo"></div>
             <span>PiuLink</span>
           </button>
           <div class="p-topbar-actions">
-            <button class="p-top-new pl-interactive" type="button" aria-label="添加连接" onclick="openModal('new_conn')">
+            <button id="topbar-add-btn" class="p-top-new pl-interactive" type="button" aria-label="Add connection" onclick="openModal('new_conn')">
               <span id="ico-top-plus"></span>
             </button>
-            <button class="p-top-icon pl-interactive" type="button" aria-label="设置" onclick="openSettings()">
+            <button id="topbar-settings-btn" class="p-top-icon pl-interactive" type="button" aria-label="Settings" onclick="openSettings()">
               <span id="ico-top-settings"></span>
             </button>
           </div>
@@ -2140,6 +2166,45 @@ function esc(s) {
 
 function native() { return window.PiuLinkNative || null; }
 
+function resolveUiLang() {
+  let raw = '';
+  try {
+    const bridge = native();
+    if (bridge && typeof bridge.getLocaleTag === 'function') {
+      raw = String(bridge.getLocaleTag() || '');
+    }
+  } catch (e) {}
+  if (!raw && state.settings && state.settings.lang) {
+    raw = String(state.settings.lang);
+  }
+  if (!raw && typeof navigator !== 'undefined') {
+    raw = String((navigator.languages && navigator.languages[0]) || navigator.language || '');
+  }
+  return /^zh\b/i.test(raw.trim()) ? 'zh' : 'en';
+}
+
+let uiLanguage;
+function isZh() {
+  if (!uiLanguage) uiLanguage = resolveUiLang();
+  return uiLanguage === 'zh';
+}
+
+function tr(zhText, enText) {
+  return isZh() ? zhText : enText;
+}
+
+function syncTopbarI18n() {
+  uiLanguage = resolveUiLang();
+  const zh = isZh();
+  document.documentElement.lang = zh ? 'zh-CN' : 'en';
+  const brand = document.getElementById('topbar-brand-btn');
+  const add = document.getElementById('topbar-add-btn');
+  const set = document.getElementById('topbar-settings-btn');
+  if (brand) brand.setAttribute('aria-label', zh ? '关于 PiuLink 与开源社区' : 'About PiuLink & Open Source');
+  if (add) add.setAttribute('aria-label', zh ? '添加连接' : 'Add connection');
+  if (set) set.setAttribute('aria-label', zh ? '设置' : 'Settings');
+}
+
 function openUrl(url) {
   if (native() && native().openExternalUrl) native().openExternalUrl(url);
 }
@@ -2166,10 +2231,10 @@ const COMMUNITY_LINKS = {
 function communityStripHtml() {
   return `
     <div class="p-community-strip">
-      <button class="p-community-pill" type="button" onclick="openUrl('${COMMUNITY_LINKS.github}')">⭐ GitHub 开源</button>
-      <button class="p-community-pill" type="button" onclick="openUrl('${COMMUNITY_LINKS.community}')">💬 BUG 反馈群</button>
-      <button class="p-community-pill" type="button" onclick="openUrl('${COMMUNITY_LINKS.bilibili}')">📺 B站 @ATIPIU</button>
-      <button class="p-community-pill" type="button" onclick="openModal('about')">✦ 博客与社媒</button>
+      <button class="p-community-pill" type="button" onclick="openUrl('${COMMUNITY_LINKS.github}')">${tr('⭐ GitHub 开源', '⭐ GitHub')}</button>
+      <button class="p-community-pill" type="button" onclick="openUrl('${COMMUNITY_LINKS.community}')">${tr('💬 BUG 反馈群', '💬 Community')}</button>
+      <button class="p-community-pill" type="button" onclick="openUrl('${COMMUNITY_LINKS.bilibili}')">${tr('📺 B站 @ATIPIU', '📺 Bilibili @ATIPIU')}</button>
+      <button class="p-community-pill" type="button" onclick="openModal('about')">${tr('✦ 博客与社媒', '✦ Blog & Social')}</button>
     </div>`;
 }
 
@@ -2212,7 +2277,7 @@ window.onConnectingState = function(active, text, uuid) {
 window.onHeroConnectError = function(msg) {
   state.heroBusy = false;
   state.heroPendingPassword = '';
-  state.heroError = msg || '连接失败，请检查远程代码或网络。';
+  state.heroError = msg || tr('连接失败，请检查远程代码或网络。', 'Connection failed. Check the remote code or network.');
   renderHome();
 };
 
@@ -2244,7 +2309,7 @@ window.onPairingEvent = function(jsonStr) {
     state.pairing = {
       active: true,
       mode: mode,
-      hostName: evt.hostName || evt.title || '连接确认',
+      hostName: evt.hostName || evt.title || tr('连接确认', 'Confirm Connection'),
       fingerprint: evt.fingerprint || '',
       statusText: evt.statusText || '',
       error: evt.error || '',
@@ -2259,7 +2324,7 @@ window.onPairingEvent = function(jsonStr) {
       state.heroPendingPassword = '';
       state.accessPasswordInput = pendingPwd;
       state.pairing.busy = true;
-      state.pairing.statusText = '正在使用输入的密码验证连接…';
+      state.pairing.statusText = tr('正在使用输入的密码验证连接…', 'Verifying connection with entered password…');
       openModal('pairing');
       setTimeout(() => {
         if (native() && native().submitAccessPasswordWithRemember) {
@@ -2302,7 +2367,7 @@ function runningAppFor(d) {
   if (!d || !d.runningGameId) return null;
   const cached = state.appsCache[d.uuid];
   const items = cached && Array.isArray(cached.items) ? cached.items : [];
-  return items.find(a => a.id === d.runningGameId) || { id: d.runningGameId, name: '正在运行的会话' };
+  return items.find(a => a.id === d.runningGameId) || { id: d.runningGameId, name: tr('正在运行的会话', 'Active session') };
 }
 
 let matteAppsPrefetchSeq = 0;
@@ -2386,12 +2451,12 @@ function activeDevice() {
 
 function statusMeta(d) {
   if (d.online) {
-    if (d.runningGameId && d.runningGameId !== 0) return { cls: 'online', dot: 'online', text: '在线 · 正在运行' };
-    if (d.paired) return { cls: 'online', dot: 'online', text: '在线 · 已配对' };
-    return { cls: 'pending', dot: 'pending', text: '在线 · 等待配对' };
+    if (d.runningGameId && d.runningGameId !== 0) return { cls: 'online', dot: 'online', text: tr('在线 · 正在运行', 'Online · Active') };
+    if (d.paired) return { cls: 'online', dot: 'online', text: tr('在线 · 已配对', 'Online · Paired') };
+    return { cls: 'pending', dot: 'pending', text: tr('在线 · 等待配对', 'Online · Pair needed') };
   }
-  if (d.state === 'UNKNOWN') return { cls: 'pending', dot: 'pending', text: '连接检查中…' };
-  return { cls: 'offline', dot: 'offline', text: '离线' };
+  if (d.state === 'UNKNOWN') return { cls: 'pending', dot: 'pending', text: tr('连接检查中…', 'Checking…') };
+  return { cls: 'offline', dot: 'offline', text: tr('离线', 'Offline') };
 }
 
 function formatFingerprint(fp) {
@@ -2432,7 +2497,7 @@ function skipUpdateVersion(ver) {
   state.updateAvailable = null;
   renderHome();
   if (native() && native().skipUpdateVersion) native().skipUpdateVersion(ver);
-  showToast('已跳过版本 v' + ver);
+  showToast(tr('已跳过版本 v' + ver, 'Skipped v' + ver));
 }
 
 function openUpdateNow() {
@@ -2445,15 +2510,16 @@ function noticesBannerHtml() {
   if (!upd && !anns.length) return '';
   let html = '<div class="p-notice-stack">';
   if (upd && upd.version) {
+    const curVer = esc(upd.currentVersion || state.settings.version || '');
     html += `
       <div class="p-update-banner" role="status">
         <div class="p-notice-copy">
-          <div class="p-notice-title">发现新版本 v${esc(upd.version)}</div>
-          <div class="p-notice-body">当前版本 v${esc(upd.currentVersion || state.settings.version || '')}，建议更新以获取最新修复与体验优化。</div>
+          <div class="p-notice-title">${tr('发现新版本 v' + esc(upd.version), 'Update available: v' + esc(upd.version))}</div>
+          <div class="p-notice-body">${tr('当前版本 v' + curVer + '，建议更新以获取最新修复与体验优化。', 'Current version v' + curVer + '. Update for the latest fixes and improvements.')}</div>
         </div>
         <div class="p-notice-actions">
-          <button class="p-btn p-primary p-notice-btn pl-interactive" type="button" onclick="openUpdateNow()">立即更新</button>
-          <button class="p-btn p-secondary p-notice-btn pl-interactive" type="button" onclick="skipUpdateVersion('${esc(upd.version)}')">跳过此版本</button>
+          <button class="p-btn p-primary p-notice-btn pl-interactive" type="button" onclick="openUpdateNow()">${tr('立即更新', 'Update now')}</button>
+          <button class="p-btn p-secondary p-notice-btn pl-interactive" type="button" onclick="skipUpdateVersion('${esc(upd.version)}')">${tr('跳过此版本', 'Skip')}</button>
         </div>
       </div>`;
   }
@@ -2464,7 +2530,7 @@ function noticesBannerHtml() {
           <div class="p-notice-title">${esc(item.title)}</div>
           <div class="p-notice-body">${esc(item.body)}</div>
         </div>
-        <button class="p-notice-close" type="button" aria-label="关闭公告" onclick="dismissAnnouncement('${esc(item.id)}')">×</button>
+        <button class="p-notice-close" type="button" aria-label="${tr('关闭公告', 'Dismiss announcement')}" onclick="dismissAnnouncement('${esc(item.id)}')">×</button>
       </div>`;
   }
   html += '</div>';
@@ -2536,7 +2602,7 @@ function recordRemoteCodeHistory(raw, label) {
   const cur = Array.isArray(state.remoteCodeHistory) ? state.remoteCodeHistory : loadRemoteCodeHistory();
   const key = target.toLowerCase();
   const prev = cur.find(i => String(i.target || '').toLowerCase() === key);
-  const nextLabel = String(label || '').trim() || (prev && prev.label) || (isCode ? ('远程设备 ' + formatRemoteCodeDisplay(digits)) : (kind === 'invite' ? 'PiuLink 邀请连接' : target));
+  const nextLabel = String(label || '').trim() || (prev && prev.label) || (isCode ? (tr('远程设备 ', 'Remote PC ') + formatRemoteCodeDisplay(digits)) : (kind === 'invite' ? tr('PiuLink 邀请连接', 'PiuLink Invite') : target));
   saveRemoteCodeHistory([{ target, kind, label: nextLabel, lastUsedMs: Date.now() }, ...cur.filter(i => String(i.target || '').toLowerCase() !== key)]);
 }
 
@@ -2557,19 +2623,19 @@ function clearRemoteCodeHistory() {
 }
 
 function historyKindBadge(kind) {
-  if (kind === 'remote_code') return '9位远控码';
-  if (kind === 'invite') return '邀请链接';
-  return '直连地址';
+  if (kind === 'remote_code') return tr('9位远控码', '9-digit code');
+  if (kind === 'invite') return tr('邀请链接', 'Invite link');
+  return tr('直连地址', 'Direct IP');
 }
 
 function historyRelTime(ms) {
   const t = Number(ms || 0);
   if (!t) return '';
   const diff = Math.max(0, Math.floor((Date.now() - t) / 1000));
-  if (diff < 60) return '刚刚';
-  if (diff < 3600) return Math.floor(diff / 60) + ' 分钟前';
-  if (diff < 86400) return Math.floor(diff / 3600) + ' 小时前';
-  return Math.floor(diff / 86400) + ' 天前';
+  if (diff < 60) return tr('刚刚', 'Just now');
+  if (diff < 3600) return Math.floor(diff / 60) + tr(' 分钟前', 'm ago');
+  if (diff < 86400) return Math.floor(diff / 3600) + tr(' 小时前', 'h ago');
+  return Math.floor(diff / 86400) + tr(' 天前', 'd ago');
 }
 
 function toggleHeroHistoryDropdown() {
@@ -2619,17 +2685,17 @@ function renderHeroHistoryDropdownHtml() {
               </div>
               ${sub ? `<span class="p-hero-history-sub">${esc(sub)}</span>` : ''}
             </button>
-            <button class="p-hero-history-act" type="button" aria-label="立即连接" onclick="connectHeroHistory(${idx})">${ico('arrowUpRight', 15)}</button>
-            <button class="p-hero-history-act is-del" type="button" aria-label="移除" onclick="removeRemoteCodeHistory(${idx})">${ico('x', 14)}</button>
+            <button class="p-hero-history-act" type="button" aria-label="${tr('立即连接', 'Connect now')}" onclick="connectHeroHistory(${idx})">${ico('arrowUpRight', 15)}</button>
+            <button class="p-hero-history-act is-del" type="button" aria-label="${tr('移除', 'Remove')}" onclick="removeRemoteCodeHistory(${idx})">${ico('x', 14)}</button>
           </div>`;
       }).join('')
-    : '<div class="p-hero-history-empty">暂无 9 位远控码或连接历史</div>';
+    : `<div class="p-hero-history-empty">${tr('暂无 9 位远控码或连接历史', 'No recent remote codes or connection history')}</div>`;
   return `
-    <div class="p-hero-history-dropdown" role="listbox" aria-label="9 位远控码连接历史">
+    <div class="p-hero-history-dropdown" role="listbox" aria-label="${tr('9 位远控码连接历史', 'Remote code connection history')}">
       ${rows}
       <div class="p-hero-history-foot">
-        <button class="p-hero-history-foot-btn" type="button" onclick="state.heroHistoryOpen=false; openModal('remote_history');">查看全部历史</button>
-        ${list.length ? '<button class="p-hero-history-foot-btn is-danger" type="button" onclick="clearRemoteCodeHistory()">清空历史</button>' : ''}
+        <button class="p-hero-history-foot-btn" type="button" onclick="state.heroHistoryOpen=false; openModal('remote_history');">${tr('查看全部历史', 'View all history')}</button>
+        ${list.length ? `<button class="p-hero-history-foot-btn is-danger" type="button" onclick="clearRemoteCodeHistory()">${tr('清空历史', 'Clear')}</button>` : ''}
       </div>
     </div>`;
 }
@@ -2643,7 +2709,7 @@ function submitHeroRemoteCode() {
   state.heroCode = rawCode;
   state.heroPassword = pwd;
   if (!rawCode) {
-    state.heroError = '请输入 9 位远程代码、IP 或邀请链接';
+    state.heroError = tr('请输入 9 位远程代码、IP 或邀请链接', 'Enter a 9-digit remote code, IP, or invite link');
     renderHome();
     setTimeout(() => {
       const el = document.getElementById('hero-remote-code');
@@ -2657,7 +2723,9 @@ function submitHeroRemoteCode() {
   state.heroBusy = true;
   state.heroPendingPassword = pwd;
   renderHome();
-  if (native() && typeof native().connectByRemoteCode === 'function') {
+  if (native() && typeof native().connectByRemoteCodeWithRemember === 'function') {
+    native().connectByRemoteCodeWithRemember(rawCode, pwd, !!state.heroRememberPwd);
+  } else if (native() && typeof native().connectByRemoteCode === 'function') {
     native().connectByRemoteCode(rawCode, pwd);
   } else if (native() && typeof native().addManual === 'function') {
     native().addManual(rawCode);
@@ -2668,6 +2736,7 @@ function submitHeroRemoteCode() {
 }
 
 function renderHome() {
+  syncTopbarI18n();
   const root = document.getElementById('home-root');
   const activeEl = document.activeElement;
   const editingHero = activeEl && (activeEl.id === 'hero-remote-code' || activeEl.id === 'hero-remote-pwd');
@@ -2677,39 +2746,43 @@ function renderHome() {
   const devicesHtml = state.devices.length ? `
     <div class="p-other-section" id="home-devices-section">
       <div class="p-section-head">
-        <span>我的设备<span class="p-count-pill">${state.devices.length}</span></span>
-        <span class="p-section-tip">点「连接」开始远控 · 点「…」可改名、传文件</span>
+        <span>${tr('我的设备', 'My Computers')}<span class="p-count-pill">${state.devices.length}</span></span>
+        <span class="p-section-tip">${tr('点「连接」开始远控 · 点「…」可改名、传文件', 'Tap Connect to stream · Tap … for actions')}</span>
       </div>
       <div class="p-device-group">
         ${state.devices.map(d => {
           const os = statusMeta(d);
-          const oname = d.remark || d.name || '未命名电脑';
+          const oname = d.remark || d.name || tr('未命名电脑', 'Unnamed PC');
           const isThisConn = !!state.connectingUuid && state.connectingUuid === d.uuid;
-          const btnText = isThisConn ? '连接中…' : (d.runningGameId && d.runningGameId !== 0 ? '恢复' : '连接');
+          const btnText = isThisConn
+            ? tr('连接中…', 'Connecting…')
+            : (d.runningGameId && d.runningGameId !== 0 ? tr('恢复', 'Resume') : tr('连接', 'Connect'));
           return `
             <div class="p-device-row">
               <button class="p-device-main" type="button" data-act="select-connect" data-uuid="${esc(d.uuid)}">
                 <span class="p-dev-thumb" aria-hidden="true">${ico('monitor', 17)}</span>
-                <span class="p-device-name">${esc(oname)}</span>
-                <span class="p-device-meta"><span class="p-dot ${os.dot}${os.dot === 'online' ? ' pl-status-dot-live' : ''}"></span><span>${esc(os.text)}</span></span>
+                <span class="p-device-copy">
+                  <span class="p-device-name">${esc(oname)}</span>
+                  <span class="p-device-meta"><span class="p-dot ${os.dot}${os.dot === 'online' ? ' pl-status-dot-live' : ''}"></span><span>${esc(os.text)}</span></span>
+                </span>
               </button>
               <button class="p-device-connect-pill pl-interactive" type="button" data-act="select-connect" data-uuid="${esc(d.uuid)}">${esc(btnText)}</button>
-              <button class="p-icon-button" type="button" aria-label="更多操作" data-act="device-actions" data-uuid="${esc(d.uuid)}">${ico('ellipsis', 18)}</button>
+              <button class="p-icon-button" type="button" aria-label="${tr('更多操作', 'More actions')}" data-act="device-actions" data-uuid="${esc(d.uuid)}">${ico('ellipsis', 18)}</button>
             </div>`;
         }).join('')}
       </div>
     </div>` : `
     <div class="p-other-section" id="home-devices-section">
       <div class="p-section-head">
-        <span>我的设备<span class="p-count-pill">0</span></span>
+        <span>${tr('我的设备', 'My Computers')}<span class="p-count-pill">0</span></span>
       </div>
       <div class="p-dev-empty">
         <div class="p-dev-empty-icon" aria-hidden="true">${ico('monitor', 20)}</div>
         <div class="p-dev-empty-copy">
-          <strong>还没有保存的设备</strong>
-          <small>在上方输入对方的 9 位远控码即可连接，也可以直接搜索同一局域网下的电脑。</small>
+          <strong>${tr('还没有保存的设备', 'No saved computers yet')}</strong>
+          <small>${tr('在上方输入对方的 9 位远控码即可连接，也可以直接搜索同一局域网下的电脑。', 'Enter a 9-digit remote code above to connect, or scan for computers on the same Wi-Fi.')}</small>
         </div>
-        <button class="p-btn p-secondary pl-interactive" type="button" onclick="openModal('discovering'); if(native()) native().refreshDiscovery();">${ico('radar', 16)}<span>搜索附近电脑</span></button>
+        <button class="p-btn p-secondary pl-interactive" type="button" onclick="openModal('discovering'); if(native()) native().refreshDiscovery();">${ico('radar', 16)}<span>${tr('搜索附近电脑', 'Discover nearby PCs')}</span></button>
       </div>
     </div>`;
 
@@ -2745,39 +2818,39 @@ function renderHome() {
         <path d="M0 206 L170 152 L318 190 L470 148 L640 184 L640 260 L0 260 Z" fill="url(#pl-mtn-b)"/>
       </svg>
       <div class="p-hero-alpine-body">
-        <div class="p-hero-alpine-eyebrow"><span class="p-step-badge" aria-hidden="true">1</span><span>控制别人的电脑</span></div>
-        <h1 class="p-hero-alpine-title">连接到另一台电脑</h1>
-        <p class="p-hero-alpine-sub">在对方电脑的 PiuLink 首页找到「本机远控码」和「临时密码」，填入下方即可连接。</p>
+        <div class="p-hero-alpine-eyebrow"><span class="p-step-badge" aria-hidden="true">1</span><span>${tr('远程桌面直连', 'Remote Desktop')}</span></div>
+        <h1 class="p-hero-alpine-title">${tr('连接到另一台电脑', 'Connect to a Computer')}</h1>
+        <p class="p-hero-alpine-sub">${tr('在对方电脑的 PiuLink 首页找到「本机远控码」和「临时密码」，填入下方即可连接。', 'Enter the 9-digit Remote Code and Temporary Password shown on the host PC’s PiuLink home screen.')}</p>
         <div class="p-hero-form">
           <div class="p-hero-input-row">
             <div class="p-hero-input-wrap">
-              <input id="hero-remote-code" class="p-hero-input p-hero-code-input" type="text" inputmode="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="对方的 9 位远控码，如 123 456 789（也可粘贴邀请链接 / IP）" value="${esc(state.heroCode)}" oninput="onHeroCodeInput(this)" onkeydown="if(event.key==='Enter')submitHeroRemoteCode()">
-              <button class="p-hero-history-toggle ${state.heroHistoryOpen ? 'is-open' : ''}" type="button" aria-label="连接历史" onclick="toggleHeroHistoryDropdown()">${ico('clock', 15)}<span style="font-size:11px;">▾</span></button>
+              <input id="hero-remote-code" class="p-hero-input p-hero-code-input" type="text" inputmode="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="${tr('9 位远控码 / IP / 邀请链接', '9-digit code, IP, or invite link')}" value="${esc(state.heroCode)}" oninput="onHeroCodeInput(this)" onkeydown="if(event.key==='Enter')submitHeroRemoteCode()">
+              <button class="p-hero-history-toggle ${state.heroHistoryOpen ? 'is-open' : ''}" type="button" aria-label="${tr('连接历史', 'Connection history')}" onclick="toggleHeroHistoryDropdown()">${ico('clock', 15)}<span style="font-size:11px;">▾</span></button>
               ${renderHeroHistoryDropdownHtml()}
             </div>
             <div class="p-hero-input-wrap">
-              <input id="hero-remote-pwd" class="p-hero-input p-hero-pwd-input" type="${state.heroShowPwd ? 'text' : 'password'}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="对方的临时密码或固定密码（已信任的设备可不填）" value="${esc(state.heroPassword)}" oninput="onHeroPwdInput(this)" onkeydown="if(event.key==='Enter')submitHeroRemoteCode()">
-              <button class="p-hero-pwd-toggle" type="button" aria-label="${state.heroShowPwd ? '隐藏密码' : '显示密码'}" onclick="toggleHeroPwdVisible()">${ico(state.heroShowPwd ? 'eyeOff' : 'eye', 17)}</button>
+              <input id="hero-remote-pwd" class="p-hero-input p-hero-pwd-input" type="${state.heroShowPwd ? 'text' : 'password'}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="${tr('连接密码（已信任免填）', 'Password (optional if trusted)')}" value="${esc(state.heroPassword)}" oninput="onHeroPwdInput(this)" onkeydown="if(event.key==='Enter')submitHeroRemoteCode()">
+              <button class="p-hero-pwd-toggle" type="button" aria-label="${state.heroShowPwd ? tr('隐藏密码', 'Hide password') : tr('显示密码', 'Show password')}" onclick="toggleHeroPwdVisible()">${ico(state.heroShowPwd ? 'eyeOff' : 'eye', 17)}</button>
             </div>
           </div>
           <label style="display:inline-flex;align-items:center;gap:6px;margin-top:6px;font-size:12px;color:rgba(235,244,255,.88);cursor:pointer;user-select:none;">
             <input id="hero-remember-pwd" type="checkbox" ${state.heroRememberPwd ? 'checked' : ''} onchange="state.heroRememberPwd=this.checked">
-            <span>记住此设备连接密码（本地加密保存）</span>
+            <span>${tr('记住此设备连接密码（本地加密保存）', 'Remember password on this device (encrypted locally)')}</span>
           </label>
           ${state.heroError ? `<div class="p-hero-error">${ico('alert', 14)}<span>${esc(state.heroError)}</span></div>` : ''}
           ${isConn ? `
           <div class="p-hero-connecting-bar">
-            <span style="display:inline-flex;align-items:center;gap:8px;">${ico('loader', 16, 'p-spinner')}<span>${esc(state.connectingText || '正在解析远程代码并连接…')}</span></span>
-            <button class="p-hero-ghost-btn" style="min-height:32px;padding:0 12px;border-radius:9px;" type="button" onclick="cancelConnecting()">取消</button>
+            <span style="display:inline-flex;align-items:center;gap:8px;">${ico('loader', 16, 'p-spinner')}<span>${esc(state.connectingText || tr('正在解析远程代码并连接…', 'Resolving remote code and connecting…'))}</span></span>
+            <button class="p-hero-ghost-btn" style="min-height:32px;padding:0 12px;border-radius:9px;" type="button" onclick="cancelConnecting()">${tr('取消', 'Cancel')}</button>
           </div>` : ''}
           <div class="p-hero-actions">
             <button class="p-hero-submit pl-interactive" type="button" onclick="submitHeroRemoteCode()" ${isConn ? 'disabled' : ''}>
               ${isConn ? ico('loader', 17, 'p-spinner') : ico('arrowUpRight', 17)}
-              <span>${isConn ? '正在连接…' : '连接桌面'}</span>
+              <span>${isConn ? tr('正在连接…', 'Connecting…') : tr('连接桌面', 'Connect Desktop')}</span>
             </button>
-            <button class="p-hero-ghost-btn pl-interactive" type="button" onclick="triggerScanQr()">${ico('qr', 16)}<span>扫码</span></button>
-            <button class="p-hero-ghost-btn pl-interactive" type="button" onclick="state.heroHistoryOpen=false; state.remoteCodeHistory=loadRemoteCodeHistory(); openModal('remote_history');">${ico('clock', 16)}<span>历史</span></button>
-            <button class="p-hero-ghost-btn pl-interactive" type="button" onclick="openModal('discovering'); if(native()) native().refreshDiscovery();">${ico('radar', 16)}<span>附近</span></button>
+            <button class="p-hero-ghost-btn pl-interactive" type="button" onclick="triggerScanQr()">${ico('qr', 16)}<span>${tr('扫码', 'Scan QR')}</span></button>
+            <button class="p-hero-ghost-btn pl-interactive" type="button" onclick="state.heroHistoryOpen=false; state.remoteCodeHistory=loadRemoteCodeHistory(); openModal('remote_history');">${ico('clock', 16)}<span>${tr('历史', 'History')}</span></button>
+            <button class="p-hero-ghost-btn pl-interactive" type="button" onclick="openModal('discovering'); if(native()) native().refreshDiscovery();">${ico('radar', 16)}<span>${tr('附近', 'Nearby')}</span></button>
           </div>
         </div>
       </div>
@@ -2789,12 +2862,12 @@ function renderHome() {
       ${heroHtml}
       ${devicesHtml}
       <div class="p-mobile-bottom-bar">
-        <button class="p-btn p-secondary pl-interactive" type="button" onclick="openModal('new_conn')">${ico('plus', 17)}<span>更多连接方式</span></button>
-        <button class="p-btn p-secondary pl-interactive" type="button" onclick="openSettings()">${ico('cog', 17)}<span>串流设置</span></button>
+        <button class="p-btn p-secondary pl-interactive" type="button" onclick="openModal('new_conn')">${ico('plus', 17)}<span>${tr('更多连接方式', 'More ways to connect')}</span></button>
+        <button class="p-btn p-secondary pl-interactive" type="button" onclick="openSettings()">${ico('cog', 17)}<span>${tr('串流设置', 'Stream settings')}</span></button>
       </div>
-      <button id="home-scroll-cue" class="p-scroll-cue is-hidden" type="button" tabindex="-1" aria-hidden="true" onclick="scrollHomeToLower()">向下滑动查看更多 ↓</button>
+      <button id="home-scroll-cue" class="p-scroll-cue is-hidden" type="button" tabindex="-1" aria-hidden="true" onclick="scrollHomeToLower()">${tr('向下滑动查看更多 ↓', 'Scroll for more ↓')}</button>
       <div class="p-mobile-feedback-row">
-        <button class="p-btn p-secondary p-feedback-pill pl-interactive" type="button" onclick="if(native()) native().openLogs();">${ico('upload', 15)}<span>上传日志反馈</span></button>
+        <button class="p-btn p-secondary p-feedback-pill pl-interactive" type="button" onclick="if(native()) native().openLogs();">${ico('upload', 15)}<span>${tr('上传日志反馈', 'Upload logs & feedback')}</span></button>
       </div>
     </div>`;
   requestAnimationFrame(updateHomeScrollCue);
@@ -2885,7 +2958,7 @@ function toggleCustomPort(checked) {
     state.customPortDraftEnabled = false;
     setPref('piulink_custom_http_port', 0);
     renderHome();
-    showToast('已恢复默认端口 ' + (state.settings.defaultPort || 48989));
+    showToast(tr('已恢复默认端口 ', 'Restored default port ') + (state.settings.defaultPort || 48989));
   } else {
     state.customPortDraftEnabled = true;
     if (!state.customPortDraftValue) {
@@ -2900,14 +2973,14 @@ function saveCustomPort() {
   const raw = (input ? input.value : state.customPortDraftValue).trim();
   const val = parseInt(raw, 10);
   if (!Number.isInteger(val) || val < 1024 || val > 65514) {
-    showToast('请输入 1024 到 65514 之间的端口');
+    showToast(tr('请输入 1024 到 65514 之间的端口', 'Enter a port from 1024 to 65514.'));
     return;
   }
   state.customPortDraftEnabled = true;
   state.customPortDraftValue = String(val);
   setPref('piulink_custom_http_port', val);
   renderHome();
-  showToast('已保存自定义连接端口 ' + val);
+  showToast(tr('已保存自定义连接端口 ', 'Saved custom port ') + val);
 }
 
 function loadSettingsFromNative() {
@@ -3076,7 +3149,7 @@ function submitNewConn() {
   const val = input ? input.value.trim() : state.addressInput.trim();
   state.addressInput = val;
   if (!val) {
-    state.addressError = '请输入 P2P 邀请链接、IP 地址或主机名';
+    state.addressError = tr('请输入 P2P 邀请链接、IP 地址或主机名', 'Enter a P2P invite link, IP address, or hostname.');
     renderModal();
     return;
   }
@@ -3106,15 +3179,15 @@ function matteAppResults() {
       <div class="p-launcher-running-meta">
         <span class="p-dot online"></span>
         <div style="min-width:0;">
-          <strong>${esc(running.name || '正在运行的会话')}</strong>
-          <small>远端会话运行中</small>
+          <strong>${esc(running.name || tr('正在运行的会话', 'Active session'))}</strong>
+          <small>${tr('远端会话运行中', 'Remote session in progress')}</small>
         </div>
       </div>
       <div class="p-launcher-running-actions">
         ${runningIdx >= 0
-          ? `<button class="p-btn p-primary p-mini-pill" type="button" data-act="launch-app" data-app-idx="${runningIdx}">恢复</button>`
-          : `<button class="p-btn p-primary p-mini-pill" type="button" data-act="modal-primary" data-uuid="${esc(state.apps.uuid)}">恢复</button>`}
-        <button class="p-btn p-danger p-mini-pill" type="button" data-act="quit-app" data-uuid="${esc(state.apps.uuid)}" data-app-id="${running.id}">结束</button>
+          ? `<button class="p-btn p-primary p-mini-pill" type="button" data-act="launch-app" data-app-idx="${runningIdx}">${tr('恢复', 'Resume')}</button>`
+          : `<button class="p-btn p-primary p-mini-pill" type="button" data-act="modal-primary" data-uuid="${esc(state.apps.uuid)}">${tr('恢复', 'Resume')}</button>`}
+        <button class="p-btn p-danger p-mini-pill" type="button" data-act="quit-app" data-uuid="${esc(state.apps.uuid)}" data-app-id="${running.id}">${tr('结束', 'End')}</button>
       </div>
     </div>` : '';
   const hasDesktop = state.apps.items.some(isDesktopApp);
@@ -3122,17 +3195,17 @@ function matteAppResults() {
     <div class="p-modal-group">
       <button class="p-list-item" type="button" data-act="modal-primary" data-uuid="${esc(state.apps.uuid)}">
         ${ico('monitor', 19)}
-        <span><strong>完整桌面</strong><small>${esc(d && cleanRoute(d.activeAddress) ? cleanRoute(d.activeAddress) + ' · 直接进入电脑桌面' : '直接进入电脑完整桌面')}</small></span>
-        <span class="p-launcher-tag">推荐</span>
+        <span><strong>${tr('完整桌面', 'Full desktop')}</strong><small>${esc(d && cleanRoute(d.activeAddress) ? cleanRoute(d.activeAddress) + tr(' · 直接进入电脑桌面', ' · Open desktop') : tr('直接进入电脑完整桌面', 'Open the full desktop'))}</small></span>
+        <span class="p-launcher-tag">${tr('推荐', 'Recommended')}</span>
       </button>
     </div>` : '';
   return `
     ${runningHtml}
     ${desktopHtml}
-    ${state.apps.loading ? `<div class="p-banner" style="margin-top:12px;">${ico('loader', 17, 'p-spinner')}<span>正在同步主机应用…</span></div>` : ''}
+    ${state.apps.loading ? `<div class="p-banner" style="margin-top:12px;">${ico('loader', 17, 'p-spinner')}<span>${tr('正在同步主机应用…', 'Loading apps…')}</span></div>` : ''}
     ${state.apps.error ? `<div class="p-banner p-error" style="margin-top:12px;">${ico('alert', 17)}<span>${esc(state.apps.error)}</span></div>` : ''}
     ${others.length ? `
-      <div class="p-app-section-label"><span>其他已发布应用</span><span>${list.length}</span></div>
+      <div class="p-app-section-label"><span>${tr('其他已发布应用', 'Other shared apps')}</span><span>${list.length}</span></div>
       ${list.length ? `
         <div class="p-app-grid">
           ${list.map(a => {
@@ -3143,11 +3216,11 @@ function matteAppResults() {
                 <span class="p-app-chip-ico">${ico(appIconName(a, isRunning), 17)}</span>
                 <span class="p-app-chip-text">
                   <strong>${esc(a.name)}</strong>
-                  <small>${isRunning ? '正在运行 · 恢复' : '直接启动'}</small>
+                  <small>${isRunning ? tr('正在运行 · 恢复', 'Running · Resume') : tr('直接启动', 'Launch')}</small>
                 </span>
               </button>`;
           }).join('')}
-        </div>` : '<p class="p-note">没有匹配的应用。</p>'}` : (!state.apps.loading && !state.apps.error ? (hasDesktop ? '<p class="p-note">当前仅显示完整桌面。</p>' : '<p class="p-note">当前没有可显示的已发布应用。</p>') : '')}
+        </div>` : `<p class="p-note">${tr('没有匹配的应用。', 'No matching apps.')}</p>`}` : (!state.apps.loading && !state.apps.error ? (hasDesktop ? `<p class="p-note">${tr('当前仅显示完整桌面。', 'Only the desktop is available.')}</p>` : `<p class="p-note">${tr('当前没有可显示的已发布应用。', 'No shared apps available.')}</p>`) : '')}
   `;
 }
 
@@ -3168,7 +3241,7 @@ function saveRemark() {
   const val = el ? el.value : '';
   if (native()) native().setRemark(state.actionUuid, val);
   openModal('device_actions');
-  showToast('备注已更新');
+  showToast(tr('备注已更新', 'Display name updated'));
 }
 
 function openAutoUnlockModal(uuid, returnModal) {
@@ -3183,7 +3256,7 @@ function openAutoUnlockModal(uuid, returnModal) {
 function openAutoUnlockFromSettings() {
   const paired = state.devices.filter(x => x.paired || x.hasCert);
   if (!paired.length) {
-    showToast('暂无已配对主机，请先在首页配对电脑');
+    showToast(tr('暂无已配对主机，请先在首页配对电脑', 'Pair a computer on the home screen first.'));
     return;
   }
   if (paired.length === 1) {
@@ -3213,7 +3286,7 @@ function saveAutoUnlock() {
   const val = el ? el.value : state.autoUnlockInput;
   state.autoUnlockInput = val;
   if (!val) {
-    state.autoUnlockError = '请输入 Windows 锁屏 PIN 或密码';
+    state.autoUnlockError = tr('请输入 Windows 锁屏 PIN 或密码', 'Enter the Windows PIN or password.');
     renderModal();
     return;
   }
@@ -3255,7 +3328,7 @@ function submitAccessPassword() {
   const pwd = el ? el.value : state.accessPasswordInput;
   state.accessPasswordInput = pwd;
   if (!pwd) {
-    state.pairing.error = '请输入主机连接密码';
+    state.pairing.error = tr('请输入主机连接密码', 'Enter the connection password.');
     renderModal();
     setTimeout(() => {
       const next = document.getElementById('access-pwd-input');
@@ -3310,39 +3383,39 @@ function renderModal() {
   if (state.modal === 'new_conn') {
     modal.innerHTML = `
       <div class="p-modal-head">
-        <h2>新建连接</h2>
+        <h2>${tr('新建连接', 'New connection')}</h2>
         <button class="p-icon-button" type="button" onclick="closeModal()">${ico('x', 19)}</button>
       </div>
       <div class="p-modal-body">
-        <label class="p-form-label" for="new-conn-input">邀请链接、IP 或主机名</label>
-        <input id="new-conn-input" class="p-field" placeholder="例如 192.168.1.26 或 https://..." value="${esc(state.addressInput)}" onkeydown="if(event.key==='Enter')submitNewConn()">
+        <label class="p-form-label" for="new-conn-input">${tr('邀请链接、IP 或主机名', 'Invite link, IP, or hostname')}</label>
+        <input id="new-conn-input" class="p-field" placeholder="${tr('例如 192.168.1.26 或 https://...', 'e.g. 192.168.1.26 or https://…')}" value="${esc(state.addressInput)}" onkeydown="if(event.key==='Enter')submitNewConn()">
         ${state.addressError ? `<div class="p-form-error">${esc(state.addressError)}</div>` : ''}
-        <button class="p-btn p-primary p-wide" type="button" onclick="submitNewConn()">继续</button>
-        <div class="p-divider-label">或</div>
+        <button class="p-btn p-primary p-wide" type="button" onclick="submitNewConn()">${tr('继续', 'Continue')}</button>
+        <div class="p-divider-label">${tr('或', 'or')}</div>
         <div class="p-modal-group">
           <button class="p-list-item" type="button" onclick="triggerScanQr()">
             ${ico('qr', 19)}
-            <span><strong>扫描二维码</strong><small>支持摄像头扫码或从相册选择二维码图片</small></span>
+            <span><strong>${tr('扫描二维码', 'Scan QR code')}</strong><small>${tr('支持摄像头扫码或从相册选择二维码图片', 'Use the camera or select an image from your gallery')}</small></span>
             ${ico('chevronRight', 17)}
           </button>
           <button class="p-list-item" type="button" onclick="openModal('discovering'); if(native()) native().refreshDiscovery();">
             ${ico('radar', 19)}
-            <span><strong>发现附近的电脑</strong><small>搜索同一局域网下的 PiuLink Host</small></span>
+            <span><strong>${tr('发现附近的电脑', 'Nearby computers')}</strong><small>${tr('搜索同一局域网下的 PiuLink Host', 'Find PiuLink hosts on your network')}</small></span>
             ${ico('chevronRight', 17)}
           </button>
           <button class="p-list-item" type="button" onclick="state.remoteCodeHistory=loadRemoteCodeHistory(); openModal('remote_history');">
             ${ico('clock', 19)}
-            <span><strong>连接历史与路线</strong><small>查看 9 位远控码历史及已保存的直连/P2P 路线</small></span>
+            <span><strong>${tr('连接历史与路线', 'Connection history and routes')}</strong><small>${tr('查看 9 位远控码历史及已保存的直连/P2P 路线', 'View saved codes, direct connections, and P2P routes')}</small></span>
             ${ico('chevronRight', 17)}
           </button>
           <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().openTailscale();">
             ${ico('globe', 19)}
-            <span><strong>打开 Tailscale</strong><small>通过私有虚拟网络访问远端主机</small></span>
+            <span><strong>${tr('打开 Tailscale', 'Open Tailscale')}</strong><small>${tr('通过私有虚拟网络访问远端主机', 'Connect over a private network')}</small></span>
             ${ico('chevronRight', 17)}
           </button>
           <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().openSetupWizard();">
             ${ico('shield', 19)}
-            <span><strong>三步连接向导</strong><small>手把手完成电脑端准备与首次配对</small></span>
+            <span><strong>${tr('三步连接向导', 'Setup guide')}</strong><small>${tr('手把手完成电脑端准备与首次配对', 'Set up your computer and pair it in three steps')}</small></span>
             ${ico('chevronRight', 17)}
           </button>
         </div>
@@ -3354,13 +3427,13 @@ function renderModal() {
     const list = Array.isArray(state.remoteCodeHistory) ? state.remoteCodeHistory : loadRemoteCodeHistory();
     modal.innerHTML = `
       <div class="p-modal-head">
-        <h2>连接历史</h2>
+        <h2>${tr('连接历史', 'Connection history')}</h2>
         <button class="p-icon-button" type="button" onclick="closeModal()">${ico('x', 19)}</button>
       </div>
       <div class="p-modal-body">
         <div class="p-section-head" style="margin:0 0 8px 0;">
-          <span>9 位远控码与快速连接历史</span>
-          ${list.length ? '<button class="p-text-button" type="button" onclick="clearRemoteCodeHistory()">清空记录</button>' : ''}
+          <span>${tr('9 位远控码与快速连接历史', 'Remote codes and recent connections')}</span>
+          ${list.length ? `<button class="p-text-button" type="button" onclick="clearRemoteCodeHistory()">${tr('清空记录', 'Clear history')}</button>` : ''}
         </div>
         ${list.length ? `<div class="p-modal-group">${list.map((item, idx) => {
           const display = item.kind === 'remote_code' ? formatRemoteCodeDisplay(item.target) : item.target;
@@ -3374,14 +3447,14 @@ function renderModal() {
               <span><strong>${esc(title)}</strong><small>${esc(sub)}</small></span>
               ${ico('chevronRight', 16)}
             </button>
-            <button class="p-icon-button" type="button" aria-label="删除" onclick="removeRemoteCodeHistory(${idx})">${ico('x', 16)}</button>
+            <button class="p-icon-button" type="button" aria-label="${tr('删除', 'Delete')}" onclick="removeRemoteCodeHistory(${idx})">${ico('x', 16)}</button>
           </div>`;
-        }).join('')}</div>` : '<div class="p-empty-state"><p>暂无 9 位远控码连接历史</p><small>通过 9 位远程代码、邀请链接或直连地址连接后会自动保存在这里。</small></div>'}
-        <div class="p-divider-label">已保存设备路线</div>
+        }).join('')}</div>` : `<div class="p-empty-state"><p>${tr('暂无 9 位远控码连接历史', 'No recent connections')}</p><small>${tr('通过 9 位远程代码、邀请链接或直连地址连接后会自动保存在这里。', 'Connections by code, invite link, or address appear here.')}</small></div>`}
+        <div class="p-divider-label">${tr('已保存设备路线', 'Saved routes')}</div>
         <div class="p-modal-group">
           <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().openHistory();">
             ${ico('link', 19)}
-            <span><strong>查看设备历史线路</strong><small>切换已保存主机的局域网直连或 P2P 邀请路线</small></span>
+            <span><strong>${tr('查看设备历史线路', 'View device routes')}</strong><small>${tr('切换已保存主机的局域网直连或 P2P 邀请路线', 'Switch between local and P2P connections')}</small></span>
             ${ico('chevronRight', 17)}
           </button>
         </div>
@@ -3393,20 +3466,20 @@ function renderModal() {
     const online = state.devices.filter(x => x.online);
     modal.innerHTML = `
       <div class="p-modal-head">
-        <h2>发现附近的电脑</h2>
+        <h2>${tr('发现附近的电脑', 'Nearby computers')}</h2>
         <button class="p-icon-button" type="button" onclick="closeModal()">${ico('x', 19)}</button>
       </div>
       <div class="p-modal-body">
-        <div class="p-banner">${ico('loader', 17, 'p-spinner')}<span>正在通过 mDNS 探测局域网主机…</span></div>
+        <div class="p-banner">${ico('loader', 17, 'p-spinner')}<span>${tr('正在通过 mDNS 探测局域网主机…', 'Looking for computers on your network via mDNS…')}</span></div>
         ${online.length ? `<div class="p-modal-group">${online.map(x => `
           <button class="p-list-item" type="button" data-act="discover-connect" data-uuid="${esc(x.uuid)}">
             ${ico('monitor', 19)}
-            <span><strong>${esc(x.remark || x.name)}</strong><small>${esc(cleanRoute(x.activeAddress) || '局域网')}</small></span>
+            <span><strong>${esc(x.remark || x.name)}</strong><small>${esc(cleanRoute(x.activeAddress) || tr('局域网', 'Local network'))}</small></span>
             ${ico('chevronRight', 17)}
-          </button>`).join('')}</div>` : '<p class="p-note">若未自动发现，请确认手机/平板与电脑在同一局域网，或返回选择「扫描二维码」。</p>'}
+          </button>`).join('')}</div>` : `<p class="p-note">${tr('若未自动发现，请确认手机/平板与电脑在同一局域网，或返回选择「扫描二维码」。', 'Check that both devices are on the same network or go back and scan a QR code.')}</p>`}
       </div>
       <div class="p-modal-foot">
-        <button class="p-btn p-secondary" type="button" onclick="openModal('new_conn')">返回</button>
+        <button class="p-btn p-secondary" type="button" onclick="openModal('new_conn')">${tr('返回', 'Back')}</button>
       </div>`;
     return;
   }
@@ -3415,15 +3488,15 @@ function renderModal() {
     const p = state.pairing;
     const isConnecting = p.mode === 'connecting';
     const waitingText = isConnecting
-      ? (p.statusText || '正在连接主机…')
-      : (p.statusText || '正在等待主机端点击确认…');
+      ? (p.statusText || tr('正在连接主机…', 'Connecting to the host…'))
+      : (p.statusText || tr('正在等待主机端点击确认…', 'Waiting for approval on the computer…'));
     modal.innerHTML = `
       <div class="p-modal-head" style="align-items:flex-start;">
         <div class="p-approval-head">
-          <h2>${esc(p.hostName || (isConnecting ? '正在连接' : '连接确认'))}</h2>
-          ${p.fingerprint ? `<div class="p-fingerprint-badge">${ico('shield', 12)}<span>标识 ${esc(formatFingerprint(p.fingerprint))}</span></div>` : ''}
+          <h2>${esc(p.hostName || (isConnecting ? tr('正在连接', 'Connecting') : tr('连接确认', 'Confirm connection')))}</h2>
+          ${p.fingerprint ? `<div class="p-fingerprint-badge">${ico('shield', 12)}<span>${tr('标识 ', 'ID ')}${esc(formatFingerprint(p.fingerprint))}</span></div>` : ''}
         </div>
-        <button class="p-icon-button" type="button" aria-label="取消连接" onclick="closeModal()">${ico('x', 19)}</button>
+        <button class="p-icon-button" type="button" aria-label="${tr('取消连接', 'Cancel connection')}" onclick="closeModal()">${ico('x', 19)}</button>
       </div>
       <div class="p-modal-body">
         <div class="p-waiting-pill">
@@ -3432,24 +3505,24 @@ function renderModal() {
         </div>
         ${isConnecting ? `
         <div class="p-approval-actions" style="margin-top:16px;">
-          <button class="p-btn p-secondary pl-interactive" type="button" onclick="closeModal()">取消连接</button>
+          <button class="p-btn p-secondary pl-interactive" type="button" onclick="closeModal()">${tr('取消连接', 'Cancel connection')}</button>
         </div>` : `
-        <div class="p-divider-label">或输入主机连接密码直接连接</div>
+        <div class="p-divider-label">${tr('或输入主机连接密码直接连接', 'Or enter the connection password')}</div>
         <div class="p-pwd-wrap">
-          <input id="access-pwd-input" type="${p.showPwd ? 'text' : 'password'}" class="p-field p-pwd-field" placeholder="输入主机连接密码" autocomplete="off" value="${esc(state.accessPasswordInput)}" oninput="state.accessPasswordInput=this.value" onkeydown="if(event.key==='Enter')submitAccessPassword()">
-          <button class="p-pwd-toggle" type="button" aria-label="${p.showPwd ? '隐藏密码' : '显示密码'}" onclick="toggleAccessPwdVisible()">${ico(p.showPwd ? 'eyeOff' : 'eye', 17)}</button>
+          <input id="access-pwd-input" type="${p.showPwd ? 'text' : 'password'}" class="p-field p-pwd-field" placeholder="${tr('输入主机连接密码', 'Connection password')}" autocomplete="off" value="${esc(state.accessPasswordInput)}" oninput="state.accessPasswordInput=this.value" onkeydown="if(event.key==='Enter')submitAccessPassword()">
+          <button class="p-pwd-toggle" type="button" aria-label="${p.showPwd ? tr('隐藏密码', 'Hide password') : tr('显示密码', 'Show password')}" onclick="toggleAccessPwdVisible()">${ico(p.showPwd ? 'eyeOff' : 'eye', 17)}</button>
         </div>
         <label style="display:flex;align-items:center;gap:8px;margin:8px 0 4px;font-size:12.5px;color:var(--piu-text-secondary,var(--muted));cursor:pointer;user-select:none;">
           <input id="access-remember-pwd" type="checkbox" ${state.accessRememberPwd ? 'checked' : ''} onchange="state.accessRememberPwd=this.checked" ${p.busy ? 'disabled' : ''}>
-          <span>记住密码（本地加密保存，下次连接自动验证）</span>
+          <span>${tr('记住密码（本地加密保存，下次连接自动验证）', 'Remember password on this device for future connections')}</span>
         </label>
         ${p.error ? `<div class="p-access-error">${ico('alert', 14)}<span>${esc(p.error)}</span></div>` : ''}
         <div class="p-approval-actions">
           <button class="p-btn p-primary pl-interactive" type="button" onclick="submitAccessPassword()" ${p.busy ? 'disabled' : ''}>
             ${p.busy ? ico('loader', 16, 'p-spinner') : ico('key', 16)}
-            <span>${p.busy ? '正在验证密码…' : '使用密码连接'}</span>
+            <span>${p.busy ? tr('正在验证密码…', 'Verifying password…') : tr('使用密码连接', 'Connect with password')}</span>
           </button>
-          <button class="p-btn p-secondary pl-interactive" type="button" onclick="closeModal()">取消连接</button>
+          <button class="p-btn p-secondary pl-interactive" type="button" onclick="closeModal()">${tr('取消连接', 'Cancel connection')}</button>
         </div>`}
       </div>`;
     return;
@@ -3464,46 +3537,46 @@ function renderModal() {
       <div class="p-modal-body">
         <div class="p-modal-group">
           <button class="p-list-item" type="button" data-act="modal-primary" data-uuid="${esc(d.uuid)}">
-            ${ico('monitor', 19)}<span><strong>进入桌面</strong><small>${esc(cleanRoute(d.activeAddress) || '自动探测最优路线')}</small></span>${ico('chevronRight', 17)}
+            ${ico('monitor', 19)}<span><strong>${tr('进入桌面', 'Open desktop')}</strong><small>${esc(cleanRoute(d.activeAddress) || tr('自动探测最优路线', 'Choose the best route automatically'))}</small></span>${ico('chevronRight', 17)}
           </button>
           <button class="p-list-item" type="button" data-act="open-apps" data-uuid="${esc(d.uuid)}">
-            ${ico('grid', 19)}<span><strong>选择启动目标</strong><small>切换桌面或其他已发布应用</small></span>${ico('chevronRight', 17)}
+            ${ico('grid', 19)}<span><strong>${tr('选择启动目标', 'Choose what to launch')}</strong><small>${tr('切换桌面或其他已发布应用', 'Open the desktop or a shared app')}</small></span>${ico('chevronRight', 17)}
           </button>
           ${d.hasInvite ? `
           <button class="p-list-item" type="button" data-act="connect-p2p" data-uuid="${esc(d.uuid)}">
-            ${ico('radar', 19)}<span><strong>仅用 P2P 邀请重连</strong><small>跳过局域网探测，直接建立 P2P 隧道</small></span>${ico('chevronRight', 17)}
+            ${ico('radar', 19)}<span><strong>${tr('仅用 P2P 邀请重连', 'Reconnect via P2P only')}</strong><small>${tr('跳过局域网探测，直接建立 P2P 隧道', 'Skip local discovery and open a P2P tunnel')}</small></span>${ico('chevronRight', 17)}
           </button>` : ''}
           <button class="p-list-item" type="button" data-act="open-routes" data-uuid="${esc(d.uuid)}">
-            ${ico('clock', 19)}<span><strong>连接路线选择</strong><small>手动切换直连地址、Tailscale 或历史路线</small></span>${ico('chevronRight', 17)}
+            ${ico('clock', 19)}<span><strong>${tr('连接路线选择', 'Choose a route')}</strong><small>${tr('手动切换直连地址、Tailscale 或历史路线', 'Use a direct address, Tailscale, or a saved route')}</small></span>${ico('chevronRight', 17)}
           </button>
           <button class="p-list-item" type="button" data-act="open-remark" data-uuid="${esc(d.uuid)}">
-            ${ico('settings2', 19)}<span><strong>修改设备备注</strong><small>${esc(d.remark ? '当前备注：' + d.remark : '为设备设置便于识别的名称')}</small></span>${ico('chevronRight', 17)}
+            ${ico('settings2', 19)}<span><strong>${tr('修改设备备注', 'Edit display name')}</strong><small>${esc(d.remark ? tr('当前备注：', 'Current name · ') + d.remark : tr('为设备设置便于识别的名称', 'Give this device a recognizable name'))}</small></span>${ico('chevronRight', 17)}
           </button>
         </div>
         <div class="p-modal-group">
           ${(d.paired || d.hasCert) ? `
           <button class="p-list-item" type="button" data-act="open-auto-unlock" data-uuid="${esc(d.uuid)}">
-            ${ico('key', 19)}<span><strong>锁屏自动解锁</strong><small>${d.hasAutoUnlock ? '已配置锁屏 PIN / 密码 · 点击修改或清除' : '连接锁屏电脑时自动输入 PIN / 密码解锁'}</small></span>${ico('chevronRight', 17)}
+            ${ico('key', 19)}<span><strong>${tr('锁屏自动解锁', 'Auto-unlock')}</strong><small>${d.hasAutoUnlock ? tr('已配置锁屏 PIN / 密码 · 点击修改或清除', 'PIN or password saved · Tap to edit or clear') : tr('连接锁屏电脑时自动输入 PIN / 密码解锁', 'Use a PIN or password when connecting to a locked computer')}</small></span>${ico('chevronRight', 17)}
           </button>` : ''}
           <button class="p-list-item" type="button" data-act="wake" data-uuid="${esc(d.uuid)}">
-            ${ico('power', 19)}<span><strong>网络唤醒 (WOL)</strong><small>发送局域网魔术包唤醒睡眠主机</small></span>${ico('chevronRight', 17)}
+            ${ico('power', 19)}<span><strong>${tr('网络唤醒 (WOL)', 'Wake on LAN')}</strong><small>${tr('发送局域网魔术包唤醒睡眠主机', 'Send a wake-up packet on the local network')}</small></span>${ico('chevronRight', 17)}
           </button>
           <button class="p-list-item" type="button" data-act="ssh" data-uuid="${esc(d.uuid)}">
-            ${ico('terminal', 19)}<span><strong>SSH 终端</strong><small>打开交互式远程命令终端</small></span>${ico('chevronRight', 17)}
+            ${ico('terminal', 19)}<span><strong>${tr('SSH 终端', 'SSH terminal')}</strong><small>${tr('打开交互式远程命令终端', 'Open an interactive remote terminal')}</small></span>${ico('chevronRight', 17)}
           </button>
           <button class="p-list-item" type="button" data-act="send-file" data-uuid="${esc(d.uuid)}">
-            ${ico('send', 19)}<span><strong>发送文件到电脑</strong><small>通过加密通道高速发送本地文件</small></span>${ico('chevronRight', 17)}
+            ${ico('send', 19)}<span><strong>${tr('发送文件到电脑', 'Send files to computer')}</strong><small>${tr('通过加密通道高速发送本地文件', 'Transfer local files over an encrypted connection')}</small></span>${ico('chevronRight', 17)}
           </button>
           <button class="p-list-item" type="button" data-act="assistant" data-uuid="${esc(d.uuid)}">
-            ${ico('alert', 19)}<span><strong>连接诊断助手</strong><small>排查端口、配对状态或网络连通性</small></span>${ico('chevronRight', 17)}
+            ${ico('alert', 19)}<span><strong>${tr('连接诊断助手', 'Connection diagnostics')}</strong><small>${tr('排查端口、配对状态或网络连通性', 'Check ports, pairing, and network connectivity')}</small></span>${ico('chevronRight', 17)}
           </button>
           ${d.runningGameId && d.runningGameId !== 0 ? `
           <button class="p-list-item" type="button" data-act="quit-app" data-uuid="${esc(d.uuid)}" data-app-id="${d.runningGameId}">
-            ${ico('power', 19)}<span><strong>退出正在运行的应用</strong><small>结束当前远端挂起会话</small></span>${ico('chevronRight', 17)}
+            ${ico('power', 19)}<span><strong>${tr('退出正在运行的应用', 'Quit running app')}</strong><small>${tr('结束当前远端挂起会话', 'End the remote session')}</small></span>${ico('chevronRight', 17)}
           </button>` : ''}
         </div>
         <button class="p-list-item is-danger" type="button" data-act="open-confirm-remove" data-uuid="${esc(d.uuid)}">
-          ${ico('trash', 19)}<span><strong>移除设备</strong><small>从本地列表删除该主机及配对记录</small></span>
+          ${ico('trash', 19)}<span><strong>${tr('移除设备', 'Remove device')}</strong><small>${tr('从本地列表删除该主机及配对记录', 'Remove this computer and its pairing record')}</small></span>
         </button>
       </div>`;
     return;
@@ -3512,17 +3585,17 @@ function renderModal() {
   if (state.modal === 'edit_remark' && d) {
     modal.innerHTML = `
       <div class="p-modal-head">
-        <h2>设备备注</h2>
+        <h2>${tr('设备备注', 'Device label')}</h2>
         <button class="p-icon-button" type="button" onclick="openModal('device_actions')">${ico('x', 19)}</button>
       </div>
       <div class="p-modal-body">
-        <label class="p-form-label" for="remark-input">显示名称</label>
+        <label class="p-form-label" for="remark-input">${tr('显示名称', 'Display name')}</label>
         <input id="remark-input" class="p-field" placeholder="${esc(d.name)}" value="${esc(state.remarkInput)}" maxlength="40" onkeydown="if(event.key==='Enter')saveRemark()">
-        <p class="p-note">留空将恢复显示主机原始名称（${esc(d.name)}）。</p>
+        <p class="p-note">${tr('留空将恢复显示主机原始名称（', 'Leave blank to restore the original name (')}${esc(d.name)}${tr('）。', ').')}</p>
       </div>
       <div class="p-modal-foot">
-        <button class="p-btn p-secondary" type="button" onclick="openModal('device_actions')">取消</button>
-        <button class="p-btn p-primary" type="button" onclick="saveRemark()">保存</button>
+        <button class="p-btn p-secondary" type="button" onclick="openModal('device_actions')">${tr('取消', 'Cancel')}</button>
+        <button class="p-btn p-primary" type="button" onclick="saveRemark()">${tr('保存', 'Save')}</button>
       </div>`;
     syncCenteredModalLayout();
     scheduleCenteredModalLayout();
@@ -3533,24 +3606,24 @@ function renderModal() {
     const backTarget = state.autoUnlockReturnModal || 'device_actions';
     modal.innerHTML = `
       <div class="p-modal-head">
-        <h2>${esc(d.remark || d.name)} · 锁屏自动解锁</h2>
+        <h2>${esc(d.remark || d.name)}${tr(' · 锁屏自动解锁', ' · Auto-unlock')}</h2>
         <button class="p-icon-button" type="button" onclick="openModal('${esc(backTarget)}')">${ico('x', 19)}</button>
       </div>
       <div class="p-modal-body">
         <p class="p-note" style="margin-bottom:12px;">${d.hasAutoUnlock
-          ? '已为此电脑在本机 Android KeyStore 加密保存解锁密码。输入新密码可更新，或点击「清除」移除。'
-          : '使用 Android KeyStore 在本机加密保存 Windows 锁屏 PIN 或密码。远控开始时如检测到主机锁屏，将自动输入密码并回车解锁；未锁屏时不会发送任何按键。'}</p>
-        <label class="p-form-label" for="auto-unlock-input">锁屏 PIN 或密码</label>
+          ? tr('已为此电脑在本机 Android KeyStore 加密保存解锁密码。输入新密码可更新，或点击「清除」移除。', 'An encrypted password is saved on this device. Enter a new one to update it or tap Clear to remove it.')
+          : tr('使用 Android KeyStore 在本机加密保存 Windows 锁屏 PIN 或密码。远控开始时如检测到主机锁屏，将自动输入密码并回车解锁；未锁屏时不会发送任何按键。', 'Save your Windows PIN or password locally using Android Keystore. PiuLink enters it only when the computer is locked at the start of a session.')}</p>
+        <label class="p-form-label" for="auto-unlock-input">${tr('锁屏 PIN 或密码', 'PIN or password')}</label>
         <div class="p-pwd-wrap">
-          <input id="auto-unlock-input" type="${state.autoUnlockShowPwd ? 'text' : 'password'}" class="p-field p-pwd-field" placeholder="${d.hasAutoUnlock ? '输入新密码以覆盖（当前已保存）' : '输入 Windows 锁屏 PIN 或密码'}" autocomplete="off" value="${esc(state.autoUnlockInput)}" oninput="state.autoUnlockInput=this.value" onkeydown="if(event.key==='Enter')saveAutoUnlock()">
-          <button class="p-pwd-toggle" type="button" aria-label="${state.autoUnlockShowPwd ? '隐藏密码' : '显示密码'}" onclick="toggleAutoUnlockPwdVisible()">${ico(state.autoUnlockShowPwd ? 'eyeOff' : 'eye', 17)}</button>
+          <input id="auto-unlock-input" type="${state.autoUnlockShowPwd ? 'text' : 'password'}" class="p-field p-pwd-field" placeholder="${d.hasAutoUnlock ? tr('输入新密码以覆盖（当前已保存）', 'Enter a new password to replace the saved one') : tr('输入 Windows 锁屏 PIN 或密码', 'Windows PIN or password')}" autocomplete="off" value="${esc(state.autoUnlockInput)}" oninput="state.autoUnlockInput=this.value" onkeydown="if(event.key==='Enter')saveAutoUnlock()">
+          <button class="p-pwd-toggle" type="button" aria-label="${state.autoUnlockShowPwd ? tr('隐藏密码', 'Hide password') : tr('显示密码', 'Show password')}" onclick="toggleAutoUnlockPwdVisible()">${ico(state.autoUnlockShowPwd ? 'eyeOff' : 'eye', 17)}</button>
         </div>
         ${state.autoUnlockError ? `<div class="p-form-error" style="margin-top:8px;">${esc(state.autoUnlockError)}</div>` : ''}
       </div>
       <div class="p-modal-foot">
-        ${d.hasAutoUnlock ? `<button class="p-btn p-danger" type="button" onclick="clearAutoUnlock()">清除</button>` : ''}
-        <button class="p-btn p-secondary" type="button" onclick="openModal('${esc(backTarget)}')">取消</button>
-        <button class="p-btn p-primary" type="button" onclick="saveAutoUnlock()">保存</button>
+        ${d.hasAutoUnlock ? `<button class="p-btn p-danger" type="button" onclick="clearAutoUnlock()">${tr('清除', 'Clear')}</button>` : ''}
+        <button class="p-btn p-secondary" type="button" onclick="openModal('${esc(backTarget)}')">${tr('取消', 'Cancel')}</button>
+        <button class="p-btn p-primary" type="button" onclick="saveAutoUnlock()">${tr('保存', 'Save')}</button>
       </div>`;
     syncCenteredModalLayout();
     scheduleCenteredModalLayout();
@@ -3561,19 +3634,19 @@ function renderModal() {
     const paired = state.devices.filter(x => x.paired || x.hasCert);
     modal.innerHTML = `
       <div class="p-modal-head">
-        <h2>锁屏自动解锁</h2>
+        <h2>${tr('锁屏自动解锁', 'Auto-unlock')}</h2>
         <button class="p-icon-button" type="button" onclick="openModal('settings')">${ico('x', 19)}</button>
       </div>
       <div class="p-modal-body">
         ${paired.length ? `<div class="p-modal-group">${paired.map(x => `
           <button class="p-list-item" type="button" data-act="open-auto-unlock-settings" data-uuid="${esc(x.uuid)}">
             ${ico('key', 19)}
-            <span><strong>${esc(x.remark || x.name)}</strong><small>${x.hasAutoUnlock ? '已配置锁屏 PIN / 密码' : '未设置'}</small></span>
+            <span><strong>${esc(x.remark || x.name)}</strong><small>${x.hasAutoUnlock ? tr('已配置锁屏 PIN / 密码', 'PIN or password saved') : tr('未设置', 'Not set')}</small></span>
             ${ico('chevronRight', 17)}
-          </button>`).join('')}</div>` : '<p class="p-note">暂无已配对主机，请先在首页配对电脑。</p>'}
+          </button>`).join('')}</div>` : `<p class="p-note">${tr('暂无已配对主机，请先在首页配对电脑。', 'Pair a computer on the home screen first.')}</p>`}
       </div>
       <div class="p-modal-foot">
-        <button class="p-btn p-secondary" type="button" onclick="openModal('settings')">返回设置</button>
+        <button class="p-btn p-secondary" type="button" onclick="openModal('settings')">${tr('返回设置', 'Back to settings')}</button>
       </div>`;
     return;
   }
@@ -3581,15 +3654,15 @@ function renderModal() {
   if (state.modal === 'confirm_remove' && d) {
     modal.innerHTML = `
       <div class="p-modal-head">
-        <h2>移除设备</h2>
+        <h2>${tr('移除设备', 'Remove device')}</h2>
         <button class="p-icon-button" type="button" onclick="openModal('device_actions')">${ico('x', 19)}</button>
       </div>
       <div class="p-modal-body">
-        <p>确定要移除 <strong>${esc(d.remark || d.name)}</strong> 吗？后续需要重新配对才能串流。</p>
+        <p>${tr('确定要移除 ', 'Remove ')}<strong>${esc(d.remark || d.name)}</strong>${tr(' 吗？后续需要重新配对才能串流。', '? You will need to pair it again to stream.')}</p>
       </div>
       <div class="p-modal-foot">
-        <button class="p-btn p-secondary" type="button" onclick="openModal('device_actions')">取消</button>
-        <button class="p-btn p-danger" type="button" data-act="confirm-remove" data-uuid="${esc(d.uuid)}">确认移除</button>
+        <button class="p-btn p-secondary" type="button" onclick="openModal('device_actions')">${tr('取消', 'Cancel')}</button>
+        <button class="p-btn p-danger" type="button" data-act="confirm-remove" data-uuid="${esc(d.uuid)}">${tr('确认移除', 'Remove')}</button>
       </div>`;
     return;
   }
@@ -3599,11 +3672,11 @@ function renderModal() {
     const otherCount = state.apps.items.filter(a => !isDesktopApp(a)).length;
     modal.innerHTML = `
       <div class="p-modal-head">
-        <h2>${esc(targetDev ? (targetDev.remark || targetDev.name || '启动目标') : '启动目标')}</h2>
+        <h2>${esc(targetDev ? (targetDev.remark || targetDev.name || tr('启动目标', 'Launch target')) : tr('启动目标', 'Launch target'))}</h2>
         <button class="p-icon-button" type="button" onclick="closeModal()">${ico('x', 19)}</button>
       </div>
       <div class="p-modal-body">
-        ${otherCount > 6 ? `<input class="p-field" style="margin-bottom:12px;" placeholder="搜索应用…" value="${esc(state.apps.search)}" oninput="state.apps.search=this.value; updateMatteAppResults();">` : ''}
+        ${otherCount > 6 ? `<input class="p-field" style="margin-bottom:12px;" placeholder="${tr('搜索应用…', 'Search apps…')}" value="${esc(state.apps.search)}" oninput="state.apps.search=this.value; updateMatteAppResults();">` : ''}
         <div id="matte-app-results" aria-live="polite">${matteAppResults()}</div>
       </div>`;
     return;
@@ -3613,51 +3686,51 @@ function renderModal() {
     const s = state.settings;
     modal.innerHTML = `
       <div class="p-modal-head">
-        <h2>设置</h2>
+        <h2>${tr('设置', 'Settings')}</h2>
         <button class="p-icon-button" type="button" onclick="closeModal()">${ico('x', 19)}</button>
       </div>
       <div class="p-modal-body">
         <div class="p-modal-group">
           <button class="p-list-item" type="button" onclick="openModal('quality')">
             ${ico('sliders', 19)}
-            <span><strong>画面与流畅度</strong><small>${esc(s.resolution)} · ${esc(s.fps)} FPS · ${Math.round(s.bitrateKbps/1000)} Mbps · ${s.defaultVirtualScreen ? '默认虚拟屏' : '默认实体屏'}</small></span>
+            <span><strong>${tr('画面与流畅度', 'Display and performance')}</strong><small>${esc(s.resolution)} · ${esc(s.fps)} FPS · ${Math.round(s.bitrateKbps/1000)} Mbps · ${s.defaultVirtualScreen ? tr('默认虚拟屏', 'Virtual display by default') : tr('默认实体屏', 'Physical display by default')}</small></span>
             ${ico('chevronRight', 17)}
           </button>
           <button class="p-list-item" type="button" onclick="openModal('input')">
             ${ico('mouse', 19)}
-            <span><strong>输入与光标</strong><small>${s.trackpad ? '触控板相对指针' : '直接触屏'} · ${s.localCursor ? '本地光标开' : '本地光标关'}${s.hasGyroscope && s.gyroMouse ? ' · 陀螺仪控鼠开' : ''}</small></span>
+            <span><strong>${tr('输入与光标', 'Input and cursor')}</strong><small>${s.trackpad ? tr('触控板相对指针', 'Trackpad') : tr('直接触屏', 'Direct touch')} · ${s.localCursor ? tr('本地光标开', 'Local cursor on') : tr('本地光标关', 'Local cursor off')}${s.hasGyroscope && s.gyroMouse ? tr(' · 陀螺仪控鼠开', ' · Gyro mouse on') : ''}</small></span>
             ${ico('chevronRight', 17)}
           </button>
           <button class="p-list-item" type="button" onclick="openModal('audio')">
             ${ico('volume', 19)}
-            <span><strong>声音与超级屏</strong><small>${s.smartDisplay ? '智能超级屏开' : '使用主机当前屏'} · ${s.hostAudio ? '电脑端同步发声' : '仅设备发声'}</small></span>
+            <span><strong>${tr('声音与超级屏', 'Audio and Super Screen')}</strong><small>${s.smartDisplay ? tr('智能超级屏开', 'Smart Super Screen on') : tr('使用主机当前屏', 'Current host display')} · ${s.hostAudio ? tr('电脑端同步发声', 'Audio on both devices') : tr('仅设备发声', 'Audio on this device only')}</small></span>
             ${ico('chevronRight', 17)}
           </button>
           <button class="p-list-item" type="button" onclick="openAutoUnlockFromSettings()">
             ${ico('key', 19)}
-            <span><strong>锁屏自动解锁</strong><small>${esc(s.autoUnlockSummary || '为已配对电脑设置锁屏 PIN 或密码')}</small></span>
+            <span><strong>${tr('锁屏自动解锁', 'Auto-unlock')}</strong><small>${esc(s.autoUnlockSummary || tr('为已配对电脑设置锁屏 PIN 或密码', 'Set a PIN or password for a paired computer'))}</small></span>
             ${ico('chevronRight', 17)}
           </button>
         </div>
         <div class="p-modal-group">
           <div class="p-setting-row">
-            <div><div>外观主题</div><small>支持浅色、深色或跟随系统</small></div>
+            <div><div>${tr('外观主题', 'Theme')}</div><small>${tr('支持浅色、深色或跟随系统', 'Use light, dark, or system appearance')}</small></div>
             <select onchange="setMobileTheme(this.value)">
-              <option value="light" ${getMobileTheme()==='light'?'selected':''}>浅色</option>
-              <option value="dark" ${getMobileTheme()==='dark'?'selected':''}>深色</option>
-              <option value="system" ${getMobileTheme()==='system'?'selected':''}>跟随系统</option>
+              <option value="light" ${getMobileTheme()==='light'?'selected':''}>${tr('浅色', 'Light')}</option>
+              <option value="dark" ${getMobileTheme()==='dark'?'selected':''}>${tr('深色', 'Dark')}</option>
+              <option value="system" ${getMobileTheme()==='system'?'selected':''}>${tr('跟随系统', 'System')}</option>
             </select>
           </div>
           <div class="p-setting-row">
-            <div><div>透明效果</div><small>关闭后使用更实的雾面底色</small></div>
+            <div><div>${tr('透明效果', 'Transparency')}</div><small>${tr('关闭后使用更实的雾面底色', 'Turn off for a more opaque background')}</small></div>
             <input class="p-switch" type="checkbox" ${s.transparent ? 'checked' : ''} onchange="setPref('matte_transparent', this.checked)">
           </div>
           <div class="p-setting-row">
-            <div><div>减少动态效果</div><small>减弱位移与缩放过渡</small></div>
+            <div><div>${tr('减少动态效果', 'Reduce motion')}</div><small>${tr('减弱位移与缩放过渡', 'Limit movement and zoom effects')}</small></div>
             <input class="p-switch" type="checkbox" ${s.reducedMotion ? 'checked' : ''} onchange="setPref('matte_reduced_motion', this.checked)">
           </div>
         </div>
-        <div class="p-divider-label">高级网络端口（一般无需开启）</div>
+        <div class="p-divider-label">${tr('高级网络端口（一般无需开启）', 'Advanced port settings (optional)')}</div>
         <div class="p-modal-group">
           ${(() => {
             const draftEnabled = state.customPortDraftEnabled !== null ? state.customPortDraftEnabled : (s.customPort > 0);
@@ -3665,57 +3738,57 @@ function renderModal() {
             return `
           <div class="p-setting-row">
             <div>
-              <div>使用自定义默认连接端口</div>
-              <small>未开启时默认使用 PiuLink 端口 ${s.defaultPort || 48989}</small>
+              <div>${tr('使用自定义默认连接端口', 'Use a custom default port')}</div>
+              <small>${tr('未开启时默认使用 PiuLink 端口 ', 'Default PiuLink port ')}${s.defaultPort || 48989}</small>
             </div>
             <input class="p-switch" type="checkbox" ${draftEnabled ? 'checked' : ''} onchange="toggleCustomPort(this.checked)">
           </div>
           ${draftEnabled ? `
           <div class="p-port-row" style="padding:4px 0 8px;">
             <input id="custom-port-input" class="p-field" type="number" min="1024" max="65514" value="${esc(draftVal)}" oninput="state.customPortDraftValue=this.value">
-            <button class="p-btn p-secondary" type="button" onclick="saveCustomPort()">保存端口</button>
+            <button class="p-btn p-secondary" type="button" onclick="saveCustomPort()">${tr('保存端口', 'Save port')}</button>
           </div>` : ''}`;
           })()}
         </div>
-        <div class="p-divider-label">更多原生工具与设置</div>
+        <div class="p-divider-label">${tr('更多原生工具与设置', 'More tools and settings')}</div>
         <div class="p-modal-group">
           <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().openFullSettings();">
             ${ico('settings2', 19)}
-            <span><strong>全部高级串流与手柄设置</strong><small>完整 60+ 项编码、按键映射、虚拟手柄与无障碍设置</small></span>
+            <span><strong>${tr('全部高级串流与手柄设置', 'Advanced stream and gamepad settings')}</strong><small>${tr('完整 60+ 项编码、按键映射、虚拟手柄与无障碍设置', 'Codec, key mapping, virtual controls, and accessibility')}</small></span>
             ${ico('chevronRight', 17)}
           </button>
           <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().openUpdates();">
             ${ico('arrowUpRight', 19)}
-            <span><strong>检查应用更新</strong><small>当前版本 v${esc(s.version)}</small></span>
+            <span><strong>${tr('检查应用更新', 'Check for updates')}</strong><small>${tr('当前版本 v', 'Current version v')}${esc(s.version)}</small></span>
             ${ico('chevronRight', 17)}
           </button>
           <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().openLogs();">
             ${ico('terminal', 19)}
-            <span><strong>查看与上传诊断日志</strong><small>排查连接问题并生成诊断报告</small></span>
+            <span><strong>${tr('查看与上传诊断日志', 'View and upload logs')}</strong><small>${tr('排查连接问题并生成诊断报告', 'Troubleshoot connections and generate a report')}</small></span>
             ${ico('chevronRight', 17)}
           </button>
         </div>
-        <div class="p-divider-label">开源项目与交流反馈</div>
+        <div class="p-divider-label">${tr('开源项目与交流反馈', 'Open source and community')}</div>
         <div class="p-modal-group">
           <button class="p-list-item" type="button" onclick="openUrl('${COMMUNITY_LINKS.github}')">
             ${ico('star', 19)}
-            <span><strong>GitHub 开源主页</strong><small>github.com/ATIpiu/PiuLink-Community</small></span>
+            <span><strong>${tr('GitHub 开源主页', 'GitHub project')}</strong><small>github.com/ATIpiu/PiuLink-Community</small></span>
             ${ico('arrowUpRight', 17)}
           </button>
           <button class="p-list-item" type="button" onclick="openUrl('${COMMUNITY_LINKS.community}')">
             ${ico('send', 19)}
-            <span><strong>BUG 反馈与 QQ 交流群</strong><small>进入社区页获取交流群号与反馈指引</small></span>
+            <span><strong>${tr('BUG 反馈与 QQ 交流群', 'Report issues and join the QQ group')}</strong><small>${tr('进入社区页获取交流群号与反馈指引', 'Find the group number and feedback instructions')}</small></span>
             ${ico('arrowUpRight', 17)}
           </button>
           <button class="p-list-item" type="button" onclick="openModal('about')">
             ${ico('info', 19)}
-            <span><strong>关于 PiuLink · 开源与交流</strong><small>v${esc(s.version)} · ATIPiu Labs · 博客与创作者频道</small></span>
+            <span><strong>${tr('关于 PiuLink · 开源与交流', 'About PiuLink and the community')}</strong><small>v${esc(s.version)}${tr(' · ATIPiu Labs · 博客与创作者频道', ' · ATIPiu Labs · Blog and social channels')}</small></span>
             ${ico('chevronRight', 17)}
           </button>
         </div>
       </div>
       <div class="p-modal-foot">
-        <button class="p-btn p-primary" type="button" onclick="closeModal()">完成</button>
+        <button class="p-btn p-primary" type="button" onclick="closeModal()">${tr('完成', 'Done')}</button>
       </div>`;
     return;
   }
@@ -3724,7 +3797,7 @@ function renderModal() {
     const s = state.settings;
     modal.innerHTML = `
       <div class="p-modal-head">
-        <h2>关于 PiuLink · 开源与交流</h2>
+        <h2>${tr('关于 PiuLink · 开源与交流', 'About PiuLink and the community')}</h2>
         <button class="p-icon-button" type="button" onclick="closeModal()">${ico('x', 19)}</button>
       </div>
       <div class="p-modal-body">
@@ -3733,48 +3806,48 @@ function renderModal() {
           <div>
             <div class="p-about-title">PiuLink</div>
             <div class="p-about-meta">v${esc(s.version)} · ATIPiu Labs</div>
-            <div class="p-about-meta">跨平台低延迟远程桌面与游戏串流</div>
+            <div class="p-about-meta">${tr('跨平台低延迟远程桌面与游戏串流', 'Low-latency remote desktop and game streaming')}</div>
           </div>
         </div>
         <div class="p-modal-group">
           <button class="p-list-item" type="button" onclick="openUrl('${COMMUNITY_LINKS.github}')">
             ${ico('star', 19)}
-            <span><strong>⭐ GitHub 开源主页</strong><small>查看源码、版本发布与技术文档</small></span>
+            <span><strong>${tr('⭐ GitHub 开源主页', '⭐ GitHub project')}</strong><small>${tr('查看源码、版本发布与技术文档', 'Source code, releases, and documentation')}</small></span>
             ${ico('arrowUpRight', 17)}
           </button>
           <button class="p-list-item" type="button" onclick="openUrl('${COMMUNITY_LINKS.community}')">
             ${ico('send', 19)}
-            <span><strong>💬 BUG 反馈与 QQ 交流群</strong><small>使用交流、版本通知与问题排查</small></span>
+            <span><strong>${tr('💬 BUG 反馈与 QQ 交流群', '💬 Support and QQ group')}</strong><small>${tr('使用交流、版本通知与问题排查', 'Help, release news, and troubleshooting')}</small></span>
             ${ico('arrowUpRight', 17)}
           </button>
           <button class="p-list-item" type="button" onclick="openUrl('${COMMUNITY_LINKS.issue}')">
             ${ico('alert', 19)}
-            <span><strong>🐛 提交 GitHub Issue</strong><small>上报崩溃、兼容性问题或功能建议</small></span>
+            <span><strong>${tr('🐛 提交 GitHub Issue', '🐛 Open a GitHub issue')}</strong><small>${tr('上报崩溃、兼容性问题或功能建议', 'Report a crash, compatibility issue, or feature request')}</small></span>
             ${ico('arrowUpRight', 17)}
           </button>
         </div>
-        <div class="p-divider-label">作者主页与社交媒体</div>
+        <div class="p-divider-label">${tr('作者主页与社交媒体', 'Creator links')}</div>
         <div class="p-social-grid">
           <button class="p-social-pill" type="button" onclick="openUrl('${COMMUNITY_LINKS.blog}')">
-            <span><strong>个人博客</strong><small>blog.atipiu.org</small></span>
+            <span><strong>${tr('个人博客', 'Blog')}</strong><small>blog.atipiu.org</small></span>
             ${ico('arrowUpRight', 16)}
           </button>
           <button class="p-social-pill" type="button" onclick="openUrl('${COMMUNITY_LINKS.bilibili}')">
-            <span><strong>哔哩哔哩</strong><small>@ATIPIU</small></span>
+            <span><strong>${tr('哔哩哔哩', 'Bilibili')}</strong><small>@ATIPIU</small></span>
             ${ico('arrowUpRight', 16)}
           </button>
           <button class="p-social-pill" type="button" onclick="openUrl('${COMMUNITY_LINKS.xiaohongshu}')">
-            <span><strong>小红书</strong><small>创作者主页</small></span>
+            <span><strong>${tr('小红书', 'Xiaohongshu')}</strong><small>${tr('创作者主页', 'Creator profile')}</small></span>
             ${ico('arrowUpRight', 16)}
           </button>
           <button class="p-social-pill" type="button" onclick="openUrl('${COMMUNITY_LINKS.douyin}')">
-            <span><strong>抖音</strong><small>创作者主页</small></span>
+            <span><strong>${tr('抖音', 'Douyin')}</strong><small>${tr('创作者主页', 'Creator profile')}</small></span>
             ${ico('arrowUpRight', 16)}
           </button>
         </div>
       </div>
       <div class="p-modal-foot">
-        <button class="p-btn p-primary" type="button" onclick="closeModal()">完成</button>
+        <button class="p-btn p-primary" type="button" onclick="closeModal()">${tr('完成', 'Done')}</button>
       </div>`;
     return;
   }
@@ -3790,60 +3863,60 @@ function renderModal() {
     const fpsOptions = curFps && !presetFps.includes(curFps) ? [curFps, ...presetFps] : presetFps;
     modal.innerHTML = `
       <div class="p-modal-head">
-        <h2>画面与流畅度</h2>
+        <h2>${tr('画面与流畅度', 'Display and performance')}</h2>
         <button class="p-icon-button" type="button" onclick="openModal('settings')">${ico('x', 19)}</button>
       </div>
       <div class="p-modal-body">
         <div class="p-modal-group">
           <div class="p-setting-row">
-            <div><div>全局默认使用虚拟屏</div><small>开启后连接任意电脑时默认使用虚拟屏（超级屏）；关闭后默认使用实体显示器</small></div>
+            <div><div>${tr('全局默认使用虚拟屏', 'Use a virtual display by default')}</div><small>${tr('开启后连接任意电脑时默认使用虚拟屏（超级屏）；关闭后默认使用实体显示器', 'Use Super Screen for new connections. Turn off to use a physical monitor.')}</small></div>
             <input class="p-switch" type="checkbox" ${s.defaultVirtualScreen ? 'checked' : ''} onchange="setPref('checkbox_global_default_virtual_screen', this.checked)">
           </div>
           <div class="p-setting-row">
-            <div><div>目标分辨率</div></div>
+            <div><div>${tr('目标分辨率', 'Target resolution')}</div></div>
             <select id="q-res-select" onchange="onQualityResSelect(this.value)">
-              ${resOptions.map(v => `<option value="${esc(v)}" ${curRes===v?'selected':''}>${esc(v)}${presetRes.includes(v)?'':' (自定义)'}</option>`).join('')}
-              <option value="__custom__">自定义…</option>
+              ${resOptions.map(v => `<option value="${esc(v)}" ${curRes===v?'selected':''}>${esc(v)}${presetRes.includes(v)?'':tr(' (自定义)', ' (custom)')}</option>`).join('')}
+              <option value="__custom__">${tr('自定义…', 'Custom…')}</option>
             </select>
           </div>
           <div id="q-res-custom-row" class="p-setting-row" style="display:none;gap:8px;align-items:center;justify-content:flex-end;">
-            <input id="q-res-w" type="number" min="320" max="8192" step="2" placeholder="宽" style="width:84px;padding:6px 8px;border-radius:10px;border:1px solid rgba(15,23,42,.16);" />
+            <input id="q-res-w" type="number" min="320" max="8192" step="2" placeholder="${tr('宽', 'Width')}" style="width:84px;padding:6px 8px;border-radius:10px;border:1px solid rgba(15,23,42,.16);" />
             <span>×</span>
-            <input id="q-res-h" type="number" min="240" max="8192" step="2" placeholder="高" style="width:84px;padding:6px 8px;border-radius:10px;border:1px solid rgba(15,23,42,.16);" />
-            <button class="p-mini-btn" type="button" onclick="applyQualityCustomRes()">应用</button>
+            <input id="q-res-h" type="number" min="240" max="8192" step="2" placeholder="${tr('高', 'Height')}" style="width:84px;padding:6px 8px;border-radius:10px;border:1px solid rgba(15,23,42,.16);" />
+            <button class="p-mini-btn" type="button" onclick="applyQualityCustomRes()">${tr('应用', 'Apply')}</button>
           </div>
           <div id="q-res-custom-err" style="display:none;color:#dc2626;font-size:12px;padding:0 16px 8px;text-align:right;"></div>
           <div class="p-setting-row">
-            <div><div>帧率</div></div>
+            <div><div>${tr('帧率', 'Frame rate')}</div></div>
             <select onchange="setPref('list_fps', this.value)">
-              ${fpsOptions.map(v => `<option value="${esc(v)}" ${curFps===v?'selected':''}>${esc(v)} FPS${presetFps.includes(v)?'':' (自定义)'}</option>`).join('')}
+              ${fpsOptions.map(v => `<option value="${esc(v)}" ${curFps===v?'selected':''}>${esc(v)} FPS${presetFps.includes(v)?'':tr(' (自定义)', ' (custom)')}</option>`).join('')}
             </select>
           </div>
           <div class="p-setting-row">
-            <div><div>编码格式</div></div>
+            <div><div>${tr('编码格式', 'Video codec')}</div></div>
             <select onchange="setPref('video_format', this.value)">
-              <option value="auto" ${s.videoFormat==='auto'?'selected':''}>自动</option>
+              <option value="auto" ${s.videoFormat==='auto'?'selected':''}>${tr('自动', 'Automatic')}</option>
               <option value="forceav1" ${s.videoFormat==='forceav1'?'selected':''}>AV1</option>
               <option value="forceh265" ${s.videoFormat==='forceh265'?'selected':''}>HEVC (H.265)</option>
               <option value="neverh265" ${s.videoFormat==='neverh265'?'selected':''}>H.264</option>
             </select>
           </div>
           <div class="p-setting-row">
-            <div><div>动态自适应码率</div><small>随网络抖动自动调整传输码率</small></div>
+            <div><div>${tr('动态自适应码率', 'Adaptive bitrate')}</div><small>${tr('随网络抖动自动调整传输码率', 'Adjust the bitrate as network conditions change')}</small></div>
             <input class="p-switch" type="checkbox" ${s.autoBitrate ? 'checked' : ''} onchange="setPref('checkbox_auto_bitrate', this.checked)">
           </div>
           <div style="padding:12px 0;border-bottom:1px solid var(--line);">
-            <div style="display:flex;justify-content:space-between;"><span>码率上限</span><strong>${mbps} Mbps</strong></div>
+            <div style="display:flex;justify-content:space-between;"><span>${tr('码率上限', 'Maximum bitrate')}</span><strong>${mbps} Mbps</strong></div>
             <input class="p-range" type="range" min="2" max="150" value="${mbps}" onchange="setPref('seekbar_bitrate_kbps', Number(this.value)*1000)">
           </div>
           <div class="p-setting-row">
-            <div><div>启用 HDR</div><small>需要显示器与编码器支持</small></div>
+            <div><div>${tr('启用 HDR', 'Enable HDR')}</div><small>${tr('需要显示器与编码器支持', 'Requires a compatible display and encoder')}</small></div>
             <input class="p-switch" type="checkbox" ${s.hdr ? 'checked' : ''} onchange="setPref('checkbox_enable_hdr', this.checked)">
           </div>
         </div>
       </div>
       <div class="p-modal-foot">
-        <button class="p-btn p-primary" type="button" onclick="openModal('settings')">返回设置</button>
+        <button class="p-btn p-primary" type="button" onclick="openModal('settings')">${tr('返回设置', 'Back to settings')}</button>
       </div>`;
     return;
   }
@@ -3853,39 +3926,39 @@ function renderModal() {
     const gyroSens = Math.max(20, Math.min(500, Number(s.gyroMouseSensitivity || 150)));
     modal.innerHTML = `
       <div class="p-modal-head">
-        <h2>输入与光标</h2>
+        <h2>${tr('输入与光标', 'Input and cursor')}</h2>
         <button class="p-icon-button" type="button" onclick="openModal('settings')">${ico('x', 19)}</button>
       </div>
       <div class="p-modal-body">
         <div class="p-modal-group">
           <div class="p-setting-row">
-            <div><div>触控板相对指针</div><small>像笔记本触控板一样移动光标</small></div>
+            <div><div>${tr('触控板相对指针', 'Trackpad')}</div><small>${tr('像笔记本触控板一样移动光标', 'Move the pointer as on a laptop trackpad')}</small></div>
             <input class="p-switch" type="checkbox" ${s.trackpad ? 'checked' : ''} onchange="setPref('checkbox_touchscreen_trackpad', this.checked)">
           </div>
           <div class="p-setting-row">
-            <div><div>绝对鼠标模式</div><small>适合远程桌面精确点击</small></div>
+            <div><div>${tr('绝对鼠标模式', 'Absolute mouse mode')}</div><small>${tr('适合远程桌面精确点击', 'For precise desktop clicks')}</small></div>
             <input class="p-switch" type="checkbox" ${s.absMouse ? 'checked' : ''} onchange="setPref('checkbox_absolute_mouse_mode', this.checked)">
           </div>
           <div class="p-setting-row">
-            <div><div>本地硬件光标叠加</div><small>减少弱网环境下的指针拖影感</small></div>
+            <div><div>${tr('本地硬件光标叠加', 'Show local hardware cursor')}</div><small>${tr('减少弱网环境下的指针拖影感', 'Reduce pointer lag on slow networks')}</small></div>
             <input class="p-switch" type="checkbox" ${s.localCursor ? 'checked' : ''} onchange="setPref('checkbox_local_cursor', this.checked)">
           </div>
           ${s.hasGyroscope ? `
           <div class="p-setting-row">
-            <div><div>陀螺仪控鼠</div><small>利用手机陀螺仪体感移动电脑鼠标指针或控制视角</small></div>
+            <div><div>${tr('陀螺仪控鼠', 'Gyro mouse')}</div><small>${tr('利用手机陀螺仪体感移动电脑鼠标指针或控制视角', 'Tilt your phone to move the pointer or control the camera')}</small></div>
             <input class="p-switch" type="checkbox" ${s.gyroMouse ? 'checked' : ''} onchange="setPref('checkbox_gyro_mouse', this.checked)">
           </div>
           ${s.gyroMouse ? `
           <div style="padding:12px 0;border-bottom:1px solid var(--line);">
-            <div style="display:flex;justify-content:space-between;"><span>陀螺仪灵敏度</span><strong id="gyro-sens-val">${(gyroSens / 100).toFixed(1)}x</strong></div>
+            <div style="display:flex;justify-content:space-between;"><span>${tr('陀螺仪灵敏度', 'Gyro sensitivity')}</span><strong id="gyro-sens-val">${(gyroSens / 100).toFixed(1)}x</strong></div>
             <input class="p-range" type="range" min="20" max="500" step="10" value="${gyroSens}" oninput="var el=document.getElementById('gyro-sens-val');if(el)el.textContent=(Number(this.value)/100).toFixed(1)+'x';" onchange="setPref('seekbar_gyro_mouse_sensitivity', Number(this.value))">
           </div>
           <div class="p-setting-row">
-            <div><div>反转陀螺仪 X 轴</div><small>反转左右体感移动方向</small></div>
+            <div><div>${tr('反转陀螺仪 X 轴', 'Invert gyro X axis')}</div><small>${tr('反转左右体感移动方向', 'Reverse horizontal motion')}</small></div>
             <input class="p-switch" type="checkbox" ${s.gyroMouseInvertX ? 'checked' : ''} onchange="setPref('checkbox_gyro_mouse_invert_x', this.checked)">
           </div>
           <div class="p-setting-row">
-            <div><div>反转陀螺仪 Y 轴</div><small>反转上下体感移动方向</small></div>
+            <div><div>${tr('反转陀螺仪 Y 轴', 'Invert gyro Y axis')}</div><small>${tr('反转上下体感移动方向', 'Reverse vertical motion')}</small></div>
             <input class="p-switch" type="checkbox" ${s.gyroMouseInvertY ? 'checked' : ''} onchange="setPref('checkbox_gyro_mouse_invert_y', this.checked)">
           </div>
           ` : ''}
@@ -3893,7 +3966,7 @@ function renderModal() {
         </div>
       </div>
       <div class="p-modal-foot">
-        <button class="p-btn p-primary" type="button" onclick="openModal('settings')">返回设置</button>
+        <button class="p-btn p-primary" type="button" onclick="openModal('settings')">${tr('返回设置', 'Back to settings')}</button>
       </div>`;
     return;
   }
@@ -3902,27 +3975,27 @@ function renderModal() {
     const s = state.settings;
     modal.innerHTML = `
       <div class="p-modal-head">
-        <h2>声音与超级屏</h2>
+        <h2>${tr('声音与超级屏', 'Audio and Super Screen')}</h2>
         <button class="p-icon-button" type="button" onclick="openModal('settings')">${ico('x', 19)}</button>
       </div>
       <div class="p-modal-body">
         <div class="p-modal-group">
           <div class="p-setting-row">
-            <div><div>智能显示 / 虚拟超级屏</div><small>自动匹配客户端比例并隔离隐私桌面</small></div>
+            <div><div>${tr('智能显示 / 虚拟超级屏', 'Smart display / Super Screen')}</div><small>${tr('自动匹配客户端比例并隔离隐私桌面', 'Match the client aspect ratio on a separate desktop')}</small></div>
             <input class="p-switch" type="checkbox" ${s.smartDisplay ? 'checked' : ''} onchange="setPref('checkbox_smart_display', this.checked)">
           </div>
           <div class="p-setting-row">
-            <div><div>在被控端同时播放声音</div><small>串流期间电脑扬声器保持出声</small></div>
+            <div><div>${tr('在被控端同时播放声音', 'Also play audio on the host')}</div><small>${tr('串流期间电脑扬声器保持出声', 'Keep the computer speakers active while streaming')}</small></div>
             <input class="p-switch" type="checkbox" ${s.hostAudio ? 'checked' : ''} onchange="setPref('checkbox_host_audio', this.checked)">
           </div>
           <div class="p-setting-row">
-            <div><div>实时性能浮层</div><small>在串流画面展示帧率、解码耗时与丢包</small></div>
+            <div><div>${tr('实时性能浮层', 'Performance overlay')}</div><small>${tr('在串流画面展示帧率、解码耗时与丢包', 'Show frame rate, decode time, and packet loss')}</small></div>
             <input class="p-switch" type="checkbox" ${s.perfOverlay ? 'checked' : ''} onchange="setPref('checkbox_enable_perf_overlay', this.checked)">
           </div>
         </div>
       </div>
       <div class="p-modal-foot">
-        <button class="p-btn p-primary" type="button" onclick="openModal('settings')">返回设置</button>
+        <button class="p-btn p-primary" type="button" onclick="openModal('settings')">${tr('返回设置', 'Back to settings')}</button>
       </div>`;
   }
 }
@@ -4006,7 +4079,7 @@ function applyQualityCustomRes() {
   const h = Number((hEl && hEl.value || '').trim());
   if (!Number.isInteger(w) || !Number.isInteger(h) || w < 320 || w > 8192 || h < 240 || h > 8192 || w % 2 !== 0 || h % 2 !== 0) {
     if (err) {
-      err.textContent = '请输入偶数宽高（宽 320–8192，高 240–8192），例如 2880 × 1800。';
+      err.textContent = tr('请输入偶数宽高（宽 320–8192，高 240–8192），例如 2880 × 1800。', 'Enter even dimensions, e.g. 2880 × 1800. Width must be 320–8192 and height 240–8192.');
       err.style.display = 'block';
     }
     return;

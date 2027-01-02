@@ -107,4 +107,18 @@
     <string name="stream_toast_gamepad_on">Virtual gamepad · On</string>
     <string name="stream_toast_gamepad_off">Virtual gamepad · Off</string>
     <string name="stream_toast_virtual_controls_off">Virtual controls · Off</string>
+    <string name="settings_default_virtual_screen_sub">Use a virtual Super Screen by default without disturbing the host’s physical monitors</string>
+    <string name="settings_smart_display_sub">Automatically match this device’s aspect ratio and restore the PC layout on disconnect</string>
+    <string name="settings_portrait_super_screen_sub">Prefer portrait virtual display resolution when holding vertically (requires Smart Super Display)</string>
+    <string name="settings_touch_mode_sub">Trackpad slides the cursor like a laptop; Direct Touch taps where you point</string>
+    <string name="settings_local_cursor_sub">Draw the mouse pointer locally to minimize cursor trailing latency</string>
+    <string name="settings_more_input">More control settings</string>
+    <string name="settings_pip_sub">Automatically shrink into a floating window to stay connected when switching apps</string>
+    <string name="settings_more_appearance">More appearance settings</string>
+    <string name="settings_host_audio_sub">Play sound on the host PC speakers at the same time while streaming</string>
+    <string name="settings_more_audio">More audio settings</string>
+    <string name="settings_rendezvous_sub">Signaling nodes used to establish peer-to-peer connections across networks</string>
+    <string name="settings_tailscale_sub">Access computers outside your current Wi-Fi via a private virtual LAN</string>
+    <string name="settings_custom_res_title">Custom resolution</string>
+    <string name="settings_custom_res_message">Enter even width and height (width 320–8192, height 240–8192)</string>
 </resources>

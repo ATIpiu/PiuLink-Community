@@ -19,6 +19,7 @@ cp -- "$port/UpdatePage.ets" entry/src/main/ets/pages/
 "${PYTHON:-python3}" "$port/../../packages/client-security/prepare.py" harmony "$PWD"
 apply_patch "$port/device-access.patch"
 apply_patch "$port/stream-options.patch"
+apply_patch "$port/gamepad-layout.patch"
 apply_patch "$port/video-size.patch"
 apply_patch "$port/custom-port-and-home.patch"
 apply_patch "$port/auto-codec.patch"
@@ -59,6 +60,7 @@ fi
 if [ -d "$port/resources-overlay" ]; then
   cp -r "$port/resources-overlay/"* entry/src/main/resources/
 fi
+"${PYTHON:-python3}" "$port/prepare-sdk-compat.py"
 core="$port/../../engines/rust/integration"
 native=nativelib/src/main/cpp
 "${PYTHON:-python3}" "$core/portable/client.py" harmony "$native/moonlight-common-c/src"

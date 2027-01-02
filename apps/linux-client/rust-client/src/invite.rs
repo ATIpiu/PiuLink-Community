@@ -253,8 +253,17 @@ pub fn parse_invite_link(input: &str) -> Result<ParsedHostInvite> {
 
 /// Extracts the best local LAN endpoint (host, port) from a parsed invite link, if present.
 pub fn best_local_hint(invite: &ParsedHostInvite) -> Option<(String, Option<u16>)> {
-    let hint = invite.local_hints.first()?;
-    if let Some(rest) = hint.strip_prefix('[') {
+    parse_local_hint_entry(invite.local_hints.first()?)
+}
+
+/// Parses a single `localHints` token (`192.168.1.8:48989`, `192.168.1.8`, `[fe80::1]:48989`)
+/// into `(host, Option<http_port>)`.
+pub fn parse_local_hint_entry(hint: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = hint.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
         let mut split = rest.splitn(2, ']');
         let host = split.next()?.to_string();
         let port = split
@@ -262,12 +271,212 @@ pub fn best_local_hint(invite: &ParsedHostInvite) -> Option<(String, Option<u16>
             .and_then(|s| s.strip_prefix(':'))
             .and_then(|p| p.parse::<u16>().ok());
         Some((host, port))
-    } else if let Some((h, p)) = hint.rsplit_once(':') {
-        if let Ok(port) = p.parse::<u16>() {
-            return Some((h.to_string(), Some(port)));
+    } else if trimmed.matches(':').count() == 1 {
+        if let Some((h, p)) = trimmed.rsplit_once(':') {
+            if let Ok(port) = p.parse::<u16>() {
+                return Some((h.to_string(), Some(port)));
+            }
         }
-        Some((hint.clone(), None))
+        Some((trimmed.to_string(), None))
     } else {
-        Some((hint.clone(), None))
+        Some((trimmed.to_string(), None))
+    }
+}
+
+/// Returns all parsed `(host, Option<http_port>)` local LAN hints from an invite.
+pub fn all_local_hints(invite: &ParsedHostInvite) -> Vec<(String, Option<u16>)> {
+    invite
+        .local_hints
+        .iter()
+        .filter_map(|h| parse_local_hint_entry(h))
+        .collect()
+}
+
+/// Redacts the `#<secret>` fragment of a PiuLink invite URL to `#<redacted>`.
+pub fn redact_invite_url(raw: &str) -> String {
+    if let Some((base, _)) = raw.split_once('#') {
+        format!("{base}#<redacted>")
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Recursively redacts any PiuLink invite URL `#<secret>` fragment inside a JSON value
+/// (used by MCP tools and default CLI `local-host status` / `local-host invite status` outputs).
+pub fn redact_invite_secrets_in_json(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if let serde_json::Value::String(s) = v {
+                    let is_invite_key = matches!(
+                        k.as_str(),
+                        "link" | "inviteUrl" | "inviteLink" | "invite_url" | "invite_link"
+                    );
+                    if s.contains("/join#") || (is_invite_key && s.contains('#')) {
+                        *s = redact_invite_url(s);
+                    }
+                } else {
+                    redact_invite_secrets_in_json(v);
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                redact_invite_secrets_in_json(item);
+            }
+        }
+        serde_json::Value::String(s) => {
+            if s.contains("/join#") {
+                *s = redact_invite_url(s);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Decodes a 64-hex `accessSecret` from a parsed invite into the 32-byte Base64 proof token
+/// expected by Companion Marker `0x01` (`Proof.invitation`).
+pub fn decode_invite_access_secret_b64(parsed: &ParsedHostInvite) -> Option<String> {
+    let hex = parsed.access_secret.as_deref()?.trim();
+    if hex.len() != 64 {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> = (0..32)
+        .map(|j| u8::from_str_radix(&hex[j * 2..j * 2 + 2], 16).ok())
+        .collect();
+    bytes.map(|b| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b))
+}
+
+/// Normalizes an optional `invitation` argument (which may be a `/join#` URL, a 9-digit remote
+/// code, a 64-hex `accessSecret`, or an already-Base64 token) or falls back to `stored_invite`'s
+/// `accessSecret` so Companion Marker `0x01` receives the exact 32-byte Base64 secret token.
+pub fn resolve_invitation_proof_b64(
+    raw: Option<&str>,
+    stored_invite: Option<&ParsedHostInvite>,
+    configured_servers: &[String],
+) -> Option<String> {
+    if let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        if trimmed.contains("/join#") {
+            if let Ok(parsed) = parse_invite_link(trimmed) {
+                return decode_invite_access_secret_b64(&parsed);
+            }
+            return None;
+        }
+        if let Some(code) = piulink_tunnel::mobile_compat::normalize_remote_code(trimmed) {
+            if let Some(inv) = stored_invite {
+                if let Some(tok) = decode_invite_access_secret_b64(inv) {
+                    return Some(tok);
+                }
+            }
+            if let Ok(resolved) =
+                piulink_tunnel::mobile_compat::resolve_remote_code(configured_servers, &code)
+            {
+                if let Ok(parsed) = parse_invite_link(&resolved.invite_url) {
+                    return decode_invite_access_secret_b64(&parsed);
+                }
+            }
+            return None;
+        }
+        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let bytes: Option<Vec<u8>> = (0..32)
+                .map(|j| u8::from_str_radix(&trimmed[j * 2..j * 2 + 2], 16).ok())
+                .collect();
+            return bytes
+                .map(|b| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b));
+        }
+        return Some(trimmed.to_string());
+    }
+    stored_invite.and_then(decode_invite_access_secret_b64)
+}
+
+/// Private (`0o600`) per-host invite credential store (`host-invites.json`) so hosts imported
+/// via 9-digit remote codes or `/piulink/join#` links retain their P2P tunnel credentials across
+/// GUI & CLI operations when `localHints` private LAN IPs are unreachable across NAT.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostInviteStore {
+    #[serde(default)]
+    pub invites: std::collections::BTreeMap<String, String>,
+}
+
+impl HostInviteStore {
+    pub fn load(path: &std::path::Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &std::path::Path) -> Result<()> {
+        let raw = serde_json::to_string_pretty(self)?;
+        piulink_client_app::write_file_atomic(path, raw.as_bytes())
+    }
+
+    pub fn put(&mut self, host_uuid: &str, invite_url: &str) {
+        let key = host_uuid.trim().to_ascii_lowercase();
+        let url = invite_url.trim();
+        if !key.is_empty() && !url.is_empty() {
+            self.invites.insert(key, url.to_string());
+        }
+    }
+
+    pub fn get(&self, host_uuid: &str) -> Option<&str> {
+        let key = host_uuid.trim().to_ascii_lowercase();
+        self.invites.get(&key).map(String::as_str)
+    }
+
+    pub fn get_parsed(&self, host_uuid: &str) -> Option<ParsedHostInvite> {
+        let url = self.get(host_uuid)?;
+        parse_invite_link(url).ok()
+    }
+
+    pub fn remove(&mut self, host_uuid: &str) -> bool {
+        let key = host_uuid.trim().to_ascii_lowercase();
+        self.invites.remove(&key).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_invite_secret_fragments_in_nested_json() {
+        let secret_url = format!(
+            "https://47.93.41.226:8443/piulink/join#{}.11111111-2222-3333-4444-555555555555.{}.{}.192.168.1.30:48989",
+            "a".repeat(64),
+            "B".repeat(64),
+            "C".repeat(64),
+        );
+        let mut payload = serde_json::json!({
+            "serviceActive": true,
+            "inviteStatus": {
+                "enabled": true,
+                "link": secret_url
+            }
+        });
+        redact_invite_secrets_in_json(&mut payload);
+        assert_eq!(
+            payload["inviteStatus"]["link"].as_str().unwrap(),
+            "https://47.93.41.226:8443/piulink/join#<redacted>"
+        );
+    }
+
+    #[test]
+    fn extracts_base64_invitation_proof_from_invite_url_or_hex() {
+        let url = format!(
+            "https://47.93.41.226:8443/piulink/join#{}.11111111-2222-3333-4444-555555555555.{}.{}.10.88.77.66:48989",
+            "a".repeat(64),
+            "B".repeat(64),
+            "01".repeat(32),
+        );
+        let parsed = parse_invite_link(&url).unwrap();
+        let b64 = resolve_invitation_proof_b64(Some(&url), None, &[]).unwrap();
+        let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &b64).unwrap();
+        assert_eq!(decoded, vec![0x01u8; 32]);
+        assert_eq!(
+            resolve_invitation_proof_b64(Some("123 456 789"), Some(&parsed), &[]).as_deref(),
+            Some(b64.as_str())
+        );
     }
 }

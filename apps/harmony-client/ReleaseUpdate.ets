@@ -424,11 +424,9 @@ async function streamRangeOrFull(
     let contentEncoding = '';
     let contentRange = '';
     let contentLength = -1;
-    let writeMode: 'none' | 'range' | 'full' = 'none';
-    let streamErr: Error | undefined = undefined;
+    const transfer = new RangedDownloadState();
     let chunkWritten = 0;
     let rangeOffset = start;
-    let fullFile: fs.File | undefined = undefined;
 
     client.on('headersReceive', (hdr: Object) => {
       location = header(hdr, 'location');
@@ -439,38 +437,38 @@ async function streamRangeOrFull(
       contentLength = Number.isInteger(clParsed) && clParsed >= 0 ? clParsed : -1;
 
       if (contentEncoding && contentEncoding !== 'identity') {
-        streamErr = new Error('更新源返回了意外的内容编码 (' + contentEncoding + ')，请重试');
+        transfer.streamErr = new Error('更新源返回了意外的内容编码 (' + contentEncoding + ')，请重试');
         return;
       }
       if (location) {
-        writeMode = 'none';
+        transfer.writeMode = 'none';
         return;
       }
       if (contentRange === expectedRangeHeader) {
-        writeMode = 'range';
+        transfer.writeMode = 'range';
         return;
       }
       if (contentRange) {
-        streamErr = new Error('更新源返回的下载范围不符，请重试');
+        transfer.streamErr = new Error('更新源返回的下载范围不符，请重试');
         return;
       }
       if (contentLength > totalBytes) {
-        streamErr = new Error('更新源返回的包大小超出预期，请重试');
+        transfer.streamErr = new Error('更新源返回的包大小超出预期，请重试');
         return;
       }
       if (contentLength === totalBytes || contentLength < 0) {
-        writeMode = 'full';
+        transfer.writeMode = 'full';
       }
     });
 
     client.on('dataReceive', (chunk: ArrayBuffer) => {
-      if (streamErr || writeMode === 'none' || chunk.byteLength === 0) {
+      if (transfer.streamErr || transfer.writeMode === 'none' || chunk.byteLength === 0) {
         return;
       }
       try {
-        if (writeMode === 'range') {
+        if (transfer.writeMode === 'range') {
           if (chunkWritten + chunk.byteLength > expectedSpanLen) {
-            streamErr = new Error('更新源返回的分片大小超出预期，请重试');
+            transfer.streamErr = new Error('更新源返回的分片大小超出预期，请重试');
             return;
           }
           fs.lseek(outputFd, rangeOffset);
@@ -478,20 +476,20 @@ async function streamRangeOrFull(
           rangeOffset += chunk.byteLength;
           chunkWritten += chunk.byteLength;
           progress('正在下载 ' + mib(alreadyDownloaded + chunkWritten) + ' / ' + mib(totalNeeded) + ' MiB');
-        } else if (writeMode === 'full') {
+        } else if (transfer.writeMode === 'full') {
           if (chunkWritten + chunk.byteLength > totalBytes) {
-            streamErr = new Error('更新源返回的完整包大小超出预期，请重试');
+            transfer.streamErr = new Error('更新源返回的完整包大小超出预期，请重试');
             return;
           }
-          if (!fullFile) {
-            fullFile = fs.openSync(fullTmp, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+          if (!transfer.fullFile) {
+            transfer.fullFile = fs.openSync(fullTmp, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
           }
-          write(fullFile.fd, chunk);
+          write(transfer.fullFile.fd, chunk);
           chunkWritten += chunk.byteLength;
           progress('正在下载 ' + mib(chunkWritten) + ' / ' + mib(totalBytes) + ' MiB');
         }
       } catch (err) {
-        streamErr = err as Error;
+        transfer.streamErr = err as Error;
       }
     });
 
@@ -526,18 +524,18 @@ async function streamRangeOrFull(
         continue;
       }
 
-      if (streamErr) {
-        throw streamErr;
+      if (transfer.streamErr) {
+        throw transfer.streamErr;
       }
 
       if (statusCode === 200) {
-        const targetFile = fullFile;
-        fullFile = undefined;
+        const targetFile = transfer.fullFile;
+        transfer.fullFile = undefined;
         if (targetFile) {
           try { fs.fsyncSync(targetFile.fd); } catch { /* ignore */ }
           closeQuietly(targetFile);
         }
-        if (writeMode !== 'full' || chunkWritten !== totalBytes) {
+        if (transfer.writeMode !== 'full' || chunkWritten !== totalBytes) {
           throw new Error('更新源返回的完整包大小不符，请重试');
         }
         keepFullTmp = true;
@@ -545,7 +543,7 @@ async function streamRangeOrFull(
       }
 
       if (statusCode === 206) {
-        if (writeMode !== 'range' || chunkWritten !== expectedSpanLen) {
+        if (transfer.writeMode !== 'range' || chunkWritten !== expectedSpanLen) {
           throw new Error('更新源返回的下载范围不符，请重试');
         }
         return { fullReplaced: false, bytesWritten: chunkWritten, fullTmpPath: '' };
@@ -553,8 +551,8 @@ async function streamRangeOrFull(
 
       throw new Error('更新源返回异常状态码 (HTTP ' + statusCode + ')');
     } finally {
-      closeQuietly(fullFile);
-      fullFile = undefined;
+      closeQuietly(transfer.fullFile);
+      transfer.fullFile = undefined;
       if (!keepFullTmp && canAccess(fullTmp)) {
         try { fs.unlinkSync(fullTmp); } catch { /* ignore */ }
       }
@@ -710,4 +708,12 @@ export async function prepareRelease(r: HapRelease, cache: string, installed: st
   pending.set(key, task);
   try { return await task; }
   finally { pending.delete(key); }
+}
+
+
+// Retain callback assignments across request completion in ArkTS.
+class RangedDownloadState {
+  writeMode: 'none' | 'range' | 'full' = 'none';
+  streamErr?: Error;
+  fullFile?: fs.File;
 }

@@ -1,4 +1,4 @@
-use super::runtime::HostRuntimeState;
+use super::runtime::{start_or_reuse_web_access_session, HostRuntimeState};
 use super::shell::{
     autostart_command_line, clear_legacy_windows_autostart, launch_shell_target,
     pick_files_to_send_dialog, set_windows_autostart, supported_languages, AUTOSTART_VALUE_NAME,
@@ -10,6 +10,13 @@ use super::wire::{
 use crate::access_authority::DeviceOutcome;
 use crate::diagnostics::HostDiagnosticsService;
 use crate::file_transfer::{send_file_to_paired_peers, send_text_to_paired_peers};
+
+fn delivery_message(summary: String, failed: usize) -> String {
+    if failed == 0 {
+        return summary;
+    }
+    format!("{summary} {failed} transfer(s) failed. Check the receiver and reconnect the P2P session.")
+}
 use crate::official_links::{
     VB_CABLE_DOWNLOAD, VIGEMBUS_RELEASES, VIRTUAL_DISPLAY_DRIVER_RELEASES,
 };
@@ -58,6 +65,16 @@ impl HostRuntimeState {
             return WireReply::err("Unsupported LocalAccess protocol version.");
         }
         match req.command.as_str() {
+            "status" => {
+                let has_phys = crate::companion::has_active_physical_display();
+                let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                    Ok(g) => g,
+                    Err(reply) => return reply,
+                };
+                guard.lock_authority().reload_from_disk();
+                guard.cached_has_physical_display = has_phys;
+                WireReply::ok(guard.snapshot_state(false, false, None, false))
+            }
             "diagnostics" => {
                 let config = {
                     let guard = match lock_state_with_timeout(state, lock_timeout, stop) {
@@ -68,10 +85,12 @@ impl HostRuntimeState {
                     guard.config.clone()
                 };
                 let snapshot = HostDiagnosticsService::new(config).check();
-                let guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                let has_phys = crate::companion::has_active_physical_display();
+                let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
                     Ok(g) => g,
                     Err(reply) => return reply,
                 };
+                guard.cached_has_physical_display = has_phys;
                 let mut reply = WireReply::ok(guard.snapshot_state(false, false, None, false));
                 reply.diagnostics = Some(snapshot);
                 reply
@@ -86,11 +105,13 @@ impl HostRuntimeState {
                     guard.virtual_devices.clone()
                 };
                 let vdev = vdev_mgr.probe();
+                let has_phys = crate::companion::has_active_physical_display();
                 let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
                     Ok(g) => g,
                     Err(reply) => return reply,
                 };
                 guard.cached_vdev = vdev.clone();
+                guard.cached_has_physical_display = has_phys;
                 let mut reply = WireReply::ok(guard.snapshot_state(false, false, None, false));
                 reply.virtual_devices = Some(vdev);
                 reply
@@ -109,12 +130,14 @@ impl HostRuntimeState {
                 };
                 let mut sent_total = 0usize;
                 let mut staged_total = 0usize;
+                let mut failed = 0usize;
                 for raw in &paths {
                     let path = std::path::Path::new(raw);
                     if !path.is_file() {
                         return WireReply::err(format!("File not found: {}", path.display()));
                     }
-                    let (sent, _errs) = send_file_to_paired_peers(&ft, &root_dir, path);
+                    let (sent, errors) = send_file_to_paired_peers(&ft, &root_dir, path);
+                    failed += errors.len();
                     if sent > 0 {
                         sent_total += 1;
                     } else {
@@ -130,7 +153,7 @@ impl HostRuntimeState {
                 };
                 WireReply::ok_with_message(
                     guard.snapshot_state(false, false, None, false),
-                    format!("Sent {sent_total} file(s), staged {staged_total} file(s)."),
+                    delivery_message(format!("Sent {sent_total} file(s), staged {staged_total} file(s)."), failed),
                 )
             }
             "sendSharedText" => {
@@ -153,7 +176,7 @@ impl HostRuntimeState {
                     Err(err) => return WireReply::err(err.to_string()),
                 };
                 let file_name = format!("piulink-shared-text-{}.txt", id.simple());
-                let (sent, _errs) = send_text_to_paired_peers(&ft, &root_dir, &file_name, &text);
+                let (sent, errors) = send_text_to_paired_peers(&ft, &root_dir, &file_name, &text);
                 let msg = if sent > 0 {
                     crate::shared_text::delete_shared_text(id);
                     format!("Sent shared text ({} bytes) to {sent} peer(s).", text.len())
@@ -167,7 +190,7 @@ impl HostRuntimeState {
                     Ok(g) => g,
                     Err(reply) => return reply,
                 };
-                WireReply::ok_with_message(guard.snapshot_state(false, false, None, false), msg)
+                WireReply::ok_with_message(guard.snapshot_state(false, false, None, false), delivery_message(msg, errors.len()))
             }
             "hostAction" => {
                 let action = req.action_name.as_deref().unwrap_or_default();
@@ -189,6 +212,7 @@ impl HostRuntimeState {
                         | "installSpeaker"
                         | "enableSsh"
                         | "disableSsh"
+                        | "openWebAccess"
                 );
                 if !is_slow_action {
                     let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
@@ -230,7 +254,7 @@ impl HostRuntimeState {
                 | "repairDesktop"
                 | "recoverWindows"
         );
-        let (allow_shell, config, recovery, vdev_mgr, ssh_mgr, host_fp) = {
+        let (allow_shell, config, recovery, vdev_mgr, ssh_mgr, host_fp, web_slot, rv_servers) = {
             let guard = match lock_state_with_timeout(state, lock_timeout, stop) {
                 Ok(g) => g,
                 Err(reply) => return reply,
@@ -241,7 +265,10 @@ impl HostRuntimeState {
                     return WireReply::err(err);
                 }
             }
-            let host_fp = guard.lock_authority().host_fingerprint().to_string();
+            let (host_fp, rv_servers) = {
+                let auth = guard.lock_authority();
+                (auth.host_fingerprint().to_string(), auth.rendezvous_servers())
+            };
             (
                 guard.allow_shell_launch,
                 guard.config.clone(),
@@ -249,6 +276,8 @@ impl HostRuntimeState {
                 guard.virtual_devices.clone(),
                 guard.ssh.clone(),
                 host_fp,
+                guard.web_access_session.clone(),
+                rv_servers,
             )
         };
 
@@ -369,10 +398,12 @@ impl HostRuntimeState {
             }
             "repairDesktop" => match recovery.repair_desktop() {
                 Ok(report) if report.succeeded => {
-                    let guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                    let has_phys = crate::companion::has_active_physical_display();
+                    let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
                         Ok(g) => g,
                         Err(reply) => return reply,
                     };
+                    guard.cached_has_physical_display = has_phys;
                     WireReply::ok_with_message(
                         guard.snapshot_state(false, false, None, false),
                         report.message,
@@ -395,10 +426,12 @@ impl HostRuntimeState {
                 } else {
                     report.message
                 };
-                let guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                let has_phys = crate::companion::has_active_physical_display();
+                let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
                     Ok(g) => g,
                     Err(reply) => return reply,
                 };
+                guard.cached_has_physical_display = has_phys;
                 WireReply::ok_with_message(guard.snapshot_state(false, false, None, false), msg)
             }
             "endStream" | "disconnectStream" => {
@@ -770,6 +803,30 @@ impl HostRuntimeState {
                     ))
                 }
             }
+            "openWebAccess" => {
+                if !allow_shell {
+                    let service = super::runtime::select_web_access_service_url(&rv_servers);
+                    return WireReply::err(format!(
+                        "Opening Web Access requires an interactive shell session (service: {service})."
+                    ));
+                }
+                let ready_url = match start_or_reuse_web_access_session(&web_slot, &rv_servers) {
+                    Ok(url) => url,
+                    Err(err) => return WireReply::err(err),
+                };
+                let _ = crate::clipboard::set_clipboard_text(&ready_url);
+                if let Err(err) = launch_shell_target(&ready_url) {
+                    return WireReply::err(format!("Failed to open Web Access URL: {err}"));
+                }
+                let guard = match lock_state_with_timeout(state, lock_timeout, stop) {
+                    Ok(g) => g,
+                    Err(reply) => return reply,
+                };
+                WireReply::ok_with_message(
+                    guard.snapshot_state(false, false, None, false),
+                    format!("网页免安装访问链接已复制到剪贴板并在浏览器打开：{ready_url}"),
+                )
+            }
             _ => {
                 let mut guard = match lock_state_with_timeout(state, lock_timeout, stop) {
                     Ok(g) => g,
@@ -783,6 +840,14 @@ impl HostRuntimeState {
     fn revoke_active_sessions(&mut self, peer_fingerprint: Option<&str>) {
         if peer_fingerprint.is_none() {
             let _ = self.file_transfer.rotate_token();
+            if let Some(web) = self
+                .web_access_session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                web.close();
+            }
         }
         if self.allow_shell_launch {
             let admin_port = self.config.derived_ports().admin;
@@ -801,9 +866,13 @@ impl HostRuntimeState {
         self.lock_authority().reload_from_disk();
 
         match req.command.as_str() {
-            "status" => WireReply::ok(self.snapshot_state(false, false, None, false)),
+            "status" => {
+                self.cached_has_physical_display = crate::companion::has_active_physical_display();
+                WireReply::ok(self.snapshot_state(false, false, None, false))
+            }
             "rotateTempPassword" => {
                 self.lock_authority().rotate_temp_password();
+                self.revoke_active_sessions(None);
                 WireReply::ok(self.snapshot_state(false, false, None, false))
             }
             "setTempPassword" => {
@@ -816,8 +885,12 @@ impl HostRuntimeState {
                 else {
                     return WireReply::err("请输入新的临时密码（4-32 位）。");
                 };
-                match self.lock_authority().set_temp_password(new_pwd) {
-                    Ok(_) => WireReply::ok(self.snapshot_state(false, false, None, false)),
+                let set_res = self.lock_authority().set_temp_password(new_pwd);
+                match set_res {
+                    Ok(_) => {
+                        self.revoke_active_sessions(None);
+                        WireReply::ok(self.snapshot_state(false, false, None, false))
+                    }
                     Err(err) => WireReply::err(err.to_string()),
                 }
             }
@@ -925,6 +998,9 @@ impl HostRuntimeState {
                     Ok(out) => {
                         if matches!(req.command.as_str(), "revokeDeviceTrust" | "removeDevice") {
                             self.revoke_active_sessions(Some(fp));
+                            if self.ssh.revoke_device_keys(fp).is_err() {
+                                return WireReply::err("Device revoked. Check SSH key cleanup.");
+                            }
                         }
                         WireReply::ok(self.snapshot_state(false, true, Some(out), false))
                     }
@@ -977,16 +1053,12 @@ impl HostRuntimeState {
                 if let Err(err) = res {
                     return WireReply::err(err.to_string());
                 }
-                // Once a host password is configured, keep remote invite and P2P enabled by default.
-                {
+                // Preserve an explicit opt-out across password changes.
+                if self.preferences.public_enabled {
                     let mut auth = self.lock_authority();
                     if !auth.invite_enabled() {
                         let _ = auth.enable_invite();
                     }
-                }
-                if !self.preferences.public_enabled {
-                    self.preferences.public_enabled = true;
-                    let _ = self.config.save_preferences(&self.preferences);
                 }
                 self.sync_invite_bridge();
                 // Resetting or changing the host password must disconnect all active
@@ -1210,6 +1282,7 @@ impl HostRuntimeState {
             "virtualDevices" => {
                 let vdev = self.virtual_devices.probe();
                 self.cached_vdev = vdev.clone();
+                self.cached_has_physical_display = crate::companion::has_active_physical_display();
                 let mut reply = WireReply::ok(self.snapshot_state(false, false, None, false));
                 reply.virtual_devices = Some(vdev);
                 reply
@@ -1316,13 +1389,15 @@ impl HostRuntimeState {
                 };
                 let mut sent_total = 0usize;
                 let mut staged_total = 0usize;
+                let mut failed = 0usize;
                 for raw in paths {
                     let path = std::path::Path::new(raw);
                     if !path.is_file() {
                         return WireReply::err(format!("File not found: {}", path.display()));
                     }
-                    let (sent, _errs) =
+                    let (sent, errors) =
                         send_file_to_paired_peers(&self.file_transfer, &self.config.root_dir, path);
+                    failed += errors.len();
                     if sent > 0 {
                         sent_total += 1;
                     } else {
@@ -1334,7 +1409,7 @@ impl HostRuntimeState {
                 }
                 WireReply::ok_with_message(
                     self.snapshot_state(false, false, None, false),
-                    format!("Sent {sent_total} file(s), staged {staged_total} file(s)."),
+                    delivery_message(format!("Sent {sent_total} file(s), staged {staged_total} file(s)."), failed),
                 )
             }
             "sendSharedText" => {
@@ -1349,7 +1424,7 @@ impl HostRuntimeState {
                     Err(err) => return WireReply::err(err.to_string()),
                 };
                 let file_name = format!("piulink-shared-text-{}.txt", id.simple());
-                let (sent, _errs) = send_text_to_paired_peers(
+                let (sent, errors) = send_text_to_paired_peers(
                     &self.file_transfer,
                     &self.config.root_dir,
                     &file_name,
@@ -1359,19 +1434,20 @@ impl HostRuntimeState {
                     crate::shared_text::delete_shared_text(id);
                     WireReply::ok_with_message(
                         self.snapshot_state(false, false, None, false),
-                        format!("Sent shared text ({} bytes) to {sent} peer(s).", text.len()),
+                        delivery_message(format!("Sent shared text ({} bytes) to {sent} peer(s).", text.len()), errors.len()),
                     )
                 } else {
                     WireReply::ok_with_message(
                         self.snapshot_state(false, false, None, false),
-                        format!(
+                        delivery_message(format!(
                             "Loaded shared text ({} bytes); retained until a paired peer is available.",
                             text.len()
-                        ),
+                        ), errors.len()),
                     )
                 }
             }
             "diagnostics" => {
+                self.cached_has_physical_display = crate::companion::has_active_physical_display();
                 let snapshot = HostDiagnosticsService::new(self.config.clone()).check();
                 let mut reply = WireReply::ok(self.snapshot_state(false, false, None, false));
                 reply.diagnostics = Some(snapshot);
@@ -1466,10 +1542,14 @@ impl HostRuntimeState {
                         "Host daemon is already running.",
                     ),
                     "repairDesktop" => match self.recovery.repair_desktop() {
-                        Ok(report) if report.succeeded => WireReply::ok_with_message(
-                            self.snapshot_state(false, false, None, false),
-                            report.message,
-                        ),
+                        Ok(report) if report.succeeded => {
+                            self.cached_has_physical_display =
+                                crate::companion::has_active_physical_display();
+                            WireReply::ok_with_message(
+                                self.snapshot_state(false, false, None, false),
+                                report.message,
+                            )
+                        }
                         Ok(report) => WireReply::err(report.message),
                         Err(err) => WireReply::err(err.to_string()),
                     },
@@ -1481,6 +1561,8 @@ impl HostRuntimeState {
                         if !report.succeeded {
                             return WireReply::err(report.message);
                         }
+                        self.cached_has_physical_display =
+                            crate::companion::has_active_physical_display();
                         let msg = if self.allow_shell_launch && !report.had_pending_journal {
                             let moved = crate::display_topology::gather_windows_to_primary();
                             format!("Recovered {moved} window(s) onto the primary display.")
@@ -1892,42 +1974,31 @@ impl HostRuntimeState {
                         }
                     }
                     "openWebAccess" => {
-                        let host_ui = std::env::current_exe()
-                            .ok()
-                            .and_then(|exe| exe.parent().map(|d| d.join("PiuLink.Host.exe")))
-                            .filter(|p| p.is_file())
-                            .or_else(|| {
-                                std::env::var_os("ProgramFiles").map(|pf| {
-                                    PathBuf::from(pf)
-                                        .join("ATIPiu Labs")
-                                        .join("PiuLink Host")
-                                        .join("PiuLink.Host.exe")
-                                })
-                            })
-                            .filter(|p| p.is_file());
-                        let target = host_ui
-                            .as_ref()
-                            .map(|p| p.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "https://blog.atipiu.org/piulink/web".to_string());
-                        if self.allow_shell_launch {
-                            if let Some(exe_path) = host_ui.as_ref() {
-                                if let Err(err) = std::process::Command::new(exe_path).spawn() {
-                                    return WireReply::err(format!(
-                                        "Failed to open Web Access: {err}"
-                                    ));
-                                }
-                            } else if let Err(err) = launch_shell_target(&target) {
-                                return WireReply::err(format!("Failed to open Web Access: {err}"));
-                            }
-                            WireReply::ok_with_message(
-                                self.snapshot_state(false, false, None, false),
-                                target,
-                            )
-                        } else {
-                            WireReply::err(format!(
-                                "Opening Web Access requires an interactive shell session (target: {target})."
-                            ))
+                        let rv_servers = self.lock_authority().rendezvous_servers();
+                        if !self.allow_shell_launch {
+                            let service =
+                                super::runtime::select_web_access_service_url(&rv_servers);
+                            return WireReply::err(format!(
+                                "Opening Web Access requires an interactive shell session (service: {service})."
+                            ));
                         }
+                        let ready_url = match start_or_reuse_web_access_session(
+                            &self.web_access_session,
+                            &rv_servers,
+                        ) {
+                            Ok(url) => url,
+                            Err(err) => return WireReply::err(err),
+                        };
+                        let _ = crate::clipboard::set_clipboard_text(&ready_url);
+                        if let Err(err) = launch_shell_target(&ready_url) {
+                            return WireReply::err(format!(
+                                "Failed to open Web Access URL: {err}"
+                            ));
+                        }
+                        WireReply::ok_with_message(
+                            self.snapshot_state(false, false, None, false),
+                            format!("网页免安装访问链接已复制到剪贴板并在浏览器打开：{ready_url}"),
+                        )
                     }
                     "openSendFiles" => {
                         if self.allow_shell_launch {

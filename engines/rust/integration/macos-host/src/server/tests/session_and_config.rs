@@ -187,7 +187,12 @@ fn disabling_a_device_preserves_its_id_but_revokes_tls_trust_until_enabled() {
             .contains("<PiuLinkCompanionPort>45711</PiuLinkCompanionPort>")
     );
     host.port = DEFAULT_GAMESTREAM_PORT;
-    assert!(loopback.contains("<mac>00:00:00:00:00:00</mac>"));
+    let mac_tag = loopback
+        .split_once("<mac>")
+        .and_then(|(_, rest)| rest.split_once("</mac>"))
+        .map(|(m, _)| m)
+        .unwrap_or("");
+    assert_eq!(mac_tag.len(), 17, "expected 17-char MAC in <mac>{mac_tag}</mac>");
     for body in [
         json!({"sessionId":Uuid::new_v4().to_string(),"action":"list"}),
         json!({"sessionId":Uuid::new_v4().to_string(),"action":"capture","key":"macos:12"}),

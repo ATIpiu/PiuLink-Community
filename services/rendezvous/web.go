@@ -161,7 +161,8 @@ func (d *directory) serveWeb(w http.ResponseWriter, r *http.Request) bool {
 	}
 	host := r.URL.Path == prefix+"web/v1/host"
 	connect := r.URL.Path == prefix+"web/v1/connect"
-	if !host && !connect && r.URL.Path != prefix+"web" && r.URL.Path != prefix+"web.js" {
+	webEntry := r.URL.Path == prefix+"web"
+	if !host && !connect && !webEntry && r.URL.Path != prefix+"web.js" {
 		return false
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -169,7 +170,7 @@ func (d *directory) serveWeb(w http.ResponseWriter, r *http.Request) bool {
 	w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
-	if r.URL.RawQuery != "" {
+	if r.URL.RawQuery != "" && (!webEntry || credential.MatchString(r.URL.RawQuery)) {
 		http.NotFound(w, r)
 		return true
 	}

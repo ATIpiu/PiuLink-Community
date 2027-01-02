@@ -177,6 +177,18 @@ fn original_host(history: &History, active: &TargetMetadata) -> Result<Option<Uu
     }
 }
 
+/// A saved invitation alone does not grant permission to request logs.
+pub(crate) fn diagnostic_candidates() -> Result<Vec<(String, String, Option<String>)>, String> {
+    let profiles = Repository::local()?.load()?;
+    Ok(profiles.iter().filter_map(|profile| {
+        let history = History::load(profile).ok()?;
+        let host = original_host(&history, &profile.target_metadata().ok()?).ok()??;
+        original_pin(host).ok()?;
+        Some((profile.id()?.to_string(), profile.device().ok()?.address,
+            profile.string("lastConnectedAt").map(str::to_owned)))
+    }).collect())
+}
+
 fn original_pin(host: Uuid) -> Result<[u8; 32], String> {
     paired_host_fingerprint(&host.to_string())
 }

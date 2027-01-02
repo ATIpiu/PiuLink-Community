@@ -311,6 +311,20 @@ fn is_valid_peer_for_outbound(peer: &super::FileTransferPeer) -> bool {
         && fp.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn paired_destination(peer: &super::FileTransferPeer) -> Option<SocketAddr> {
+    if !is_valid_peer_for_outbound(peer) {
+        return None;
+    }
+    let ip = peer.address.parse::<std::net::IpAddr>().ok()?.to_canonical();
+    if ip.is_loopback() {
+        // A tunnel's remote receiver port is local to the other computer.
+        // Only use the live host-side forwarder for the same certificate.
+        let port = crate::direct_invite::reverse_file_port(&peer.certificate_fingerprint)?;
+        return Some(SocketAddr::from(([127, 0, 0, 1], port)));
+    }
+    Some(SocketAddr::new(ip, peer.port))
+}
+
 /// Attempts to deliver a file to all paired peers recorded in `FileTransferManager`.
 /// Returns `(sent_count, errors)`.
 pub fn send_file_to_paired_peers(
@@ -330,13 +344,12 @@ pub fn send_file_to_paired_peers(
     let mut sent = 0usize;
     let mut errors = Vec::new();
     for peer in peers {
-        if !is_valid_peer_for_outbound(&peer) {
-            continue;
-        }
-        let Ok(ip) = peer.address.parse::<std::net::IpAddr>() else {
+        let Some(addr) = paired_destination(&peer) else {
+            if is_valid_peer_for_outbound(&peer) {
+                errors.push("Paired receiver unavailable. Reconnect the P2P session and retry.".into());
+            }
             continue;
         };
-        let addr = SocketAddr::new(ip, peer.port);
         match FileTransferTlsClient::send_file(
             addr,
             &peer.certificate_fingerprint,
@@ -372,13 +385,12 @@ pub fn send_text_to_paired_peers(
     let mut sent = 0usize;
     let mut errors = Vec::new();
     for peer in peers {
-        if !is_valid_peer_for_outbound(&peer) {
-            continue;
-        }
-        let Ok(ip) = peer.address.parse::<std::net::IpAddr>() else {
+        let Some(addr) = paired_destination(&peer) else {
+            if is_valid_peer_for_outbound(&peer) {
+                errors.push("Paired receiver unavailable. Reconnect the P2P session and retry.".into());
+            }
             continue;
         };
-        let addr = SocketAddr::new(ip, peer.port);
         match FileTransferTlsClient::send_bytes(
             addr,
             &peer.certificate_fingerprint,
@@ -412,6 +424,13 @@ mod client_tests {
             token: "a".repeat(48),
         };
         assert!(is_valid_peer_for_outbound(&base));
+        assert_eq!(paired_destination(&base).unwrap().to_string(), "192.168.1.50:48012");
+        for addr in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let mut expired = base.clone();
+            expired.address = addr.into();
+            expired.port = 48013;
+            assert!(paired_destination(&expired).is_none());
+        }
 
         let mut bad_fp = base.clone();
         bad_fp.certificate_fingerprint = String::new();

@@ -7,8 +7,8 @@ use super::MacRuntime;
 use crate::client_companion::{
     self, active_p2p_companion_port, active_p2p_host_pin, call_companion_session_display,
     companion_transfer_download, companion_transfer_list, companion_transfer_roots,
-    companion_transfer_upload, fetch_applist_via_stream_pinned, fetch_companion_displays,
-    query_companion_display_tabs, request_companion_lease,
+    companion_transfer_upload, fetch_applist_via_stream_pinned, fetch_displays_for_peer,
+    query_companion_display_tabs, request_companion_lease_with_resolution,
     switch_companion_display_and_build_tabs, sync_companion_clipboard,
     sync_companion_display_tabs_with_session, CompanionDisplayItem, LiveStreamIpc,
     LiveStreamIpcSender,
@@ -61,7 +61,29 @@ fn parse_target_host_and_http_port(target: &str) -> (String, u16) {
     (extract_host_from_target(trimmed).to_owned(), 48989)
 }
 
-fn resolve_companion_port_for_target(target: &str) -> u16 {
+#[test]
+fn ipv6_tunnel_targets_preserve_brackets_and_distinct_ports() {
+    let target = format_host_port("::1", 48989);
+    assert_eq!(target, "[::1]:48989");
+    let (host, http_port) = parse_target_host_and_http_port(&target);
+    assert_eq!(host, "::1");
+    assert_eq!(http_port, 48989);
+    assert_eq!(format_host_port(extract_host_from_target(&target), 53002), "[::1]:53002");
+    let server = std::net::TcpListener::bind("[::1]:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let worker = std::thread::spawn(move || {
+        let (mut client, _) = server.accept().unwrap();
+        let mut byte = [0];
+        client.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [2]);
+        client.write_all(&[b'A'; 64]).unwrap();
+    });
+    let received = crate::client_companion::read_companion_fingerprint_tcp(&host, port).unwrap();
+    assert_eq!(received, "A".repeat(64));
+    worker.join().unwrap();
+}
+
+pub(super) fn resolve_companion_port_for_target(target: &str) -> u16 {
     if let Some(port) = active_p2p_companion_port(target) {
         if port > 0 {
             return port;
@@ -100,7 +122,7 @@ pub struct AccessAuthOutcome {
     pub host_fingerprint: String,
 }
 
-fn selected_raw_target(device: &DeviceEntry) -> &str {
+pub(super) fn selected_raw_target(device: &DeviceEntry) -> &str {
     device
         .preferred_route_id
         .as_deref()
@@ -115,6 +137,24 @@ fn selected_raw_target(device: &DeviceEntry) -> &str {
         })
         .unwrap_or(device.address.as_str())
         .trim()
+}
+
+fn local_main_display_pixel_size() -> Option<(u32, u32)> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayPixelsWide(display: u32) -> usize;
+        fn CGDisplayPixelsHigh(display: u32) -> usize;
+    }
+    let main_id = unsafe { CGMainDisplayID() };
+    if main_id == 0 {
+        return None;
+    }
+    let w = unsafe { CGDisplayPixelsWide(main_id) };
+    let h = unsafe { CGDisplayPixelsHigh(main_id) };
+    let w = u32::try_from(w).ok()?;
+    let h = u32::try_from(h).ok()?;
+    (w >= 320 && h >= 240).then_some((w, h))
 }
 
 fn stop_child_gracefully(child: &mut Child, wait_budget: Duration) {
@@ -146,6 +186,7 @@ fn stop_child_gracefully(child: &mut Child, wait_budget: Duration) {
 impl MacRuntime {
     fn stop_stream_processes_only(&mut self) {
         self.clipboard_cancel.store(true, Ordering::Release);
+        self.active_companion = None;
         if let Some(ref ipc) = self.live_ipc {
             let _ = ipc.send_command(&json!({ "protocolVersion": 1, "command": "stop" }));
         }
@@ -208,58 +249,25 @@ impl MacRuntime {
         let peers_json = self.send_ipc("File peers reply ", |id| format!("file-peers {id}"))?;
         let peers_val: Value = serde_json::from_str(&peers_json)
             .map_err(|e| format!("解析收件设备列表失败：{e}"))?;
-        let peer_id = peers_val
-            .get("peers")
-            .and_then(Value::as_array)
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|p| p.get("transferReady").and_then(Value::as_bool) == Some(true))
-                    .and_then(|p| p.get("id").and_then(Value::as_str))
-            })
-            .ok_or_else(|| "当前没有已就绪的收件设备（请先在手机/另一端连接本机）。".to_owned())?
-            .to_owned();
-
-        let send_path = if is_dir {
-            if !self.paths.directory_transfer_bin.exists() {
-                return Err("未找到 PiuLinkDirectoryTransfer 打包组件。".into());
-            }
-            let tmp_tar = std::env::temp_dir().join(format!("piulink-dir-{}.tar", Uuid::new_v4().simple()));
-            let out = Command::new(&self.paths.directory_transfer_bin)
-                .arg("pack")
-                .arg(src)
-                .arg(&tmp_tar)
-                .output()
-                .map_err(|e| format!("打包目录失败：{e}"))?;
-            if !out.status.success() {
-                return Err("目录打包失败，请检查权限或路径。".into());
-            }
-            tmp_tar.display().to_string()
-        } else {
-            src.display().to_string()
-        };
-
-        let body = json!({ "peerId": peer_id, "path": send_path }).to_string();
-        let _ = self.send_ipc("File send reply ", |id| format!("file-send {id} {body}"));
-        Ok(format!("已发起发送：{}", src.file_name().and_then(|n| n.to_str()).unwrap_or(path_str)))
+        let mut peers = peers_val["peers"].as_array().into_iter().flatten()
+            .filter(|peer| peer["transferReady"] == true)
+            .filter_map(|peer| peer["id"].as_str());
+        let peer_id = peers.next().ok_or_else(|| "尚无可接收文件的已连接设备。".to_owned())?;
+        if peers.next().is_some() {
+            return Err("有多台接收设备，请从文件传输页选择目标主机。".to_owned());
+        }
+        // The Host owns directory packing and the associated temporary files.
+        let body = json!({ "peerId": peer_id, "path": src, "directory": is_dir }).to_string();
+        let reply = self.send_ipc("File send reply ", |id| format!("file-send {id} {body}"))?;
+        let result: Value = serde_json::from_str(&reply).map_err(|e| e.to_string())?;
+        if result["ok"] != true {
+            return Err(result["error"].as_str().unwrap_or("文件发送失败。").to_owned());
+        }
+        Ok(format!("已发送：{}", src.file_name().and_then(|n| n.to_str()).unwrap_or(path_str)))
     }
 
     pub fn probe_companion_fingerprint(&self, host: &str, companion_port: u16) -> Result<String, String> {
-        let addr = format!("{host}:{companion_port}")
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-            .ok_or_else(|| format!("无法解析伴随端口地址 {host}:{companion_port}"))?;
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
-            .map_err(|e| format!("连接伴随端口 {companion_port} 失败：{e}"))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-        stream
-            .write_all(&[0x02])
-            .map_err(|e| format!("写入伴随握手字节失败：{e}"))?;
-        let mut buf = [0u8; 64];
-        stream
-            .read_exact(&mut buf)
-            .map_err(|e| format!("读取伴随主机指纹失败：{e}"))?;
-        Ok(String::from_utf8_lossy(&buf).to_string())
+        crate::client_companion::read_companion_fingerprint_tcp(host, companion_port)
     }
 
     pub fn check_updates_release(
@@ -269,24 +277,17 @@ impl MacRuntime {
         let Some(ref bin) = self.paths.direct_bin else {
             return Err("未找到更新组件 piulink-direct。".into());
         };
-        let channel = if cfg!(target_arch = "aarch64") {
-            "mac-arm64"
-        } else {
-            "mac-x64"
-        };
-        let out = Command::new(bin)
-            .args(["update", "check", channel, installed])
-            .output()
-            .map_err(|e| format!("执行更新检查失败：{e}"))?;
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if !out.status.success() {
-            let detail = stderr.trim();
-            if detail.is_empty() {
-                return Err(format!("检查更新失败（退出码 {}）。", out.status));
-            }
-            return Err(format!("检查更新失败：{detail}"));
-        }
+        Self::check_updates_with(bin, installed)
+    }
+
+    pub(super) fn check_updates_with(
+        bin: &Path,
+        installed: &str,
+    ) -> Result<Option<crate::state::UpdateReleaseInfo>, String> {
+        let channel = if cfg!(target_arch = "aarch64") { "mac-arm64" } else { "mac-x64" };
+        let stdout = super::paths::run_bounded_cmd(
+            bin, &["update", "check", channel, installed], Duration::from_secs(30),
+        ).map_err(|e| format!("检查更新失败：{e}"))?;
         crate::state::parse_direct_update_check_json(&stdout, installed)
     }
 
@@ -392,7 +393,7 @@ impl MacRuntime {
         let (known_pin, host_id) = resolve_device_pin_context(device, Some(&resolved_target));
         let mut cmd = Command::new(&self.paths.stream_bin);
         cmd.arg("--piulink-access-authorize")
-            .arg(format_host_port(host_only, 48011))
+            .arg(format_host_port(host_only, resolve_companion_port_for_target(&resolved_target)))
             .env("PIULINK_QT_HEADLESS", "1");
         if let Some(ref pin) = known_pin {
             cmd.arg("--host-pin")
@@ -462,6 +463,8 @@ impl MacRuntime {
         if let Some(ref mut child) = self.stream_child {
             if let Ok(Some(status)) = child.try_wait() {
                 self.stream_child = None;
+                self.clipboard_cancel.store(true, Ordering::Release);
+                self.active_companion = None;
                 if let Some(mut ipc) = self.live_ipc.take() {
                     ipc.stop();
                 }
@@ -528,7 +531,7 @@ impl MacRuntime {
         self.approval_cancel = Arc::clone(&cancel);
         let mut cmd = Command::new(&self.paths.stream_bin);
         cmd.arg("--piulink-access-authorize")
-            .arg(format_host_port(host_only, 48011))
+            .arg(format_host_port(host_only, resolve_companion_port_for_target(&resolved_target)))
             .arg("--request-approval")
             .env("PIULINK_QT_HEADLESS", "1");
         if let Some(ref pin) = known_pin {
@@ -640,24 +643,45 @@ impl MacRuntime {
 
         let host_only = extract_host_from_target(&target).to_owned();
         let companion_port = resolve_companion_port_for_target(&target);
-        let (req_w, req_h) = stream
-            .resolution
-            .split_once('x')
-            .or_else(|| stream.resolution.split_once('X'))
-            .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)))
-            .unwrap_or((1920, 1080));
         let req_fps = stream.fps.trim().parse::<u32>().unwrap_or(60);
         let req_disp = (!stream.display_id.is_empty()).then_some(stream.display_id.as_str());
-        let lease = request_companion_lease(
-            &host_only,
-            companion_port,
+        let peer = client_companion::CompanionTarget {
+            host: host_only.clone(),
+            port: companion_port,
+            pin: known_pin.clone().unwrap_or_default(),
+        };
+        let (lease, host_display_size) = request_companion_lease_with_resolution(
+            &peer,
             req_disp,
-            req_w,
-            req_h,
+            1920,
+            1080,
             req_fps,
             stream.display_scale_percent,
             stream.gather_windows,
             launch_permit,
+        );
+        let client_display_size = if stream
+            .resolution
+            .trim()
+            .eq_ignore_ascii_case("match_client")
+        {
+            local_main_display_pixel_size()
+        } else {
+            None
+        };
+        let (req_w, req_h) = crate::actions::helpers::resolve_effective_launch_resolution(
+            &stream.resolution,
+            host_display_size,
+            client_display_size,
+        );
+        let effective_resolution = format!("{req_w}x{req_h}");
+        let effective_codec = crate::actions::helpers::resolve_effective_launch_codec(
+            &stream.codec,
+            req_w,
+            req_h,
+            req_fps,
+            stream.hdr,
+            stream.yuv444,
         );
 
         let shared_ipc = Arc::clone(&self.shared);
@@ -665,7 +689,7 @@ impl MacRuntime {
             Arc::new(std::sync::Mutex::new(None));
         let ipc_sender_for_cb = Arc::clone(&ipc_sender_slot);
         let latest_select_req_id = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let host_for_ipc_cb = host_only.clone();
+        let peer_for_ipc_cb = peer.clone();
         let ipc = LiveStreamIpc::start(move |line| {
             if let Ok(val) = serde_json::from_str::<Value>(&line) {
                 let mut select_req: Option<(u32, String, Option<u64>, Option<String>)> = None;
@@ -747,12 +771,11 @@ impl MacRuntime {
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
                     if let Some(sender) = sender_opt {
-                        let host_sw = host_for_ipc_cb.clone();
+                        let peer_sw = peer_for_ipc_cb.clone();
                         let latest_req = Arc::clone(&latest_select_req_id);
                         thread::spawn(move || {
                             let result = switch_companion_display_and_build_tabs(
-                                &host_sw,
-                                companion_port,
+                                &peer_sw,
                                 session_id.as_deref(),
                                 disp_idx,
                                 &disp_id,
@@ -811,7 +834,7 @@ impl MacRuntime {
         let mut args: Vec<String> = vec![
             "stream".into(),
             "--resolution".into(),
-            stream.resolution.clone(),
+            effective_resolution,
             "--fps".into(),
             stream.fps.clone(),
             "--bitrate".into(),
@@ -819,7 +842,7 @@ impl MacRuntime {
             "--display-mode".into(),
             stream.display_mode.clone(),
             "--video-codec".into(),
-            stream.codec.clone(),
+            effective_codec,
             "--audio-config".into(),
             stream.audio_mode.clone(),
             "--keep-awake".into(),
@@ -834,6 +857,8 @@ impl MacRuntime {
             if stream.yuv444 { "--yuv444" } else { "--no-yuv444" }.into(),
             "--capture-system-keys".into(),
             stream.capture_system_keys.clone(),
+            "--cursor-scale".into(),
+            stream.cursor_scale_percent.clamp(1, 200).to_string(),
             if stream.show_perf_overlay {
                 "--performance-overlay"
             } else {
@@ -860,6 +885,7 @@ impl MacRuntime {
             .env("PIULINK_MAC_RUST_CLIENT", "1")
             .env("PIULINK_REPORT_LIVE_STREAM_MODE", "1")
             .env("PIULINK_AUTO_BITRATE", if is_fixed_bitrate { "0" } else { "1" })
+            .env("PIULINK_AUTO_BITRATE_MODE", &stream.bitrate_mode)
             .env(
                 "PIULINK_AUTO_BITRATE_HOLD_QUALITY_ON_LOSS",
                 if stream.hold_quality_on_loss { "1" } else { "0" },
@@ -926,7 +952,8 @@ impl MacRuntime {
         if !stream.display_id.is_empty() {
             cmd.env("PIULINK_DISPLAY_ID", &stream.display_id);
         }
-        if !stream.host_gamepad.is_empty() && stream.host_gamepad != "default" {
+        cmd.env_remove("PIULINK_HOST_GAMEPAD");
+        if matches!(stream.host_gamepad.as_str(), "auto" | "x360" | "ds4" | "ds5") {
             cmd.env("PIULINK_HOST_GAMEPAD", &stream.host_gamepad);
         }
         {
@@ -978,7 +1005,7 @@ impl MacRuntime {
         self.stream_child = Some(child);
         if let Some(ref live) = self.live_ipc {
             let sender = live.command_sender();
-            let host_init = host_only.clone();
+            let peer_init = peer.clone();
             let shared_init = Arc::clone(&self.shared);
             let initial_pref = (!stream.display_id.is_empty()).then(|| stream.display_id.clone());
             thread::spawn(move || {
@@ -995,8 +1022,7 @@ impl MacRuntime {
                     .live_session_id
                     .clone();
                 if let Ok(tabs) = query_companion_display_tabs(
-                    &host_init,
-                    companion_port,
+                    &peer_init,
                     sid.as_deref(),
                     initial_pref.as_deref(),
                 ) {
@@ -1010,23 +1036,26 @@ impl MacRuntime {
                 }
             });
         }
-        if stream.share_clipboard && stream.mac_clipboard {
-            let cancel = Arc::new(AtomicBool::new(false));
-            self.clipboard_cancel = Arc::clone(&cancel);
-            let clip_host = host_only;
-            let clip_session_id = lease.clone();
-            let privacy_filter = stream.clipboard_privacy_filter;
-            thread::spawn(move || {
-                sync_companion_clipboard(
-                    &clip_host,
-                    companion_port,
-                    clip_session_id.as_deref(),
-                    privacy_filter,
-                    cancel,
-                );
-            });
-        }
+        self.active_companion = Some(peer);
+        self.update_clipboard_sync(stream);
         Ok(())
+    }
+
+    pub fn update_clipboard_sync(&mut self, stream: &StreamSettingsState) {
+        self.clipboard_cancel.store(true, Ordering::Release);
+        if !stream.share_clipboard || !stream.mac_clipboard {
+            return;
+        }
+        let Some(peer) = self.active_companion.clone().filter(|peer| !peer.pin.is_empty()) else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.clipboard_cancel = Arc::clone(&cancel);
+        let session_id = self.active_session_id();
+        let privacy_filter = stream.clipboard_privacy_filter;
+        thread::spawn(move || {
+            sync_companion_clipboard(&peer, session_id.as_deref(), privacy_filter, cancel);
+        });
     }
 
     pub fn send_live_ipc_command(&self, payload: Value) -> Result<(), String> {
@@ -1073,8 +1102,8 @@ impl MacRuntime {
         &self,
         device: &DeviceEntry,
     ) -> Result<Vec<CompanionDisplayItem>, String> {
-        let host = self.resolve_companion_host(device)?;
-        fetch_companion_displays(&host, 48011)
+        let (host, port, pin) = self.paired_companion_endpoint(device)?;
+        fetch_displays_for_peer(&host, port, Some(&pin))
     }
 
     pub fn call_session_display(
@@ -1083,12 +1112,13 @@ impl MacRuntime {
         session_id_override: Option<&str>,
         action_payload: Value,
     ) -> Result<Value, String> {
-        let host = match self.active_stream_host() {
-            Some(h) => h,
-            None => {
-                let dev = device.ok_or_else(|| "当前未连接任何主机。".to_owned())?;
-                self.resolve_companion_host(dev)?
-            }
+        let peer = if let Some(active) = &self.active_companion {
+            active.clone()
+        } else {
+            let (host, port, pin) = self.paired_companion_endpoint(
+                device.ok_or_else(|| "当前未连接任何主机。".to_owned())?,
+            )?;
+            client_companion::CompanionTarget { host, port, pin }
         };
         let session_id = session_id_override
             .map(str::trim)
@@ -1106,15 +1136,14 @@ impl MacRuntime {
                 .and_then(Value::as_u64)
                 .unwrap_or_else(next_external_display_switch_req_id)
         });
-        let resp = call_companion_session_display(&host, 48011, &session_id, action_payload)?;
+        let resp = call_companion_session_display(&peer, &session_id, action_payload)?;
         if let Some(ref live) = self.live_ipc {
             if resp.get("outputs").is_some() {
                 let sender = live.command_sender();
-                let host_sync = host.clone();
                 let resp_clone = resp.clone();
                 thread::spawn(move || {
                     let tabs =
-                        sync_companion_display_tabs_with_session(&host_sync, 48011, &resp_clone);
+                        sync_companion_display_tabs_with_session(&peer, &resp_clone);
                     if !tabs.is_empty() {
                         let mut payload = json!({
                             "protocolVersion": 1,
@@ -1133,14 +1162,33 @@ impl MacRuntime {
         Ok(resp)
     }
 
+    fn paired_companion_endpoint(&self, device: &DeviceEntry) -> Result<(String, u16, String), String> {
+        let target = self.resolve_device_endpoint(device, None)?;
+        let port = resolve_companion_port_for_target(&target);
+        let (pin, _) = resolve_device_pin_context(device, Some(&target));
+        let pin = pin.ok_or_else(|| client_companion::PAIRING_GUIDANCE.to_owned())?;
+        Ok((extract_host_from_target(&target).to_owned(), port, pin))
+    }
+
+    pub fn check_system_ssh(&self, device: &DeviceEntry, target: &str) -> Result<(), String> {
+        let (pin, _) = resolve_device_pin_context(device, Some(target));
+        // Non-PiuLink SSH hosts do not advertise Companion capabilities.
+        let Some(pin) = pin else { return Ok(()) };
+        client_companion::check_system_ssh(
+            extract_host_from_target(target),
+            resolve_companion_port_for_target(target),
+            &pin,
+        )
+    }
+
     pub fn transfer_roots(&self, device: &DeviceEntry) -> Result<Value, String> {
-        let host = self.resolve_companion_host(device)?;
-        companion_transfer_roots(&host, 48011)
+        let (host, port, pin) = self.paired_companion_endpoint(device)?;
+        companion_transfer_roots(&host, port, &pin)
     }
 
     pub fn transfer_list(&self, device: &DeviceEntry, path: &str) -> Result<Value, String> {
-        let host = self.resolve_companion_host(device)?;
-        companion_transfer_list(&host, 48011, path)
+        let (host, port, pin) = self.paired_companion_endpoint(device)?;
+        companion_transfer_list(&host, port, path, &pin)
     }
 
     pub fn transfer_download(
@@ -1149,7 +1197,7 @@ impl MacRuntime {
         remote_path: &str,
         local_dest: Option<&str>,
     ) -> Result<PathBuf, String> {
-        let host = self.resolve_companion_host(device)?;
+        let (host, port, pin) = self.paired_companion_endpoint(device)?;
         let dest = match local_dest.map(str::trim).filter(|s| !s.is_empty()) {
             Some(p) => PathBuf::from(p),
             None => {
@@ -1166,7 +1214,7 @@ impl MacRuntime {
                 file_inbox_dir().join(file_name)
             }
         };
-        companion_transfer_download(&host, 48011, remote_path, &dest)
+        companion_transfer_download(&host, port, remote_path, &dest, &pin)
     }
 
     pub fn transfer_upload(
@@ -1175,8 +1223,29 @@ impl MacRuntime {
         local_path: &str,
         remote_dir: &str,
     ) -> Result<Value, String> {
-        let host = self.resolve_companion_host(device)?;
-        companion_transfer_upload(&host, 48011, Path::new(local_path), remote_dir)
+        use std::os::unix::fs::DirBuilderExt;
+        let (host, port, pin) = self.paired_companion_endpoint(device)?;
+        client_companion::check_peer_upload(&host, port, &pin)?;
+        let src = Path::new(local_path);
+        if !src.is_dir() {
+            return companion_transfer_upload(&host, port, src, remote_dir, &pin);
+        }
+        let name = src.file_name().and_then(|s| s.to_str()).ok_or("无法打包该目录。")?;
+        let folder = std::env::temp_dir().join(format!("piulink-dir-{}", Uuid::new_v4().simple()));
+        fs::DirBuilder::new().mode(0o700).create(&folder).map_err(|e| e.to_string())?;
+        let archive = folder.join(format!("{name}.tar"));
+        let result = (|| {
+            let status = Command::new(&self.paths.directory_transfer_bin)
+                .arg("pack").arg(src).arg(&archive)
+                .status().map_err(|e| format!("无法启动目录打包组件：{e}"))?;
+            if !status.success() {
+                return Err("文件夹打包失败，请检查权限和目录内容。".to_owned());
+            }
+            companion_transfer_upload(&host, port, &archive, remote_dir, &pin)
+        })();
+        let _ = fs::remove_file(archive);
+        let _ = fs::remove_dir(folder);
+        result
     }
 }
 
@@ -1236,7 +1305,7 @@ fn resolve_device_pin_context(
     (host_pin, host_id)
 }
 
-fn lookup_stream_pinned_host(host_id: Option<&str>, resolved_target: Option<&str>) -> Option<String> {
+pub(super) fn lookup_stream_pinned_host(host_id: Option<&str>, resolved_target: Option<&str>) -> Option<String> {
     let path = app_support_dir().join("pinned_hosts.json");
     let raw = fs::read_to_string(&path).ok()?;
     let map: std::collections::BTreeMap<String, String> = serde_json::from_str(&raw).ok()?;

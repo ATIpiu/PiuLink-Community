@@ -129,6 +129,13 @@ def main():
         )
         info_data["UIFileSharingEnabled"] = True
         info_data["LSSupportsOpeningDocumentsInPlace"] = True
+        info_data["CFBundleURLTypes"] = [
+            {
+                "CFBundleTypeRole": "Editor",
+                "CFBundleURLName": args.bundle_id or "labs.atipiu.piulink.ios",
+                "CFBundleURLSchemes": ["piulink"],
+            }
+        ]
         info.write_bytes(plistlib.dumps(info_data, sort_keys=False))
         zh_strings = checkout / "Limelight/zh-Hans.lproj/InfoPlist.strings"
         if zh_strings.is_file():
@@ -191,7 +198,7 @@ def main():
         # Set the iOS build number in the editable project as well as CI, derived from MARKETING_VERSION.
         project_text = "".join(lines)
         import re
-        marketing_version = "0.8.7"
+        marketing_version = "0.8.8"
         ver_parts = [int(part) for part in marketing_version.split(".")]
         build_version = str(ver_parts[0] * 10000 + ver_parts[1] * 100 + ver_parts[2])
         project_text, count = re.subn(
@@ -431,11 +438,23 @@ def main():
 @property (nonatomic, weak) UIView *rightDockView;
 @property (nonatomic, weak) UIView *bottomShortcutBar;
 @property (nonatomic, weak) UIView *customButtonsView;
+@property (nonatomic, weak) UIView *streamView;
+@property (nonatomic, weak) UIView *gameLookOverlay;
+@property (nonatomic, weak) PLGamepadLayoutOverlayView *gamepadLayoutView;
 @end
 
 @implementation PLGameLookGestureDelegate
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    UIView *stream = self.streamView;
+    if (!stream || self.gameLookOverlay.hidden || self.gamepadLayoutView.editing ||
+        ![touch.view isDescendantOfView:stream] || [touch.view isKindOfClass:UIControl.class]) return NO;
+    CGPoint point = [touch locationInView:stream];
+    if (point.x <= MAX(28, stream.safeAreaInsets.left)) return NO;
+    for (CALayer *layer in stream.layer.sublayers) {
+        if (!layer.hidden && layer.contents && ![layer.delegate isKindOfClass:UIView.class] &&
+            CGRectContainsPoint(layer.frame, point)) return NO;
+    }
     PLVirtualWasdView *wasd = self.virtualWasdView;
     if (wasd && !wasd.hidden && wasd.alpha > 0.01) {
         if ([touch.view isDescendantOfView:wasd] ||
@@ -486,6 +505,7 @@ def main():
     PLGyroMouseController *_gyroMouseController;
     UILabel *_gyroSensitivityValueLabel;
     NSUInteger _rightDockChordGen;
+    dispatch_block_t _rightDockRelease;
     UIView *_gameLookOverlay;
     UIPanGestureRecognizer *_gameLookPan;
     PLGameLookGestureDelegate *_gameLookPanDelegate;
@@ -506,7 +526,7 @@ def main():
     _gameLookOverlay = [[UIView alloc] initWithFrame:self.view.bounds];
     _gameLookOverlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _gameLookOverlay.backgroundColor = UIColor.clearColor;
-    _gameLookOverlay.multipleTouchEnabled = YES;
+    _gameLookOverlay.userInteractionEnabled = NO;
     _gameLookOverlay.exclusiveTouch = NO;
     _gameLookOverlay.hidden = YES;
     _gameLookOverlay.accessibilityLabel = @"Game Look Area";
@@ -514,7 +534,7 @@ def main():
     _gameLookPan.minimumNumberOfTouches = 1;
     _gameLookPan.maximumNumberOfTouches = 1;
     _gameLookPan.cancelsTouchesInView = YES;
-    [_gameLookOverlay addGestureRecognizer:_gameLookPan];
+    [self.view addGestureRecognizer:_gameLookPan];
     [self.view insertSubview:_gameLookOverlay belowSubview:_streamMenuHandle];
 
     _virtualWasdView = [[PLVirtualWasdView alloc] initWithFrame:self.view.bounds];
@@ -545,6 +565,8 @@ def main():
     [_rightDockView addGestureRecognizer:rightDockPan];
     [self.view addSubview:_rightDockView];
     _gyroMouseController = [[PLGyroMouseController alloc] init];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(plSceneOrientationChanged:)
+        name:@"PLSceneOrientationChanged" object:nil];
     [_rightDockView setAction:@"virtual_wasd" active:_virtualWasdView.config.visible];
     [_rightDockView setAction:@"gyro_mouse" active:([PLGyroMouseController isGyroAvailable] && [PLGyroMouseController savedEnabled])];
 
@@ -565,6 +587,10 @@ def main():
     _customButtonsView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _customButtonsView.presenter = self;
     _customButtonsView.hidden = YES;
+    _customButtonsView.onEditFinished = ^{
+        typeof(self) owner = weakDockSelf;
+        if (owner) [owner restoreStreamKeyboardFocus];
+    };
     _customButtonsView.onKeyEvent = ^(short vk, char mods, BOOL pressed) {
         PLSendKeyboardEvent((short)(0x8000 | (vk & 0xFF)), pressed ? KEY_ACTION_DOWN : KEY_ACTION_UP, mods);
     };
@@ -584,6 +610,9 @@ def main():
     _gameLookPanDelegate.rightDockView = _rightDockView;
     _gameLookPanDelegate.bottomShortcutBar = _bottomShortcutBar;
     _gameLookPanDelegate.customButtonsView = _customButtonsView;
+    _gameLookPanDelegate.streamView = _streamView;
+    _gameLookPanDelegate.gameLookOverlay = _gameLookOverlay;
+    _gameLookPanDelegate.gamepadLayoutView = _gamepadLayoutView;
     _gameLookPan.delegate = _gameLookPanDelegate;""",
                 1,
             )
@@ -645,19 +674,19 @@ def main():
             vc_text = replace_checked(
                 vc_text,
                 "[_streamView releaseAllStreamInput];",
-                "++_rightDockChordGen; [_gyroMouseController pause]; [_streamView releaseAllStreamInput]; [_virtualWasdView releaseAllKeys]; [_customButtonsView releaseAllKeys];",
+                "[self releaseRightDockChord]; [_gyroMouseController pause]; [_streamView releaseAllStreamInput]; [_virtualWasdView releaseAllKeys]; [_customButtonsView releaseAllKeys];",
                 "releaseAllStreamInput",
             )
             vc_text = replace_checked(
                 vc_text,
                 "[self->_streamView releaseAllStreamInput];",
-                "++self->_rightDockChordGen; [self->_gyroMouseController pause]; [self->_streamView releaseAllStreamInput]; [self->_virtualWasdView releaseAllKeys]; [self->_customButtonsView releaseAllKeys];",
+                "[self releaseRightDockChord]; [self->_gyroMouseController pause]; [self->_streamView releaseAllStreamInput]; [self->_virtualWasdView releaseAllKeys]; [self->_customButtonsView releaseAllKeys];",
                 "self->_streamView releaseAllStreamInput",
             )
             vc_text = replace_checked(
                 vc_text,
                 "    [_streamMan.sessionMicrophone stop];",
-                "    [_gyroMouseController stop];\n    [_streamMan.sessionMicrophone stop];",
+                "    [self releaseRightDockChord];\n    [_gyroMouseController stop];\n    [_streamMan.sessionMicrophone stop];",
                 "stop gyroMouseController on returnToMainFrame",
             )
             vc_text = replace_checked(
@@ -669,7 +698,15 @@ def main():
             helper_anchor = "- (void)openStreamMenu {"
             if helper_anchor not in vc_text:
                 raise ValueError("Missing openStreamMenu anchor for PLRightDockView")
-            dock_methods = """- (void)sendRightDockChordWithKeyCode:(short)vk modifiers:(char)mods {
+            dock_methods = """- (void)releaseRightDockChord {
+    ++_rightDockChordGen;
+    dispatch_block_t releaseKeys = _rightDockRelease;
+    _rightDockRelease = nil;
+    if (releaseKeys) releaseKeys();
+}
+
+- (void)sendRightDockChordWithKeyCode:(short)vk modifiers:(char)mods {
+    [self releaseRightDockChord];
     const struct { char mask; short vk; } modTable[4] = {
         { MODIFIER_CTRL,  0xA2 },
         { MODIFIER_SHIFT, 0xA0 },
@@ -685,11 +722,7 @@ def main():
         }
     }
     PLSendKeyboardEvent(keyWithPrefix, KEY_ACTION_DOWN, mods);
-    NSUInteger gen = ++_rightDockChordGen;
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        StreamFrameViewController *owner = weakSelf;
-        if (!owner || owner->_rightDockChordGen != gen) return;
+    _rightDockRelease = ^{
         PLSendKeyboardEvent(keyWithPrefix, KEY_ACTION_UP, mods);
         char remainingMods = mods;
         const struct { char mask; short vk; } releaseTable[4] = {
@@ -704,7 +737,17 @@ def main():
                 PLSendKeyboardEvent((short)(0x8000 | releaseTable[i].vk), KEY_ACTION_UP, remainingMods);
             }
         }
+    };
+    NSUInteger gen = _rightDockChordGen;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        StreamFrameViewController *owner = weakSelf;
+        if (owner && owner->_rightDockChordGen == gen) [owner releaseRightDockChord];
     });
+}
+
+- (void)plSceneOrientationChanged:(NSNotification *)notification {
+    if (notification.object == self.viewIfLoaded.window.windowScene) [self updateGyroMouseOrientation];
 }
 
 - (void)updateGyroMouseOrientation {
@@ -781,7 +824,7 @@ def main():
 }
 
 - (void)handleGameLookPan:(UIPanGestureRecognizer *)pan {
-    if (!_gameLookActive) return;
+    if (!_gameLookActive || _gameLookOverlay.hidden || _streamMenuOpen) return;
     if (pan.state == UIGestureRecognizerStateBegan) {
         _gameLookAccumX = 0;
         _gameLookAccumY = 0;
@@ -817,7 +860,7 @@ def main():
     }
     BOOL nextVisible = !_virtualWasdView.config.visible;
     _virtualWasdView.config.visible = nextVisible;
-    [_virtualWasdView.config save];
+    [_virtualWasdView.config saveForLandscape:CGRectGetWidth(_virtualWasdView.bounds) >= CGRectGetHeight(_virtualWasdView.bounds)];
     if (!nextVisible) {
         [_virtualWasdView releaseAllKeys];
     }
@@ -942,7 +985,7 @@ def main():
 - (CGFloat)clampedVerticalOffset:(CGFloat)offset forEdgeView:(UIView *)view {
     CGFloat safeH = CGRectGetHeight(self.view.safeAreaLayoutGuide.layoutFrame);
     CGFloat viewH = CGRectGetHeight(view.bounds);
-    CGFloat maxOffset = MAX(40.0, (safeH - viewH) * 0.5 - 8.0);
+    CGFloat maxOffset = MAX(0.0, (safeH - viewH) * 0.5 - 8.0);
     return MAX(-maxOffset, MIN(maxOffset, offset));
 }
 
@@ -1093,16 +1136,64 @@ def main():
     [self applyStreamOrientationPreference];
 }
 
+- (void)prepareStreamPanel {
+    [self releaseRightDockChord];
+    [_streamView releaseAllStreamInput];
+    [_virtualWasdView releaseAllKeys];
+    [_customButtonsView releaseAllKeys];
+    [_gyroMouseController pause];
+}
+
+- (void)restoreAfterStreamPanel {
+    PLStreamPanelNavigationController *panel = (id)self.presentedViewController;
+    if (![panel isKindOfClass:PLStreamPanelNavigationController.class]) {
+        [self restoreStreamKeyboardFocus];
+        [self syncGyroMouseState];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    panel.onPanelDismissed = ^{
+        typeof(self) owner = weakSelf;
+        if (!owner || owner->_stopped || !owner.viewIfLoaded.window || owner.presentedViewController) return;
+        [owner restoreStreamKeyboardFocus];
+        [owner syncGyroMouseState];
+    };
+}
+
+- (void)toggleCustomButtonsFromMenu {
+    _customButtonsView.buttonsVisible = !_customButtonsView.buttonsVisible;
+    [self closeStreamMenu];
+    _customButtonsView.hidden = !_customButtonsView.buttonsVisible;
+    if (_customButtonsView.buttonsVisible && !_customButtonsView.hasActiveOverlayContent) {
+        [_customButtonsView setEditing:YES animated:YES];
+    }
+}
+
+- (void)editCustomButtonsFromMenu {
+    [self closeStreamMenu];
+    [_gamepadLayoutView setEditing:NO animated:NO];
+    _customButtonsView.hidden = NO;
+    [_customButtonsView setEditing:YES animated:YES];
+}
+
+- (void)editGamepadFromMenu {
+    [self closeStreamMenu];
+    if (_customButtonsView.editing) [_customButtonsView setEditing:NO animated:NO];
+    [_gamepadLayoutView setEditing:YES animated:YES];
+}
+
 - (void)openStreamGestureGuide {
     if (_streamMenuOpen) [self closeStreamMenu];
-    [_streamView releaseAllStreamInput];
+    [self prepareStreamPanel];
     [PLStreamGesturesGuideViewController presentFrom:self absoluteTouch:[_streamView isUsingAbsoluteStreamTouch]];
+    [self restoreAfterStreamPanel];
 }
 
 - (void)openStreamFileTransfer {
     if (_streamMenuOpen) [self closeStreamMenu];
-    [_streamView releaseAllStreamInput];
+    [self prepareStreamPanel];
     [PLStreamFileTransferViewController presentFrom:self streamConfig:self.streamConfig];
+    [self restoreAfterStreamPanel];
 }
 
 - (UIView *)windowsDisplayTopologyControl {
@@ -1134,6 +1225,7 @@ def main():
     PLWindowsSuperScreenState *state = _windowsSuperScreen;
     if (!session || !state || !_streamMenuReady || !_streamMenuOpen || _liveMacReadPending || _liveMacSwitchPending) return;
     NSInteger target = sender.selectedSegmentIndex;
+    NSDictionary *saved = target == 0 ? [self savedWindowsPhysicalMode] : nil;
     _liveMacSwitchPending = YES;
     [self updateStreamMenuPage];
     __weak typeof(self) weakSelf = self;
@@ -1153,22 +1245,42 @@ def main():
             }
         }
         PLWindowsSuperScreenState *current = confirmed ?: [session windowsSuperScreen:NULL];
+        if (confirmed && saved && !current.isEnabled && !current.virtualExtensionActive)
+            current = PLRestoreWindowsPhysicalMode(session, current, saved);
         dispatch_async(dispatch_get_main_queue(), ^{
             StreamFrameViewController *owner = weakSelf;
             if (!owner) return;
             owner->_liveMacSwitchPending = NO;
             if (!owner->_streamMenuReady || session != owner->_streamMan.liveMacDisplays) return;
-            owner->_windowsSuperScreen = current;
+            if (current) owner->_windowsSuperScreen = current;
+            if (current.width > 0 && current.height > 0) {
+                owner.streamConfig.width = (int)current.width;
+                owner.streamConfig.height = (int)current.height;
+                if (current.frameRate > 0) {
+                    owner.streamConfig.frameRate = (int)current.frameRate;
+                    PLUpdateRustFrameRate((int)current.frameRate);
+                    [owner->_streamMan.pictureInPictureRenderer updateFrameRate:(int)current.frameRate];
+                }
+                owner->_draftVideoMode = (PLStreamMode){owner.streamConfig.width, owner.streamConfig.height, owner.streamConfig.frameRate};
+            }
             if (confirmed) PLRequestIdrFrame();
             if (owner->_streamMenuOpen && owner->_streamMenuTab == 0) [owner updateStreamMenuPage];
+            if (!confirmed && owner->_streamMenuOpen && !owner.presentedViewController && owner.viewIfLoaded.window) {
+                UIAlertController *alert = [UIAlertController alertControllerWithTitle:
+                    PLClientText(@"Could not confirm the display switch", @"无法确认屏幕已切换")
+                    message:PLClientText(@"Check the current display before trying again.", @"请核对当前主机屏幕后再重试。")
+                    preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction actionWithTitle:PLClientText(@"OK", @"确定")
+                    style:UIAlertActionStyleCancel handler:nil]];
+                [owner presentViewController:alert animated:YES completion:nil];
+            }
         });
     });
 }
 
 - (void)openRightDockEditor {
     if (_streamMenuOpen) [self closeStreamMenu];
-    [_streamView releaseAllStreamInput];
-    [_virtualWasdView releaseAllKeys];
+    [self prepareStreamPanel];
     PLRightDockEditorViewController *editor = [[PLRightDockEditorViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     __weak typeof(self) weakSelf = self;
     editor.onSaved = ^{
@@ -1182,8 +1294,9 @@ def main():
         [strongSelf->_rightDockView setAction:@"edit_wasd" active:strongSelf->_virtualWasdView.editing];
         [strongSelf wakeStreamHandleAndScheduleDim];
     };
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:editor];
+    UINavigationController *nav = [[PLStreamPanelNavigationController alloc] initWithRootViewController:editor];
     [self presentViewController:nav animated:YES completion:nil];
+    [self restoreAfterStreamPanel];
 }
 
 """
@@ -1233,7 +1346,7 @@ def main():
                 "    [alert addAction:[UIAlertAction actionWithTitle:PLClientText(@\"Disconnect\", @\"退出串流\") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {\n"
                 "        StreamFrameViewController *owner = weakSelf;\n"
                 "        if (!owner) return;\n"
-                "        ++owner->_rightDockChordGen;\n"
+                "        [owner releaseRightDockChord];\n"
                 "        [owner->_gyroMouseController stop];\n"
                 "        [owner->_streamView releaseAllStreamInput];\n"
                 "        [owner->_virtualWasdView releaseAllKeys];\n"
@@ -1295,6 +1408,9 @@ def main():
                 "            UIButton *dockEditorBtn = [self streamMenuButton:PLClientText(@\"Right Dock Buttons\", @\"右侧按钮自定义\") symbol:@\"slider.horizontal.3\" action:@selector(openRightDockEditor)];\n"
                 "            dockEditorBtn.accessibilityIdentifier = @\"piulink.stream.right-dock-editor\";\n"
                 "            [rightCol addArrangedSubview:dockEditorBtn];\n"
+                "            [rightCol addArrangedSubview:[self streamMenuButton:PLClientText(@\"Show/Hide Custom Keys\", @\"显示或隐藏屏幕按键\") symbol:@\"keyboard\" action:@selector(toggleCustomButtonsFromMenu)]];\n"
+                "            [rightCol addArrangedSubview:[self streamMenuButton:PLClientText(@\"Edit Keys & Camera\", @\"编辑按键与视角区\") symbol:@\"square.and.pencil\" action:@selector(editCustomButtonsFromMenu)]];\n"
+                "            [rightCol addArrangedSubview:[self streamMenuButton:PLClientText(@\"Edit Gamepad\", @\"编辑手柄布局\") symbol:@\"gamecontroller\" action:@selector(editGamepadFromMenu)]];\n"
                 "            if ([PLGyroMouseController isGyroAvailable]) {\n"
                 "                BOOL gyroOn = [PLGyroMouseController savedEnabled];\n"
                 "                UISwitch *gyroSwitch = [UISwitch new];\n"
@@ -1609,6 +1725,9 @@ def main():
                 1,
             )
             stream_vc.write_bytes(kb_vc_text.encode("utf-8"))
+        apply_patch("stream-input-chords")
+        apply_post_patch_fixes(checkout)
+        apply_relay_port_mappings(checkout)
         if not args.sources_only:
             if sys.platform != "darwin":
                 parser.error("Building the iOS transport requires Xcode. Use --sources-only to inspect the sources.")
@@ -1619,6 +1738,1328 @@ def main():
         shutil.copyfile(sources / "PiuLink.png", checkout / "Limelight/Images.xcassets/AppIcon.appiconset/PiuLink.png")
         shutil.move(str(checkout), str(dest))
     print(dest / "Moonlight.xcodeproj")
+
+
+def _replace_exact(text: str, old: str, new: str, label: str) -> str:
+    hits = text.count(old)
+    if hits != 1:
+        raise ValueError(f"Expected 1 occurrence for {label}, found {hits}")
+    return text.replace(old, new, 1)
+
+
+def apply_relay_port_mappings(checkout: Path) -> None:
+    # P2P iOS sessions use the native compatibility player. The advertised server
+    # ports belong to the far end. Resolve each transport separately on this side.
+    network = checkout / "Limelight/Network"
+    bridge = '#if !TARGET_OS_TV\n#import "../PLMobileBridge.h"\n#endif\n'
+    for name in ("HttpManager.m", "ServerInfoResponse.m"):
+        path = network / name
+        text = path.read_text(encoding="utf-8")
+        text = _replace_exact(text, '#import "ServerInfoResponse.h"',
+                              '#import "ServerInfoResponse.h"\n' + bridge, "relay bridge import")
+        if name == "HttpManager.m":
+            text = _replace_exact(text, "    if (httpsPort) {",
+                """#if !TARGET_OS_TV
+    uint16_t localHTTPS = PLTunnelHTTPSPort(address, port, httpsPort);
+    if (httpsPort && !localHTTPS) {
+        _baseHTTPURL = nil;
+        return self;
+    }
+    httpsPort = localHTTPS;
+#endif
+    if (httpsPort) {""", "select mapped TLS listener")
+        else:
+            marker = "    // We might get an IPv4 loopback address if we're using GS IPv6 Forwarder"
+            text = _replace_exact(text, marker, """#if !TARGET_OS_TV
+    if (host.activeAddress.length) {
+        host.httpsPort = PLTunnelHTTPSPort([Utils addressPortStringToAddress:host.activeAddress],
+            [Utils addressPortStringToPort:host.activeAddress], host.httpsPort);
+    }
+#endif
+""" + marker, "keep learned HTTPS port bound to the same relay")
+        path.write_text(text, encoding="utf-8")
+
+    for name in ("Network/DiscoveryManager.m", "Network/DiscoveryWorker.m",
+                 "ViewControllers/MainFrameViewController.m", "Utility/Utils.m"):
+        path = checkout / "Limelight" / name
+        text = path.read_text(encoding="utf-8")
+        for variable in ("activeHostOnly", "networkAddress", "incomingAddress", "address", "host"):
+            text = text.replace(f'[{variable} isEqualToString:@"127.0.0.1"]',
+                                f'PLTunnelLoopback({variable})')
+        if name == "Network/DiscoveryWorker.m":
+            marker = "    // Remove duplicate addresses from the list."
+            text = _replace_exact(text, marker, """#if !TARGET_OS_TV
+    // Reject a saved relay listener from a previous generation, even if it was
+    // persisted in a second field such as address, localAddress, or Bonjour.
+    for (NSString *candidate in [array copy]) {
+        if (![candidate isEqualToString:tunnel] &&
+            PLTunnelLoopback([Utils addressPortStringToAddress:candidate]) &&
+            [PiuLinkInvite savedLink:_host.uuid].length) {
+            [array removeObject:candidate];
+        }
+    }
+#endif
+""" + marker, "discard stale relay endpoints from saved invites")
+        if "PLTunnelLoopback(" in text:
+            text = """#import <TargetConditionals.h>
+#if TARGET_OS_TV
+#define PLTunnelLoopback(addr) [(addr) isEqualToString:@"127.0.0.1"]
+#else
+#import "../PLMobileBridge.h"
+#endif
+""" + text
+        path.write_text(text, encoding="utf-8")
+
+    native = checkout / "moonlight-common/moonlight-common-c/src"
+    connection = native / "Connection.c"
+    text = connection.read_text(encoding="utf-8")
+    text = _replace_exact(text, "uint16_t RtspPortNumber;", """#include <TargetConditionals.h>
+#if TARGET_OS_IOS && !TARGET_OS_TV
+extern int PLTunnelMediaPorts(const char *, uint16_t *, uint16_t *, uint16_t *, uint16_t *);
+uint16_t PLRelayAudio, PLRelayVideo, PLRelayControl;
+#endif
+uint16_t RtspPortNumber;""", "relay media snapshot")
+    text = _replace_exact(text, "    // Validate the audio configuration", """#if TARGET_OS_IOS && !TARGET_OS_TV
+    PLRelayAudio = PLRelayVideo = PLRelayControl = 0;
+    if (PLTunnelMediaPorts(serverInfo->address, &RtspPortNumber, &PLRelayAudio,
+                           &PLRelayVideo, &PLRelayControl) < 0) {
+        Limelog("Relay media bindings unavailable\\n");
+        err = -1;
+        goto Cleanup;
+    }
+#endif
+    // Validate the audio configuration""", "bind RTSP to local listener")
+    connection.write_text(text, encoding="utf-8")
+    rtsp = native / "RtspConnection.c"
+    text = "#include <TargetConditionals.h>\n" + rtsp.read_text(encoding="utf-8")
+    for channel in ("Audio", "Video", "Control"):
+        marker = f'            Limelog("{channel} port: %u\\n", {channel}PortNumber);\n        }}'
+        text = _replace_exact(text, marker, marker + f"""
+#if TARGET_OS_IOS && !TARGET_OS_TV
+        extern uint16_t PLRelay{channel};
+        if (PLRelay{channel}) {channel}PortNumber = PLRelay{channel};
+#endif""", "apply relay " + channel)
+    rtsp.write_text(text, encoding="utf-8")
+
+
+def apply_post_patch_fixes(checkout: Path) -> None:
+    stream_manager = checkout / "Limelight/Stream/StreamManager.m"
+    manager = _replace_exact(
+        stream_manager.read_text(encoding="utf-8"),
+        "PLRequestedGamepad(_config.serverCert, self.availableGamepads)",
+        "PLRequestedGamepadForHost(_config.serverCert, self.availableGamepads, _config.hostUUID)",
+        "per-host gamepad selection",
+    )
+    manager = _replace_exact(
+        manager,
+        "port:_config.companionPort certificate:_config.serverCert lease:_config.preparedRequest];",
+        "port:_config.companionPort certificate:_config.serverCert lease:_config.preparedRequest];\n"
+        "        self.sessionMicrophone.hostUUID = _config.hostUUID;",
+        "scope microphone backend to this session",
+    )
+    stream_manager.write_text(manager, encoding="utf-8")
+    connection = checkout / "Limelight/Stream/Connection.m"
+    con = _replace_exact(
+        connection.read_text(encoding="utf-8"),
+        "    STREAM_CONFIGURATION _streamConfig;",
+        "    STREAM_CONFIGURATION _streamConfig;\n    NSDictionary *_hostStreamPrefs;",
+        "retain session stream preferences",
+    )
+    con = _replace_exact(
+        con,
+        '    if ([plConnHostPrefs[@"colorRange"] isKindOfClass:NSString.class]) {',
+        '    _hostStreamPrefs = plConnHostPrefs;\n    if ([plConnHostPrefs[@"colorRange"] isKindOfClass:NSString.class]) {',
+        "snapshot host stream preferences",
+    )
+    con = _replace_exact(
+        con,
+        "        PLStartRustSession(&_serverInfo, &_streamConfig, &_clCallbacks, &_drCallbacks,\n"
+        "            initSharedRustPcm, playSharedRustPcm, ArCleanup);\n"
+        "        [initLock unlock];",
+        "        BOOL notifyFailure = NO;\n"
+        "        int status = PLStartRustSession(&_serverInfo, &_streamConfig, &_clCallbacks, &_drCallbacks,\n"
+        "            initSharedRustPcm, playSharedRustPcm, ArCleanup, _hostStreamPrefs, &notifyFailure);\n"
+        "        [initLock unlock];\n"
+        "        if (notifyFailure && !atomic_load(&_terminating) &&\n"
+        "            atomic_load(&activeConnection) == (uintptr_t)(__bridge void *)self) {\n"
+        "            [_sessionCallbacks connectionTerminated:status];\n"
+        "        }",
+        "suppress duplicate and cancelled connection errors outside initLock",
+    )
+    # SDL output, the Opus decoder and interruption callbacks share an audio generation.
+    # Keep delayed route changes from reopening an output after the next connection starts.
+    con = _replace_exact(
+        con, "static id audioInterruptionObserver = nil;",
+        """static id audioInterruptionObserver = nil;
+static id audioRouteObserver = nil;
+static id audioResetObserver = nil;
+static uint64_t audioEpoch;
+static uint64_t pendingAudioRecovery;
+static BOOL audioInterrupted;
+static BOOL audioSubsystemActive;
+static SDL_AudioSpec audioSpec;
+
+static void PLRecoverAudio(uint64_t generation) {
+    @synchronized ([Connection class]) {
+        if (generation != audioEpoch || !audioSubsystemActive || audioInterrupted) return;
+        uint64_t request = ++pendingAudioRecovery;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 180 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            @synchronized ([Connection class]) {
+                if (request != pendingAudioRecovery || generation != audioEpoch ||
+                    !audioSubsystemActive || audioInterrupted) return;
+                if (![[AVAudioSession sharedInstance] setActive:YES error:nil]) return;
+                if (audioDevice) SDL_CloseAudioDevice(audioDevice);
+                SDL_AudioSpec have;
+                audioDevice = SDL_OpenAudioDevice(NULL, 0, &audioSpec, &have, 0);
+                if (audioDevice) SDL_PauseAudioDevice(audioDevice, 0);
+                else Log(LOG_W, @"Unable to restore playback: %s", SDL_GetError());
+            }
+        });
+    }
+}""",
+        "audio recovery state",
+    )
+    con = _replace_exact(
+        con, "    SDL_zero(want);",
+        "    audioSubsystemActive = YES;\n    SDL_zero(want);",
+        "track SDL audio ownership",
+    )
+    con = _replace_exact(
+        con, "    audioDevice = openedDevice;",
+        "    audioSpec = want;\n    audioDevice = openedDevice;",
+        "remember negotiated output format",
+    )
+    observer_start = con.index("    if (!audioInterruptionObserver) {")
+    observer_end = con.index("\n}\n\nint ArInit(", observer_start)
+    con = con[:observer_start] + """    if (!audioInterruptionObserver) {
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        uint64_t generation = ++audioEpoch;
+        audioInterrupted = NO;
+        audioInterruptionObserver = [center addObserverForName:AVAudioSessionInterruptionNotification
+            object:nil queue:nil usingBlock:^(NSNotification *note) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    @synchronized ([Connection class]) {
+                        if (generation != audioEpoch) return;
+                        audioInterrupted = [note.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue]
+                            == AVAudioSessionInterruptionTypeBegan;
+                        if (!audioInterrupted) PLRecoverAudio(generation);
+                    }
+                });
+            }];
+        audioRouteObserver = [center addObserverForName:AVAudioSessionRouteChangeNotification
+            object:nil queue:nil usingBlock:^(NSNotification *note) {
+                NSUInteger reason = [note.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue];
+                if (reason == AVAudioSessionRouteChangeReasonNewDeviceAvailable ||
+                    reason == AVAudioSessionRouteChangeReasonOldDeviceUnavailable ||
+                    reason == AVAudioSessionRouteChangeReasonOverride ||
+                    reason == AVAudioSessionRouteChangeReasonWakeFromSleep) {
+                    dispatch_async(dispatch_get_main_queue(), ^{ PLRecoverAudio(generation); });
+                }
+            }];
+        audioResetObserver = [center addObserverForName:AVAudioSessionMediaServicesWereResetNotification
+            object:nil queue:nil usingBlock:^(NSNotification *note) {
+                dispatch_async(dispatch_get_main_queue(), ^{ PLRecoverAudio(generation); });
+            }];
+    }""" + con[observer_end:]
+    con = _replace_exact(
+        con, "    if (audioInterruptionObserver != nil) {",
+        """    ++audioEpoch;
+    ++pendingAudioRecovery;
+    if (audioRouteObserver) [NSNotificationCenter.defaultCenter removeObserver:audioRouteObserver];
+    if (audioResetObserver) [NSNotificationCenter.defaultCenter removeObserver:audioResetObserver];
+    audioRouteObserver = audioResetObserver = nil;
+    if (audioInterruptionObserver != nil) {""", "invalidate audio callbacks before close",
+    )
+    con = _replace_exact(
+        con, "    SDL_QuitSubSystem(SDL_INIT_AUDIO);",
+        "    if (audioSubsystemActive) SDL_QuitSubSystem(SDL_INIT_AUDIO);\n    audioSubsystemActive = NO;",
+        "balance SDL subsystem teardown",
+    )
+    con = _replace_exact(
+        con, "    int decodeLen;",
+        "    if (!audioDevice || !opusDecoder || !audioBuffer) return;\n    int decodeLen;",
+        "ignore late decoder packets",
+    )
+    for signature in ("int ArInit(", "void ArCleanup(void)\n{", "static int initSharedRustPcm(",
+                      "static void playSharedRustPcm(", "void ArDecodeAndPlaySample("):
+        start = con.index("{", con.index(signature)) + 1
+        end = con.index("\n}", start)
+        body = "\n".join(("    " + line if line else "") for line in con[start:end].split("\n"))
+        con = con[:start] + "\n    @synchronized ([Connection class]) {" + body + "\n    }" + con[end:]
+    connection.write_text(con, encoding="utf-8")
+    # 1. AppDelegate.m: forward piulink:// openURLContexts & cold-start URLContexts
+    app_delegate_file = checkout / "Limelight/AppDelegate.m"
+    ad_text = app_delegate_file.read_text(encoding="utf-8")
+    ad_text = _replace_exact(
+        ad_text, "@implementation PLSceneDelegate",
+        "@implementation PLSceneDelegate\n"
+        "- (void)windowScene:(UIWindowScene *)windowScene didUpdateCoordinateSpace:(id<UICoordinateSpace>)previousCoordinateSpace\n"
+        " interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation traitCollection:(UITraitCollection *)previousTraitCollection {\n"
+        "    [NSNotificationCenter.defaultCenter postNotificationName:@\"PLSceneOrientationChanged\" object:windowScene];\n"
+        "}\n",
+        "notify gyro of 180 degree orientation changes",
+    )
+    ad_text = _replace_exact(
+        ad_text,
+        "- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)connectionOptions {\n"
+        "    self.window.overrideUserInterfaceStyle = PLPreferredInterfaceStyle();\n"
+        "}",
+        "- (void)plForwardOpenURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {\n"
+        "    for (UIOpenURLContext *ctx in URLContexts) {\n"
+        "        NSString *raw = ctx.URL.absoluteString;\n"
+        "        if (!raw.length || raw.length > 2048) continue;\n"
+        "        [NSUserDefaults.standardUserDefaults setObject:raw forKey:@\"PiuLink.PendingOpenURL\"];\n"
+        "        [NSNotificationCenter.defaultCenter postNotificationName:@\"PLOpenDeepLinkNotification\"\n"
+        "                                                          object:self\n"
+        "                                                        userInfo:@{@\"url\": raw}];\n"
+        "        break;\n"
+        "    }\n"
+        "}\n\n"
+        "- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)connectionOptions {\n"
+        "    self.window.overrideUserInterfaceStyle = PLPreferredInterfaceStyle();\n"
+        "    if (connectionOptions.URLContexts.count > 0) {\n"
+        "        [self plForwardOpenURLContexts:connectionOptions.URLContexts];\n"
+        "    }\n"
+        "}\n\n"
+        "- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {\n"
+        "    [self plForwardOpenURLContexts:URLContexts];\n"
+        "}",
+        "AppDelegate PLSceneDelegate openURLContexts",
+    )
+    app_delegate_file.write_text(ad_text, encoding="utf-8")
+
+    # 2. MainFrameViewController.m: preserve temporary-password permit across in-stream video-mode reconnect
+    #    and consume incoming piulink:// deep links on home appearance.
+    main_vc_file = checkout / "Limelight/ViewControllers/MainFrameViewController.m"
+    mv_text = main_vc_file.read_text(encoding="utf-8")
+    mv_text = _replace_exact(
+        mv_text,
+        "            view.contentInset = UIEdgeInsetsMake(0, 20, 0, 20);\n        }",
+        "            view.contentInset = UIEdgeInsetsMake(0, 20, 0, 20);\n"
+        "        } else if (UIEdgeInsetsEqualToEdgeInsets(view.contentInset, UIEdgeInsetsMake(0, 20, 0, 20))) {\n"
+        "            view.contentInset = UIEdgeInsetsZero;\n        }",
+        "restore iPhone portrait library insets",
+    )
+    mv_text = _replace_exact(
+        mv_text,
+        "                Log(LOG_I, @\"Reconnecting with requested stream mode %d × %d at %d FPS\",\n"
+        "                    main->_streamConfig.width, main->_streamConfig.height, main->_streamConfig.frameRate);\n"
+        "                [main openPreparedStream];",
+        "                Log(LOG_I, @\"Reconnecting with requested stream mode %d × %d at %d FPS\",\n"
+        "                    main->_streamConfig.width, main->_streamConfig.height, main->_streamConfig.frameRate);\n"
+        "                [PLDeviceAccess activateSessionReconnectForHostID:host.uuid];\n"
+        "                [main openPreparedStream];",
+        "MainFrameViewController applyVideoMode session reconnect password",
+    )
+    mv_text = _replace_exact(
+        mv_text,
+        "    if (_plRestartStream) {\n"
+        "        void (^restart)(void) = _plRestartStream;\n"
+        "        _plRestartStream = nil;\n"
+        "        dispatch_async(dispatch_get_main_queue(), restart);\n"
+        "    }",
+        "    [NSNotificationCenter.defaultCenter removeObserver:self name:@\"PLOpenDeepLinkNotification\" object:nil];\n"
+        "    [NSNotificationCenter.defaultCenter addObserver:self\n"
+        "                                           selector:@selector(plHandleOpenDeepLinkNotification:)\n"
+        "                                               name:@\"PLOpenDeepLinkNotification\"\n"
+        "                                             object:nil];\n"
+        "    if (_plRestartStream) {\n"
+        "        void (^restart)(void) = _plRestartStream;\n"
+        "        _plRestartStream = nil;\n"
+        "        dispatch_async(dispatch_get_main_queue(), restart);\n"
+        "    } else {\n"
+        "        [PLDeviceAccess clearSessionReconnectPasswordForHostID:nil];\n"
+        "        [self plConsumePendingOpenURLIfNeeded];\n"
+        "    }",
+        "MainFrameViewController viewDidAppear session cleanup & deep link",
+    )
+    mv_text = _replace_exact(
+        mv_text, '    NSDictionary *requested = PLVideoMode(width, height, frameRate);',
+        '    BOOL restoredHostMode = NO;\n    NSDictionary *requested = PLVideoMode(width, height, frameRate);',
+        "track restored per-host video modes",
+    )
+    mv_text = _replace_exact(
+        mv_text, '            width = [mode[@"width"] intValue];',
+        '            restoredHostMode = YES;\n            width = [mode[@"width"] intValue];',
+        "mark a validated mode only when the defaults still match",
+    )
+    mv_text = _replace_exact(
+        mv_text, 'if (autoRes && !_streamConfig.videoModeDefaultsAtReconnect)',
+        'if (autoRes && !restoredHostMode && !_streamConfig.videoModeDefaultsAtReconnect)',
+        "honour a confirmed per-host resolution before automatic sizing",
+    )
+    main_vc_file.write_text(mv_text, encoding="utf-8")
+
+    # 3. SettingsViewController.m: preserve Matte Web custom bitrate, 120FPS, 5.1/7.1 audioConfig,
+    #    untouched codec/HDR on unsupported screens, sync onscreenControls, align auto-bitrate segment
+    #    order (0=Fixed, 1=Smooth, 2=Balanced, 3=Quality), prevent bitrate chip clipping, and replace
+    #    Moonlight GitHub Wiki URL with PiuLink's built-in Connection Guide sheet.
+    settings_file = checkout / "Limelight/ViewControllers/SettingsViewController.m"
+    st_text = settings_file.read_text(encoding="utf-8")
+    st_text = _replace_exact(
+        st_text,
+        "    UISwitch *_plReduceMotionSwitch;\n#endif",
+        "    UISwitch *_plReduceMotionSwitch;\n    uint32_t _plLoadedCodecPref;\n    BOOL _plCodecTouched;\n#endif",
+        "SettingsViewController codec tracking ivars",
+    )
+    st_text = _replace_exact(
+        st_text,
+        "- (NSInteger)frameRateSegmentForSettings:(TemporarySettings *)currentSettings {\n"
+        "    NSInteger maximumRate = MAX(24, UIScreen.mainScreen.maximumFramesPerSecond);\n"
+        "    NSInteger savedRate = currentSettings.framerate.integerValue;\n"
+        "    NSInteger preferredRate = savedRate > 0 && savedRate <= maximumRate ? savedRate : MIN(60, maximumRate);",
+        "- (NSInteger)frameRateSegmentForSettings:(TemporarySettings *)currentSettings {\n"
+        "    NSInteger maximumRate = MAX(120, MAX(24, UIScreen.mainScreen.maximumFramesPerSecond));\n"
+        "    NSInteger savedRate = currentSettings.framerate.integerValue;\n"
+        "    if (savedRate > maximumRate) maximumRate = savedRate;\n"
+        "    NSInteger preferredRate = savedRate >= 24 ? savedRate : 60;",
+        "SettingsViewController frameRateSegmentForSettings preserve 120 FPS",
+    )
+    st_text = _replace_exact(
+        st_text,
+        "    const int bitrateIndex = [self getSliderValueForBitrate:saved.bitrate.intValue];\n"
+        "    _bitrate = bitrateTable[bitrateIndex];\n"
+        "    [self.bitrateSlider setValue:bitrateIndex animated:NO];\n"
+        "    [self updateBitrateText];\n"
+        "    [self plUpdateBitrateChips];\n"
+        "    [self.codecSelector setSelectedSegmentIndex:[self codecSegmentForPreference:saved.preferredCodec]];\n"
+        "    if (self.hdrSelector.enabled && self.hdrSelector.numberOfSegments > 1) {\n"
+        "        [self.hdrSelector setSelectedSegmentIndex:saved.enableHdr ? 1 : 0];\n"
+        "    }\n"
+        "    [self.audioOnPCSelector setSelectedSegmentIndex:saved.playAudioOnPC ? 1 : 0];\n"
+        "    [self.touchModeSelector setSelectedSegmentIndex:saved.absoluteTouchMode ? 1 : 0];\n"
+        "    [self.onscreenControlSelector setEnabled:!saved.absoluteTouchMode];",
+        "    const int bitrateIndex = [self getSliderValueForBitrate:saved.bitrate.intValue];\n"
+        "    _bitrate = saved.bitrate.integerValue > 0 ? saved.bitrate.integerValue : bitrateTable[bitrateIndex];\n"
+        "    [self.bitrateSlider setValue:bitrateIndex animated:NO];\n"
+        "    [self updateBitrateText];\n"
+        "    [self plUpdateBitrateChips];\n"
+        "    _plLoadedCodecPref = saved.preferredCodec;\n"
+        "    _plCodecTouched = NO;\n"
+        "    [self.codecSelector setSelectedSegmentIndex:[self codecSegmentForPreference:saved.preferredCodec]];\n"
+        "    if (self.hdrSelector.enabled && self.hdrSelector.numberOfSegments > 1) {\n"
+        "        [self.hdrSelector setSelectedSegmentIndex:saved.enableHdr ? 1 : 0];\n"
+        "    }\n"
+        "    [self.audioOnPCSelector setSelectedSegmentIndex:saved.playAudioOnPC ? 1 : 0];\n"
+        "    [self.touchModeSelector setSelectedSegmentIndex:saved.absoluteTouchMode ? 1 : 0];\n"
+        "    if (saved.onscreenControls.integerValue >= 0 &&\n"
+        "        saved.onscreenControls.integerValue < (NSInteger)self.onscreenControlSelector.numberOfSegments) {\n"
+        "        [self.onscreenControlSelector setSelectedSegmentIndex:saved.onscreenControls.integerValue];\n"
+        "    }\n"
+        "    [self.onscreenControlSelector setEnabled:!saved.absoluteTouchMode];",
+        "SettingsViewController reloadVideoSettings preserve custom bitrate/codec/onscreenControls",
+    )
+    st_text = _replace_exact(
+        st_text,
+        "- (UIScrollView *)plBitratePresets {\n"
+        "    UIScrollView *scroll = [UIScrollView new];\n"
+        "    scroll.showsHorizontalScrollIndicator = NO;\n"
+        "    UIStackView *chips = [UIStackView new];\n"
+        "    chips.translatesAutoresizingMaskIntoConstraints = NO;\n"
+        "    chips.spacing = 6;\n"
+        "    __weak typeof(self) weakSelf = self;\n"
+        "    NSMutableArray<UIButton *> *presets = [NSMutableArray array];\n"
+        "    for (NSNumber *bitrate in @[@10, @20, @35, @60, @100]) {\n"
+        "        UIButton *chip = PLHomeButton([NSString stringWithFormat:@\"%@ Mbps\", bitrate], nil, NO, NO);\n"
+        "        chip.tag = bitrate.integerValue * 1000;\n"
+        "        chip.accessibilityIdentifier = [NSString stringWithFormat:@\"piulink.settings.bitrate.%@\", bitrate];\n"
+        "        chip.configurationUpdateHandler = ^(UIButton *button) {\n"
+        "            BOOL selected = button.selected;\n"
+        "            UIButtonConfiguration *configuration = button.configuration;\n"
+        "            configuration.baseBackgroundColor = selected ? PLClientAccent() : PLClientControl();\n"
+        "            configuration.baseForegroundColor = selected ? PLClientOnAccent() : PLClientInk();\n"
+        "            UIBackgroundConfiguration *background = configuration.background;\n"
+        "            background.strokeWidth = selected ? 0 : 1;\n"
+        "            configuration.background = background;\n"
+        "            button.configuration = configuration;\n"
+        "        };\n"
+        "        [presets addObject:chip];\n"
+        "        [chip addAction:[UIAction actionWithHandler:^(UIAction *action) {\n"
+        "            SettingsViewController *settings = weakSelf;\n"
+        "            if (!settings) return;\n"
+        "            NSInteger index = [settings getSliderValueForBitrate:bitrate.integerValue * 1000];\n"
+        "            [settings.bitrateSlider setValue:index animated:NO];\n"
+        "            [settings.bitrateSlider sendActionsForControlEvents:UIControlEventValueChanged];\n"
+        "            [settings saveVideoSettings];\n"
+        "        }] forControlEvents:UIControlEventTouchUpInside];\n"
+        "        [chips addArrangedSubview:chip];\n"
+        "    }\n"
+        "    _plBitrateChips = [presets copy];\n"
+        "    [self plUpdateBitrateChips];\n"
+        "    [scroll addSubview:chips];\n"
+        "    [NSLayoutConstraint activateConstraints:@[\n"
+        "        [chips.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],\n"
+        "        [chips.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],\n"
+        "        [chips.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],\n"
+        "        [chips.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],\n"
+        "        [chips.heightAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.heightAnchor],\n"
+        "    ]];\n"
+        "    return scroll;\n"
+        "}",
+        "- (UIView *)plBitratePresets {\n"
+        "    UIStackView *grid = [UIStackView new];\n"
+        "    grid.axis = UILayoutConstraintAxisVertical;\n"
+        "    grid.spacing = 6;\n"
+        "    UIStackView *row1 = [UIStackView new];\n"
+        "    row1.axis = UILayoutConstraintAxisHorizontal;\n"
+        "    row1.spacing = 6;\n"
+        "    row1.distribution = UIStackViewDistributionFillEqually;\n"
+        "    UIStackView *row2 = [UIStackView new];\n"
+        "    row2.axis = UILayoutConstraintAxisHorizontal;\n"
+        "    row2.spacing = 6;\n"
+        "    row2.distribution = UIStackViewDistributionFillEqually;\n"
+        "    __weak typeof(self) weakSelf = self;\n"
+        "    NSMutableArray<UIButton *> *presets = [NSMutableArray array];\n"
+        "    NSArray<NSNumber *> *items = @[@10, @20, @35, @60, @100];\n"
+        "    for (NSUInteger idx = 0; idx < items.count; idx++) {\n"
+        "        NSNumber *bitrate = items[idx];\n"
+        "        UIButton *chip = PLHomeButton([NSString stringWithFormat:@\"%@ Mbps\", bitrate], nil, NO, NO);\n"
+        "        UIButtonConfiguration *initCfg = chip.configuration;\n"
+        "        initCfg.contentInsets = NSDirectionalEdgeInsetsMake(8, 6, 8, 6);\n"
+        "        initCfg.titleLineBreakMode = NSLineBreakByClipping;\n"
+        "        chip.configuration = initCfg;\n"
+        "        chip.tag = bitrate.integerValue * 1000;\n"
+        "        chip.accessibilityIdentifier = [NSString stringWithFormat:@\"piulink.settings.bitrate.%@\", bitrate];\n"
+        "        chip.configurationUpdateHandler = ^(UIButton *button) {\n"
+        "            BOOL selected = button.selected;\n"
+        "            UIButtonConfiguration *configuration = button.configuration;\n"
+        "            configuration.baseBackgroundColor = selected ? PLClientAccent() : PLClientControl();\n"
+        "            configuration.baseForegroundColor = selected ? PLClientOnAccent() : PLClientInk();\n"
+        "            UIBackgroundConfiguration *background = configuration.background;\n"
+        "            background.strokeWidth = selected ? 0 : 1;\n"
+        "            configuration.background = background;\n"
+        "            button.configuration = configuration;\n"
+        "        };\n"
+        "        [presets addObject:chip];\n"
+        "        [chip addAction:[UIAction actionWithHandler:^(UIAction *action) {\n"
+        "            SettingsViewController *settings = weakSelf;\n"
+        "            if (!settings) return;\n"
+        "            NSInteger targetKbps = bitrate.integerValue * 1000;\n"
+        "            NSInteger index = [settings getSliderValueForBitrate:(int)targetKbps];\n"
+        "            [settings.bitrateSlider setValue:index animated:NO];\n"
+        "            settings->_bitrate = targetKbps;\n"
+        "            [settings updateBitrateText];\n"
+        "            [settings plUpdateBitrateChips];\n"
+        "            [settings saveVideoSettings];\n"
+        "        }] forControlEvents:UIControlEventTouchUpInside];\n"
+        "        if (idx < 3) [row1 addArrangedSubview:chip];\n"
+        "        else [row2 addArrangedSubview:chip];\n"
+        "    }\n"
+        "    _plBitrateChips = [presets copy];\n"
+        "    [self plUpdateBitrateChips];\n"
+        "    [grid addArrangedSubview:row1];\n"
+        "    [grid addArrangedSubview:row2];\n"
+        "    return grid;\n"
+        "}",
+        "SettingsViewController plBitratePresets 2-row grid",
+    )
+    st_text = _replace_exact(
+        st_text,
+        "- (void)plSettingsConnectionGuide {\n"
+        "    [Utils launchUrl:@\"https://github.com/moonlight-stream/moonlight-docs/wiki/Troubleshooting\"];\n"
+        "}",
+        "- (void)plSettingsConnectionGuide {\n"
+        "    NSArray<NSString *> *steps = @[\n"
+        "        PLClientText(@\"1. Open PiuLink on your PC or Mac. On macOS 26+, grant Screen Recording and Accessibility permissions for PiuLink.\",\n"
+        "                     @\"1. 在电脑打开 PiuLink 被控端；macOS 26+ 请在系统设置「录屏与系统录音」及「辅助功能」放行 PiuLink 权限。\"),\n"
+        "        PLClientText(@\"2. Enter the 9-digit remote code, scan the host QR code, or connect via LAN IP. Enable Local Network access in iOS Settings → Apps → PiuLink.\",\n"
+        "                     @\"2. 在首页输入 9 位远控码、扫描主机二维码或填局域网 IP；请在 iOS「设置 → App → PiuLink」开启本地网络权限。\"),\n"
+        "        PLClientText(@\"3. Enter the temporary/fixed connection password or tap Allow on the host computer to start streaming.\",\n"
+        "                     @\"3. 输入连接密码（或在电脑端点击允许本次连接）即可进入高清低延迟桌面。\"),\n"
+        "    ];\n"
+        "    NSMutableArray<UIView *> *rows = [NSMutableArray array];\n"
+        "    for (NSString *step in steps) {\n"
+        "        UILabel *label = PLHomeLabel(step, 15, UIFontWeightRegular, UIFontTextStyleBody);\n"
+        "        label.numberOfLines = 0;\n"
+        "        [rows addObject:label];\n"
+        "    }\n"
+        "    UIButton *community = PLClientButton(PLClientText(@\"PiuLink Community & Support\", @\"PiuLink 社区与排障反馈\"), @\"questionmark.circle\", NO);\n"
+        "    [community addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {\n"
+        "        [Utils launchUrl:PLCommunityGitHub];\n"
+        "    }] forControlEvents:UIControlEventTouchUpInside];\n"
+        "    [rows addObject:community];\n"
+        "    PLMatteSheet *sheet = [[PLMatteSheet alloc] initWithTitle:PLClientText(@\"Connection Guide\", @\"PiuLink 连接指南\") content:rows];\n"
+        "    [self presentViewController:sheet animated:!PLMatteReducedMotion() completion:nil];\n"
+        "}",
+        "SettingsViewController plSettingsConnectionGuide PiuLink sheet",
+    )
+    st_text = _replace_exact(
+        st_text,
+        "    UISegmentedControl *rateMode = [[UISegmentedControl alloc] initWithItems:@[\n"
+        "        PLClientText(@\"Fixed\", @\"固定\"), PLClientText(@\"Balanced\", @\"均衡\"),\n"
+        "        PLClientText(@\"Quality\", @\"画质\"), PLClientText(@\"Stable\", @\"稳定\")\n"
+        "    ]];",
+        "    UISegmentedControl *rateMode = [[UISegmentedControl alloc] initWithItems:@[\n"
+        "        PLClientText(@\"Fixed\", @\"固定\"), PLClientText(@\"Smooth\", @\"流畅\"),\n"
+        "        PLClientText(@\"Balanced\", @\"均衡\"), PLClientText(@\"Quality\", @\"画质\")\n"
+        "    ]];",
+        "SettingsViewController bitrate mode enum alignment",
+    )
+    st_text = _replace_exact(
+        st_text,
+        "    // Ensure we pick a bitrate that falls exactly onto a slider notch\n"
+        "    _bitrate = bitrateTable[[self getSliderValueForBitrate:[currentSettings.bitrate intValue]]];",
+        "    _bitrate = [currentSettings.bitrate integerValue] > 0\n"
+        "        ? [currentSettings.bitrate integerValue]\n"
+        "        : bitrateTable[[self getSliderValueForBitrate:[currentSettings.bitrate intValue]]];",
+        "SettingsViewController viewDidLoad preserve custom bitrate",
+    )
+    st_text = _replace_exact(
+        st_text,
+        "    [self.codecSelector setSelectedSegmentIndex:[self codecSegmentForPreference:currentSettings.preferredCodec]];",
+        "    _plLoadedCodecPref = currentSettings.preferredCodec;\n"
+        "    _plCodecTouched = NO;\n"
+        "    [self.codecSelector setSelectedSegmentIndex:[self codecSegmentForPreference:currentSettings.preferredCodec]];\n"
+        "#if !TARGET_OS_TV\n"
+        "    [self.codecSelector addTarget:self action:@selector(plCodecSelectorChanged) forControlEvents:UIControlEventValueChanged];\n"
+        "#endif",
+        "SettingsViewController viewDidLoad track codec touches",
+    )
+    st_text = _replace_exact(
+        st_text,
+        "- (uint32_t) getChosenCodecPreference {\n"
+        "    // Auto is always the last segment",
+        "#if !TARGET_OS_TV\n"
+        "- (void)plCodecSelectorChanged {\n"
+        "    _plCodecTouched = YES;\n"
+        "}\n"
+        "#endif\n\n"
+        "- (uint32_t) getChosenCodecPreference {\n"
+        "#if !TARGET_OS_TV\n"
+        "    if (!_plCodecTouched) {\n"
+        "        return _plLoadedCodecPref;\n"
+        "    }\n"
+        "#endif\n"
+        "    // Auto is always the last segment",
+        "SettingsViewController getChosenCodecPreference preserve untouched codec",
+    )
+    st_text = _replace_exact(
+        st_text,
+        "- (void) saveSettings {\n"
+        "    DataManager* dataMan = [[DataManager alloc] init];\n"
+        "    NSInteger framerate = [self getChosenFrameRate];\n"
+        "    NSInteger height = [self getChosenStreamHeight];\n"
+        "    NSInteger width = [self getChosenStreamWidth];\n"
+        "    NSInteger onscreenControls = [self.onscreenControlSelector selectedSegmentIndex];\n"
+        "    BOOL optimizeGames = [self.optimizeSettingsSelector selectedSegmentIndex] == 1;\n"
+        "    BOOL multiController = [self.multiControllerSelector selectedSegmentIndex] == 1;\n"
+        "    BOOL swapABXYButtons = [self.swapABXYButtonsSelector selectedSegmentIndex] == 1;\n"
+        "    BOOL audioOnPC = [self.audioOnPCSelector selectedSegmentIndex] == 1;\n"
+        "    uint32_t preferredCodec = [self getChosenCodecPreference];\n"
+        "    BOOL btMouseSupport = [self.btMouseSelector selectedSegmentIndex] == 1;\n"
+        "    BOOL useFramePacing = [self.framePacingSelector selectedSegmentIndex] == 1;\n"
+        "    BOOL absoluteTouchMode = [self.touchModeSelector selectedSegmentIndex] == 1;\n"
+        "    BOOL statsOverlay = [self.statsOverlaySelector selectedSegmentIndex] == 1;\n"
+        "    BOOL enableHdr = [self.hdrSelector selectedSegmentIndex] == 1;\n"
+        "    [dataMan saveSettingsWithBitrate:_bitrate\n"
+        "                           framerate:framerate\n"
+        "                              height:height\n"
+        "                               width:width\n"
+        "                         audioConfig:2 // Stereo",
+        "- (void) saveSettings {\n"
+        "    DataManager* dataMan = [[DataManager alloc] init];\n"
+        "    TemporarySettings* existing = [dataMan getSettings];\n"
+        "    NSInteger audioConfig = existing.audioConfig.integerValue > 0 ? existing.audioConfig.integerValue : 2;\n"
+        "    NSInteger framerate = [self getChosenFrameRate];\n"
+        "    NSInteger height = [self getChosenStreamHeight];\n"
+        "    NSInteger width = [self getChosenStreamWidth];\n"
+        "    NSInteger onscreenControls = [self.onscreenControlSelector selectedSegmentIndex];\n"
+        "    BOOL optimizeGames = [self.optimizeSettingsSelector selectedSegmentIndex] == 1;\n"
+        "    BOOL multiController = [self.multiControllerSelector selectedSegmentIndex] == 1;\n"
+        "    BOOL swapABXYButtons = [self.swapABXYButtonsSelector selectedSegmentIndex] == 1;\n"
+        "    BOOL audioOnPC = [self.audioOnPCSelector selectedSegmentIndex] == 1;\n"
+        "    uint32_t preferredCodec = [self getChosenCodecPreference];\n"
+        "    BOOL btMouseSupport = [self.btMouseSelector selectedSegmentIndex] == 1;\n"
+        "    BOOL useFramePacing = [self.framePacingSelector selectedSegmentIndex] == 1;\n"
+        "    BOOL absoluteTouchMode = [self.touchModeSelector selectedSegmentIndex] == 1;\n"
+        "    BOOL statsOverlay = [self.statsOverlaySelector selectedSegmentIndex] == 1;\n"
+        "    BOOL enableHdr = (self.hdrSelector.enabled && self.hdrSelector.numberOfSegments > 1)\n"
+        "        ? ([self.hdrSelector selectedSegmentIndex] == 1)\n"
+        "        : existing.enableHdr;\n"
+        "    [dataMan saveSettingsWithBitrate:_bitrate\n"
+        "                           framerate:framerate\n"
+        "                              height:height\n"
+        "                               width:width\n"
+        "                         audioConfig:audioConfig",
+        "SettingsViewController saveSettings preserve audioConfig and unsupported HDR",
+    )
+    st_text = _replace_exact(
+        st_text, "    UISegmentedControl *_plBitrateModeSelector;",
+        "    UISegmentedControl *_plBitrateModeSelector;\n"
+        "    __weak UISwitch *_plGyroToggle, *_plGyroX, *_plGyroY;\n"
+        "    __weak UILabel *_plGyroValue;\n"
+        "    __weak UISlider *_plGyroSensitivity;\n"
+        "    __weak UIStackView *_plGyroDetails;",
+        "retain weak gyro control references",
+    )
+    st_text = _replace_exact(
+        st_text, "        [inputItems addObject:gyroCard];",
+        "        _plGyroToggle = gyroToggle; _plGyroX = invXToggle; _plGyroY = invYToggle;\n"
+        "        _plGyroValue = sensValue; _plGyroSensitivity = sensSlider; _plGyroDetails = gyroDetails;\n"
+        "        [inputItems addObject:gyroCard];",
+        "wire cached settings gyro controls",
+    )
+    st_text = _replace_exact(
+        st_text, "    if (_plBitrateModeSelector) {",
+        """    if (_plGyroToggle) {
+        _plGyroToggle.on = [PLGyroMouseController savedEnabled];
+        _plGyroX.on = [PLGyroMouseController savedInvertX];
+        _plGyroY.on = [PLGyroMouseController savedInvertY];
+        _plGyroSensitivity.value = [PLGyroMouseController savedSensitivity];
+        _plGyroValue.text = [NSString stringWithFormat:@"%.1fx", _plGyroSensitivity.value];
+        _plGyroDetails.hidden = !_plGyroToggle.on;
+    }
+    if (_plBitrateModeSelector) {""", "refresh cached gyro settings",
+    )
+    settings_file.write_text(st_text, encoding="utf-8")
+
+    # 4. StreamFrameViewController.m: Landscape stream menu readability/scrolling/tabs,
+    #    dynamic HUD status tip, PLClientText localization, and overlay safe-zone coordination.
+    stream_vc_file = checkout / "Limelight/ViewControllers/StreamFrameViewController.m"
+    sf_text = stream_vc_file.read_text(encoding="utf-8")
+    sf_text = _replace_exact(
+        sf_text,
+        "    UILabel *_gyroSensitivityValueLabel;\n    NSUInteger _rightDockChordGen;",
+        "    UILabel *_gyroSensitivityValueLabel;\n    UILabel *_streamHudTipLabel;\n    NSUInteger _rightDockChordGen;",
+        "StreamFrameViewController _streamHudTipLabel ivar",
+    )
+    sf_text = _replace_exact(
+        sf_text,
+        '    NSArray<NSString *> *labels = @[PLClientText(@"Video", @"画面与画质"), PLClientText(@"Input", @"鼠标与键盘"),\n'
+        '        PLClientText(@"HUD", @"性能浮层"), PLClientText(@"Tools", @"会话工具")];',
+        '    NSArray<NSString *> *labels = @[PLClientText(@"Video", @"画面"), PLClientText(@"Input", @"键鼠"),\n'
+        '        PLClientText(@"HUD", @"浮层"), PLClientText(@"Tools", @"工具")];\n'
+        '    NSArray<NSString *> *fullTabLabels = @[PLClientText(@"Video & quality", @"画面与画质"), PLClientText(@"Mouse & keyboard", @"鼠标与键盘"),\n'
+        '        PLClientText(@"Performance overlay", @"性能浮层"), PLClientText(@"Session tools", @"会话工具")];',
+        "StreamFrameViewController single-line tab titles",
+    )
+    sf_text = _replace_exact(
+        sf_text,
+        '        case 2:\n'
+        '            [self addStreamMenuToggle:PLClientText(@"Performance overlay (HUD)", @"性能浮层 (HUD)") identifier:@"piulink.stream.stats"\n'
+        '                value:_statsUpdateTimer != nil action:@selector(changeStreamMenuStats:)];\n'
+        '            [self addStreamMenuToggle:@"网络警告" identifier:@"piulink.stream.warnings"\n'
+        '                value:_streamMenuWarnings action:@selector(changeStreamMenuWarnings:)];\n'
+        '            {\n'
+        '                UILabel *hudTip = [self streamMenuLabel:PLClientText(@"Off: unobstructed remote screen (turn on when diagnosing stutter)", @"关闭：远端画面零遮挡（排查卡顿时可开启）")];\n'
+        '                hudTip.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];\n'
+        '                hudTip.textColor = PLStreamColor(0x96a7bf, 1);\n'
+        '                [_streamMenuContent addArrangedSubview:hudTip];\n'
+        '            }\n'
+        '            break;',
+        '        case 2: {\n'
+        '            [self addStreamMenuToggle:PLClientText(@"Performance overlay (HUD)", @"性能浮层 (HUD)") identifier:@"piulink.stream.stats"\n'
+        '                value:_statsUpdateTimer != nil action:@selector(changeStreamMenuStats:)];\n'
+        '            UILabel *hudTip = [self streamMenuLabel:[self plStreamHudTipText]];\n'
+        '            hudTip.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];\n'
+        '            hudTip.textColor = PLStreamColor(0x96a7bf, 1);\n'
+        '            hudTip.accessibilityIdentifier = @"piulink.stream.hud-tip";\n'
+        '            _streamHudTipLabel = hudTip;\n'
+        '            [_streamMenuContent addArrangedSubview:hudTip];\n'
+        '            [self addStreamMenuToggle:PLClientText(@"Network warnings", @"网络警告") identifier:@"piulink.stream.warnings"\n'
+        '                value:_streamMenuWarnings action:@selector(changeStreamMenuWarnings:)];\n'
+        '            break;\n'
+        '        }',
+        "StreamFrameViewController case 2 ARC scope braces & dynamic HUD tip",
+    )
+    sf_text = _replace_exact(
+        sf_text,
+        "    if (action) [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];\n"
+        "    [self styleStreamMenuButton:button selected:NO];\n"
+        "    return button;",
+        "    if (action) [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];\n"
+        "    [self styleStreamMenuButton:button selected:NO];\n"
+        "    button.configurationUpdateHandler = ^(UIButton *btn) {\n"
+        "        UIButtonConfiguration *cfg = btn.configuration;\n"
+        "        if (!cfg) return;\n"
+        "        if (!btn.enabled) {\n"
+        "            cfg.baseForegroundColor = PLStreamColor(0x9fb0c8, 0.78);\n"
+        "            btn.backgroundColor = PLStreamColor(0x222c3e, 0.56);\n"
+        "            btn.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.10].CGColor;\n"
+        "        } else if ([btn.accessibilityIdentifier isEqualToString:@\"piulink.stream.exit\"]) {\n"
+        "            cfg.baseForegroundColor = PLStreamColor(0xff949a, 1);\n"
+        "        } else if (btn.selected) {\n"
+        "            cfg.baseForegroundColor = PLStreamColor(0xffffff, 1);\n"
+        "        } else if ([btn.accessibilityIdentifier hasPrefix:@\"piulink.stream.tab.\"]) {\n"
+        "            cfg.baseForegroundColor = PLStreamColor(0xb1bdd1, 1);\n"
+        "        } else {\n"
+        "            cfg.baseForegroundColor = PLStreamColor(0xf0f4ff, 1);\n"
+        "        }\n"
+        "        btn.configuration = cfg;\n"
+        "    };\n"
+        "    return button;",
+        "StreamFrameViewController disabled button dark-theme contrast",
+    )
+    sf_text = _replace_exact(
+        sf_text,
+        "    [_streamMenuPanel.layer insertSublayer:_streamMenuBackground atIndex:0];",
+        "    _streamMenuPanel.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;\n"
+        "    [_streamMenuPanel.layer insertSublayer:_streamMenuBackground atIndex:0];",
+        "StreamFrameViewController _streamMenuPanel dark interface style",
+    )
+    sf_text = _replace_exact(
+        sf_text,
+        "        UIButton *button = [self streamMenuButton:labels[index] symbol:nil action:@selector(selectStreamMenuTab:)];\n"
+        "        UIButtonConfiguration *configuration = button.configuration;\n"
+        "        configuration.contentInsets = NSDirectionalEdgeInsetsMake(8, 2, 8, 2);\n"
+        "        button.configuration = configuration;\n"
+        "        button.tag = index;",
+        "        UIButton *button = [self streamMenuButton:labels[index] symbol:nil action:@selector(selectStreamMenuTab:)];\n"
+        "        UIButtonConfiguration *configuration = button.configuration;\n"
+        "        configuration.contentInsets = NSDirectionalEdgeInsetsMake(7, 4, 7, 4);\n"
+        "        configuration.titleLineBreakMode = NSLineBreakByTruncatingTail;\n"
+        "        configuration.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *incoming) {\n"
+        "            NSMutableDictionary *attrs = incoming.mutableCopy;\n"
+        "            attrs[NSFontAttributeName] = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];\n"
+        "            return attrs;\n"
+        "        };\n"
+        "        button.configuration = configuration;\n"
+        "        button.titleLabel.numberOfLines = 1;\n"
+        "        button.accessibilityLabel = fullTabLabels[index];\n"
+        "        button.tag = index;",
+        "StreamFrameViewController single-line tab buttons",
+    )
+    sf_text = _replace_exact(
+        sf_text,
+        "    _streamMenuScroll = [UIScrollView new];\n"
+        "    _streamMenuScroll.alwaysBounceVertical = NO;",
+        "    _streamMenuScroll = [UIScrollView new];\n"
+        "    _streamMenuScroll.clipsToBounds = YES;\n"
+        "    _streamMenuScroll.alwaysBounceVertical = YES;\n"
+        "    _streamMenuScroll.showsVerticalScrollIndicator = YES;\n"
+        "    _streamMenuScroll.indicatorStyle = UIScrollViewIndicatorStyleWhite;\n"
+        "    _streamMenuScroll.contentInset = UIEdgeInsetsMake(2, 0, 10, 0);",
+        "StreamFrameViewController _streamMenuScroll clipping & vertical scrolling",
+    )
+    sf_text = _replace_exact(
+        sf_text,
+        "    button.menu = [UIMenu menuWithTitle:@\"触控板鼠标速度\" image:nil identifier:nil",
+        "    button.menu = [UIMenu menuWithTitle:PLClientText(@\"Trackpad pointer speed\", @\"触控板鼠标速度\") image:nil identifier:nil",
+        "StreamFrameViewController localize trackpad menu title",
+    )
+    sf_text = _replace_exact(
+        sf_text,
+        "            UISegmentedControl *fit = [self streamMenuChoices:@[@\"适应屏幕\", @\"填满屏幕\"]",
+        "            UISegmentedControl *fit = [self streamMenuChoices:@[PLClientText(@\"Fit screen\", @\"适应屏幕\"), PLClientText(@\"Fill screen\", @\"填满屏幕\")]",
+        "StreamFrameViewController localize fit choices",
+    )
+    sf_text = _replace_exact(
+        sf_text,
+        "            UISegmentedControl *touch = [self streamMenuChoices:@[@\"触控板\", @\"直接触控\"]",
+        "            UISegmentedControl *touch = [self streamMenuChoices:@[PLClientText(@\"Trackpad\", @\"触控板\"), PLClientText(@\"Direct touch\", @\"直接触控\")]",
+        "StreamFrameViewController localize touch choices",
+    )
+    sf_text = _replace_exact(
+        sf_text,
+        "                UIButton *speed = [self streamMenuButton:@\"触控板鼠标速度\" symbol:@\"cursorarrow.motionlines\"",
+        "                UIButton *speed = [self streamMenuButton:PLClientText(@\"Trackpad pointer speed\", @\"触控板鼠标速度\") symbol:@\"cursorarrow.motionlines\"",
+        "StreamFrameViewController localize trackpad speed button",
+    )
+    sf_text = _replace_exact(
+        sf_text,
+        "                UIButton *gamepad = [self streamMenuButton:@\"主机手柄（下次连接）\" symbol:@\"gamecontroller\" action:@selector(chooseStreamHostGamepad:)];",
+        "                UIButton *gamepad = [self streamMenuButton:PLClientText(@\"Host controller (next session)\", @\"主机手柄（下次连接）\") symbol:@\"gamecontroller\" action:@selector(chooseStreamHostGamepad:)];",
+        "StreamFrameViewController localize host gamepad button",
+    )
+    sf_text = _replace_exact(
+        sf_text,
+        "            [_streamMenuContent addArrangedSubview:[self streamMenuLabel:name.length ? name : @\"当前串流\"]];\n"
+        "            [_streamMenuContent addArrangedSubview:[self streamMenuLabel:@\"已连接\"]];",
+        "            [_streamMenuContent addArrangedSubview:[self streamMenuLabel:name.length ? name : PLClientText(@\"Current stream\", @\"当前串流\")]];\n"
+        "            [_streamMenuContent addArrangedSubview:[self streamMenuLabel:PLClientText(@\"Connected\", @\"已连接\")]];",
+        "StreamFrameViewController localize Tools tab status labels",
+    )
+    sf_text = _replace_exact(
+        sf_text,
+        "- (NSString *)plHudMode {\n"
+        "    NSString *mode = [NSUserDefaults.standardUserDefaults stringForKey:@\"PiuLink.HudMode\"];\n"
+        "    if ([@[@\"off\", @\"simple\", @\"detailed\"] containsObject:mode]) return mode;\n"
+        "    return _settings.statsOverlay ? @\"simple\" : @\"off\";\n"
+        "}",
+        "- (NSString *)plHudMode {\n"
+        "    NSString *mode = [NSUserDefaults.standardUserDefaults stringForKey:@\"PiuLink.HudMode\"];\n"
+        "    if ([@[@\"off\", @\"simple\", @\"detailed\"] containsObject:mode]) return mode;\n"
+        "    return _settings.statsOverlay ? @\"simple\" : @\"off\";\n"
+        "}\n\n"
+        "- (NSString *)plStreamHudTipText {\n"
+        "    if (_statsUpdateTimer != nil) {\n"
+        "        if ([[self plHudMode] isEqualToString:@\"detailed\"]) {\n"
+        "            return PLClientText(@\"On (Detailed): showing live resolution, FPS, codec, packet loss, and latency\",\n"
+        "                                @\"已开启（详细）：顶部实时显示分辨率、帧率、编解码器、丢包率与网络延迟\");\n"
+        "        }\n"
+        "        return PLClientText(@\"On: showing live resolution, FPS, network latency, and packet loss\",\n"
+        "                            @\"已开启：顶部实时显示分辨率、帧率、网络延迟与丢包率\");\n"
+        "    }\n"
+        "    return PLClientText(@\"Off: unobstructed remote screen (turn on when diagnosing stutter)\",\n"
+        "                        @\"已关闭：远端画面零遮挡（排查卡顿时可开启）\");\n"
+        "}",
+        "StreamFrameViewController plStreamHudTipText helper",
+    )
+    sf_text = _replace_exact(
+        sf_text,
+        "- (void)toggleEditVirtualWasd {\n"
+        "    BOOL nextEditing = !_virtualWasdView.editing;\n"
+        "    if (nextEditing) {\n"
+        "        _virtualWasdView.hidden = NO;\n"
+        "    }\n"
+        "    [_virtualWasdView setEditing:nextEditing animated:YES];\n"
+        "    [_rightDockView setAction:@\"edit_wasd\" active:nextEditing];\n"
+        "    [_rightDockView setAction:@\"virtual_wasd\" active:_virtualWasdView.config.visible];\n"
+        "}",
+        "- (void)toggleEditVirtualWasd {\n"
+        "    BOOL nextEditing = !_virtualWasdView.editing;\n"
+        "    if (nextEditing) {\n"
+        "        _virtualWasdView.hidden = NO;\n"
+        "        if (_streamMenuHandle.superview == self.view) {\n"
+        "            [self.view insertSubview:_virtualWasdView belowSubview:_streamMenuHandle];\n"
+        "        }\n"
+        "    }\n"
+        "    [_virtualWasdView setEditing:nextEditing animated:YES];\n"
+        "    [_rightDockView setAction:@\"edit_wasd\" active:nextEditing];\n"
+        "    [_rightDockView setAction:@\"virtual_wasd\" active:_virtualWasdView.config.visible];\n"
+        "    [self syncGamepadBottomReservedHeight];\n"
+        "}",
+        "StreamFrameViewController toggleEditVirtualWasd z-order & safe zones",
+    )
+    sf_text = _replace_exact(
+        sf_text,
+        "- (void)plApplyBottomShortcutModePosition {\n"
+        "    BOOL topDock = [[self plBottomShortcutMode] isEqualToString:@\"top_dock\"];\n"
+        "    _bottomShortcutBarBottomConstraint.active = !topDock;\n"
+        "    _bottomShortcutBarTopConstraint.active = topDock;\n"
+        "}",
+        "- (void)plApplyBottomShortcutModePosition {\n"
+        "    BOOL topDock = [[self plBottomShortcutMode] isEqualToString:@\"top_dock\"];\n"
+        "    _bottomShortcutBarBottomConstraint.active = !topDock;\n"
+        "    _bottomShortcutBarTopConstraint.active = topDock;\n"
+        "    [_bottomShortcutBar resetDragOffset];\n"
+        "    [self.view setNeedsLayout];\n"
+        "}",
+        "StreamFrameViewController plApplyBottomShortcutModePosition reset drag",
+    )
+    sf_text = _replace_exact(
+        sf_text,
+        "- (void)syncGamepadBottomReservedHeight {\n"
+        "    if (!_gamepadLayoutView) return;\n"
+        "    CGFloat reserved = 0.0;\n"
+        "    NSString *shortcutMode = [NSUserDefaults.standardUserDefaults stringForKey:@\"PiuLink.BottomShortcutMode\"];\n"
+        "    BOOL isTopDock = [shortcutMode isEqualToString:@\"top_dock\"];\n"
+        "    if (!isTopDock && _bottomShortcutBar && !_bottomShortcutBar.hidden && _bottomShortcutBar.alpha > 0.01) {\n"
+        "        CGRect barFrame = _bottomShortcutBar.frame;\n"
+        "        CGFloat viewHeight = CGRectGetHeight(self.view.bounds);\n"
+        "        if (!CGRectIsEmpty(barFrame) && viewHeight > 0.0 && CGRectGetMidY(barFrame) > CGRectGetMidY(self.view.bounds)) {\n"
+        "            CGFloat safeBottom = self.view.safeAreaInsets.bottom;\n"
+        "            CGFloat fromBottom = viewHeight - CGRectGetMinY(barFrame) - safeBottom;\n"
+        "            if (fromBottom > 0.0) {\n"
+        "                reserved = MIN(fromBottom + 8.0, viewHeight * 0.45);\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    _gamepadLayoutView.bottomReservedHeight = reserved;\n"
+        "}",
+        "- (void)syncGamepadBottomReservedHeight {\n"
+        "    [_bottomShortcutBar clampToSafeArea];\n"
+        "    CGFloat viewWidth = CGRectGetWidth(self.view.bounds);\n"
+        "    CGFloat viewHeight = CGRectGetHeight(self.view.bounds);\n"
+        "    CGFloat reserved = 0.0;\n"
+        "    CGFloat topReserved = 0.0;\n"
+        "    if (_overlayView && !_overlayView.hidden && _overlayView.alpha > 0.01 && !CGRectIsEmpty(_overlayView.frame)) {\n"
+        "        topReserved = MAX(topReserved, MIN(CGRectGetMaxY(_overlayView.frame) + 4.0, viewHeight * 0.35));\n"
+        "    }\n"
+        "    BOOL isTopDock = [[self plBottomShortcutMode] isEqualToString:@\"top_dock\"];\n"
+        "    if (_bottomShortcutBar && !_bottomShortcutBar.hidden && _bottomShortcutBar.alpha > 0.01) {\n"
+        "        CGRect barFrame = _bottomShortcutBar.frame;\n"
+        "        if (!CGRectIsEmpty(barFrame) && viewHeight > 0.0) {\n"
+        "            if (isTopDock || CGRectGetMidY(barFrame) <= viewHeight * 0.32) {\n"
+        "                topReserved = MAX(topReserved, MIN(CGRectGetMaxY(barFrame) + 4.0, viewHeight * 0.35));\n"
+        "            } else if (CGRectGetMidY(barFrame) > CGRectGetMidY(self.view.bounds)) {\n"
+        "                CGFloat safeBottom = self.view.safeAreaInsets.bottom;\n"
+        "                CGFloat fromBottom = viewHeight - CGRectGetMinY(barFrame) - safeBottom;\n"
+        "                if (fromBottom > 0.0) {\n"
+        "                    reserved = MIN(fromBottom + 8.0, viewHeight * 0.45);\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    CGRect leftObs = (_streamMenuHandle && !_streamMenuHandle.hidden && _streamMenuHandle.alpha > 0.01)\n"
+        "        ? _streamMenuHandle.frame : CGRectZero;\n"
+        "    CGRect rightObs = (_rightDockView && !_rightDockView.hidden && _rightDockView.alpha > 0.01)\n"
+        "        ? _rightDockView.frame : CGRectZero;\n"
+        "    CGRect wasdObs = CGRectZero;\n"
+        "    if (_virtualWasdView && !_virtualWasdView.hidden && viewWidth > 0 && viewHeight > 0) {\n"
+        "        CGFloat wr = (156.0 * _virtualWasdView.config.scale) * 0.5;\n"
+        "        CGFloat wcx = _virtualWasdView.config.centerX * viewWidth;\n"
+        "        CGFloat wcy = _virtualWasdView.config.centerY * viewHeight;\n"
+        "        wasdObs = CGRectMake(wcx - wr, wcy - wr, wr * 2.0, wr * 2.0);\n"
+        "    }\n"
+        "    _virtualWasdView.topReservedHeight = topReserved;\n"
+        "    _virtualWasdView.bottomReservedHeight = reserved;\n"
+        "    _virtualWasdView.leftObstacleRect = leftObs;\n"
+        "    _customButtonsView.topReservedHeight = topReserved;\n"
+        "    _customButtonsView.bottomReservedHeight = reserved;\n"
+        "    _customButtonsView.leftObstacleRect = leftObs;\n"
+        "    _customButtonsView.rightObstacleRect = rightObs;\n"
+        "    if (_gamepadLayoutView) {\n"
+        "        _gamepadLayoutView.topReservedHeight = topReserved;\n"
+        "        _gamepadLayoutView.bottomReservedHeight = reserved;\n"
+        "        _gamepadLayoutView.leftObstacleRect = leftObs;\n"
+        "        _gamepadLayoutView.rightObstacleRect = rightObs;\n"
+        "        _gamepadLayoutView.wasdObstacleRect = wasdObs;\n"
+        "    }\n"
+        "}",
+        "StreamFrameViewController syncGamepadBottomReservedHeight full overlay safe-zone sync",
+    )
+    sf_text = _replace_exact(
+        sf_text,
+        "        [defaults setObject:@\"off\" forKey:@\"PiuLink.HudMode\"];\n"
+        "        [_statsUpdateTimer invalidate];\n"
+        "        _statsUpdateTimer = nil;\n"
+        "        [self updateOverlayText:nil];\n"
+        "    }\n"
+        "}",
+        "        [defaults setObject:@\"off\" forKey:@\"PiuLink.HudMode\"];\n"
+        "        [_statsUpdateTimer invalidate];\n"
+        "        _statsUpdateTimer = nil;\n"
+        "        [self updateOverlayText:nil];\n"
+        "    }\n"
+        "    if (_streamHudTipLabel) {\n"
+        "        _streamHudTipLabel.text = [self plStreamHudTipText];\n"
+        "    }\n"
+        "}",
+        "StreamFrameViewController live update _streamHudTipLabel on toggle",
+    )
+    sf_text = _replace_exact(
+        sf_text,
+        "        [_overlayView setText:text];\n"
+        "        [_overlayView sizeToFit];\n"
+        "        [_overlayView setCenter:CGPointMake(self.view.frame.size.width / 2, _overlayView.frame.size.height / 2)];\n"
+        "        [_overlayView setHidden:NO];\n"
+        "    }\n"
+        "    else {\n"
+        "        [_overlayView setHidden:YES];\n"
+        "    }",
+        "        [_overlayView setText:text];\n"
+        "        [_overlayView sizeToFit];\n"
+        "        CGFloat hudTop = 0.0;\n"
+        "#if !TARGET_OS_TV\n"
+        "        hudTop = MAX(self.view.safeAreaInsets.top, 4.0);\n"
+        "#endif\n"
+        "        [_overlayView setCenter:CGPointMake(self.view.frame.size.width / 2, hudTop + _overlayView.frame.size.height / 2)];\n"
+        "        [_overlayView setHidden:NO];\n"
+        "    }\n"
+        "    else {\n"
+        "        [_overlayView setHidden:YES];\n"
+        "    }\n"
+        "#if !TARGET_OS_TV\n"
+        "    [self syncGamepadBottomReservedHeight];\n"
+        "#endif",
+        "StreamFrameViewController updateOverlayText safe top & overlay sync",
+    )
+    sf_text = _replace_exact(
+        sf_text,
+        "- (void) returnToMainFrame {\n    _stopped = YES;",
+        "- (void) returnToMainFrame {\n    _stopped = YES;\n"
+        "#if !TARGET_OS_TV\n    [self releaseRightDockChord];\n#endif\n"
+        "    [_streamMan stopStream];",
+        "stop background PiP sessions on every return path",
+    )
+    sf_text = _replace_exact(
+        sf_text,
+        '    BOOL savePreference = preference.length > 0 && !_windowsSuperScreen.isEnabled;',
+        '    if (_windowsSuperScreen.isEnabled) preference = [preference stringByAppendingString:@".super"];\n'
+        '    BOOL savePreference = preference.length > 0 && !_windowsSuperScreen.virtualExtensionActive;',
+        "store virtual and physical resolutions separately",
+    )
+    sf_text = _replace_exact(
+        sf_text,
+        '    NSDictionary *saved = _triedSavedWindowsPhysicalMode ? nil : [self savedWindowsPhysicalMode];',
+        '    NSDictionary *physicalMode = _triedSavedWindowsPhysicalMode ? nil : [self savedWindowsPhysicalMode];\n'
+        '    NSString *superKey = [self.streamConfig.windowsPhysicalModePreferenceKey stringByAppendingString:@".super"];\n'
+        '    NSDictionary *superMode = (!_triedSavedWindowsPhysicalMode && superKey.length) ?\n'
+        '        [NSUserDefaults.standardUserDefaults dictionaryForKey:superKey] : nil;',
+        "lookup per-host super screen preference",
+    )
+    sf_text = _replace_exact(
+        sf_text,
+        '        BOOL canRestore = saved && detected.physicalDesktop && !detected.isEnabled;',
+        '        NSDictionary *saved = detected.isEnabled ? superMode : physicalMode;\n'
+        '        BOOL canRestore = saved && detected.physicalDesktop && !detected.virtualExtensionActive;',
+        "restore matching output and supported mode only",
+    )
+    sf_text = _replace_exact(
+        sf_text, '    [self layoutStreamViewport];\n    _streamMenuBackground.frame = _streamMenuPanel.bounds;',
+        '    [self layoutStreamViewport];\n'
+        '    if (_streamMenuOpen) {\n'
+        '        CGFloat previousWidth = _streamMenuWidth.constant;\n'
+        '        BOOL compact = _streamMenuHeader.hidden;\n'
+        '        [self updateStreamMenuLandscapeChrome];\n'
+        '        if (compact != _streamMenuHeader.hidden || fabs(previousWidth - _streamMenuWidth.constant) > 0.5)\n'
+        '            [self updateStreamMenuPage];\n'
+        '    }\n'
+        '    _streamMenuBackground.frame = _streamMenuPanel.bounds;',
+        "refresh open menu after rotation and split view resize",
+    )
+    sf_text = _replace_exact(
+        sf_text, '? 380.0 : (compact ? compactTarget : 300.0);',
+        '? MIN(380.0, MAX(1.0, safeWidth)) : (compact ? compactTarget : MIN(300.0, MAX(1.0, safeWidth)));',
+        "fit narrow split views",
+    )
+    sf_text = _replace_exact(
+        sf_text, 'BOOL twoCol = [self isCompactLandscapeStreamMenu] ||\n'
+        '                self.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPad;',
+        'BOOL twoCol = _streamMenuWidth.constant >= 360.0 && ([self isCompactLandscapeStreamMenu] ||\n'
+        '                self.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPad);',
+        "single-column input menu below 360pt",
+    )
+    stream_vc_file.write_text(sf_text, encoding="utf-8")
+
+    # 5. OnScreenControls.m: place SELECT and START in top-center safe zone away from
+    #    left handle, right dock, bottom shortcut bar, virtual WASD, and right-side FPS pads.
+    osc_file = checkout / "Limelight/Input/OnScreenControls.m"
+    osc_text = osc_file.read_text(encoding="utf-8")
+    osc_text = _replace_exact(
+        osc_text,
+        "    START_X = _controlArea.size.width * .95 + _controlArea.origin.x;\n"
+        "    START_Y = _controlArea.size.height * .9 + _controlArea.origin.y;\n"
+        "    SELECT_X = _controlArea.size.width * .05 + _controlArea.origin.x;\n"
+        "    SELECT_Y = _controlArea.size.height * .9 + _controlArea.origin.y;",
+        "#if !TARGET_OS_TV\n"
+        "    SELECT_X = _controlArea.size.width * .42 + _controlArea.origin.x;\n"
+        "    START_X = _controlArea.size.width * .58 + _controlArea.origin.x;\n"
+        "    SELECT_Y = _controlArea.size.height * .12 + _controlArea.origin.y;\n"
+        "    START_Y = _controlArea.size.height * .12 + _controlArea.origin.y;\n"
+        "#else\n"
+        "    START_X = _controlArea.size.width * .95 + _controlArea.origin.x;\n"
+        "    START_Y = _controlArea.size.height * .9 + _controlArea.origin.y;\n"
+        "    SELECT_X = _controlArea.size.width * .05 + _controlArea.origin.x;\n"
+        "    SELECT_Y = _controlArea.size.height * .9 + _controlArea.origin.y;\n"
+        "#endif",
+        "OnScreenControls setupExtendedGamepadControls top-center Start/Select",
+    )
+    osc_text = _replace_exact(
+        osc_text,
+        "    START_X = _controlArea.size.width * .95 + _controlArea.origin.x;\n"
+        "    START_Y = _controlArea.size.height * .95 + _controlArea.origin.y;\n"
+        "    SELECT_X = _controlArea.size.width * .05 + _controlArea.origin.x;\n"
+        "    SELECT_Y = _controlArea.size.height * .95 + _controlArea.origin.y;",
+        "#if !TARGET_OS_TV\n"
+        "    SELECT_X = _controlArea.size.width * .42 + _controlArea.origin.x;\n"
+        "    START_X = _controlArea.size.width * .58 + _controlArea.origin.x;\n"
+        "    SELECT_Y = _controlArea.size.height * .12 + _controlArea.origin.y;\n"
+        "    START_Y = _controlArea.size.height * .12 + _controlArea.origin.y;\n"
+        "#else\n"
+        "    START_X = _controlArea.size.width * .95 + _controlArea.origin.x;\n"
+        "    START_Y = _controlArea.size.height * .95 + _controlArea.origin.y;\n"
+        "    SELECT_X = _controlArea.size.width * .05 + _controlArea.origin.x;\n"
+        "    SELECT_Y = _controlArea.size.height * .95 + _controlArea.origin.y;\n"
+        "#endif",
+        "OnScreenControls setupGamepadControls top-center Start/Select",
+    )
+    osc_text = _replace_exact(
+        osc_text,
+        "    START_X = _controlArea.size.width * .9 + _controlArea.origin.x;\n"
+        "    START_Y = _controlArea.size.height * .9 + _controlArea.origin.y;\n"
+        "    SELECT_X = _controlArea.size.width * .1 + _controlArea.origin.x;\n"
+        "    SELECT_Y = _controlArea.size.height * .9 + _controlArea.origin.y;",
+        "#if !TARGET_OS_TV\n"
+        "    SELECT_X = _controlArea.size.width * .42 + _controlArea.origin.x;\n"
+        "    START_X = _controlArea.size.width * .58 + _controlArea.origin.x;\n"
+        "    SELECT_Y = _controlArea.size.height * .12 + _controlArea.origin.y;\n"
+        "    START_Y = _controlArea.size.height * .12 + _controlArea.origin.y;\n"
+        "#else\n"
+        "    START_X = _controlArea.size.width * .9 + _controlArea.origin.x;\n"
+        "    START_Y = _controlArea.size.height * .9 + _controlArea.origin.y;\n"
+        "    SELECT_X = _controlArea.size.width * .1 + _controlArea.origin.x;\n"
+        "    SELECT_Y = _controlArea.size.height * .9 + _controlArea.origin.y;\n"
+        "#endif",
+        "OnScreenControls setupComplexControls top-center Start/Select",
+    )
+    osc_text = _replace_exact(
+        osc_text, "    for (CALayer *layer in allControlLayers) {",
+        '    for (CALayer *layer in @[_aButton, _bButton, _xButton, _yButton]) [layer setValue:@"abxy" forKey:@"plLayoutGroup"];\n'
+        '    for (CALayer *layer in @[_upButton, _downButton, _leftButton, _rightButton]) [layer setValue:@"dpad" forKey:@"plLayoutGroup"];\n'
+        '    for (CALayer *layer in @[_leftStickBackground, _leftStick]) [layer setValue:@"ls" forKey:@"plLayoutGroup"];\n'
+        '    for (CALayer *layer in @[_rightStickBackground, _rightStick]) [layer setValue:@"rs" forKey:@"plLayoutGroup"];\n'
+        '    for (CALayer *layer in allControlLayers) {',
+        "mirror complete gamepad groups",
+    )
+    osc_file.write_text(osc_text, encoding="utf-8")
+
+    # 6. DiscoveryManager.h, DiscoveryWorker.m & DiscoveryManager.m:
+    #    - expose +[DiscoveryManager isProhibitedAddress:] for shared LAN/overlay check;
+    #    - keep loopback/unpaired activeAddress in DiscoveryWorker polling list;
+    #    - normalize LAN-only invite endpoints & allow TLS-verified DHCP LAN IP changes;
+    #    - localize prohibited-address guidance with PiuLink branding;
+    #    - refresh existing.state = StateOnline & activeAddress when re-discovering a saved host.
+    dm_hdr_file = checkout / "Limelight/Network/DiscoveryManager.h"
+    dm_hdr_text = dm_hdr_file.read_text(encoding="utf-8")
+    dm_hdr_text = _replace_exact(
+        dm_hdr_text,
+        "@interface DiscoveryManager : NSObject <MDNSCallback>",
+        "@interface DiscoveryManager : NSObject <MDNSCallback>\n\n"
+        "+ (BOOL)isProhibitedAddress:(NSString *)address;",
+        "DiscoveryManager.h expose isProhibitedAddress",
+    )
+    dm_hdr_file.write_text(dm_hdr_text, encoding="utf-8")
+
+    dw_file = checkout / "Limelight/Network/DiscoveryWorker.m"
+    dw_text = dw_file.read_text(encoding="utf-8")
+    dw_text = _replace_exact(
+        dw_text,
+        '#import "DiscoveryWorker.h"\n#import "PiuLinkInvite.h"',
+        '#import "DiscoveryWorker.h"\n#import "DiscoveryManager.h"\n#import "PiuLinkInvite.h"',
+        "DiscoveryWorker import DiscoveryManager.h",
+    )
+    dw_text = _replace_exact(
+        dw_text,
+        "    NSArray<NSString *> *bonjour = _host.bonjourAddresses;\n"
+        "    NSString *active = _host.activeAddress;\n"
+        "    if (_host.serverCert.length && active.length &&\n"
+        "        ([active isEqualToString:_host.localAddress] || [bonjour containsObject:active])) [array addObject:active];",
+        "    NSArray<NSString *> *bonjour = _host.bonjourAddresses;\n"
+        "    NSString *active = _host.activeAddress;\n"
+        "    NSString *activeHostOnly = active.length ? [Utils addressPortStringToAddress:active] : nil;\n"
+        "    BOOL activeIsLoopback = [activeHostOnly isEqualToString:@\"127.0.0.1\"] ||\n"
+        "        [activeHostOnly isEqualToString:@\"::1\"] ||\n"
+        "        (activeHostOnly.length && [activeHostOnly caseInsensitiveCompare:@\"localhost\"] == NSOrderedSame);\n"
+        "    if (active.length && (activeIsLoopback || !_host.serverCert.length ||\n"
+        "        [active isEqualToString:_host.localAddress] || [bonjour containsObject:active])) {\n"
+        "        [array addObject:active];\n"
+        "    }",
+        "DiscoveryWorker getHostAddressList preserve loopback & unpaired activeAddress",
+    )
+    dw_text = _replace_exact(
+        dw_text,
+        "        if (_host.serverCert.length && local.length) {\n"
+        "            NSString *address = [Utils addressPortStringToAddress:local];\n"
+        "            for (NSString *route in invited) {\n"
+        "                if ([address isEqualToString:[Utils addressPortStringToAddress:route]]) {\n"
+        "                    [localRoutes insertObject:local atIndex:0];\n"
+        "                    break;\n"
+        "                }\n"
+        "            }\n"
+        "        }",
+        "        if (_host.serverCert.length && local.length) {\n"
+        "            NSString *localHostOnly = [Utils addressPortStringToAddress:local];\n"
+        "            if (localHostOnly.length && ![DiscoveryManager isProhibitedAddress:localHostOnly]) {\n"
+        "                [localRoutes insertObject:local atIndex:0];\n"
+        "            }\n"
+        "        }\n"
+        "        if (_host.serverCert.length && _host.activeAddress.length) {\n"
+        "            NSString *actHostOnly = [Utils addressPortStringToAddress:_host.activeAddress];\n"
+        "            if (actHostOnly.length && ![DiscoveryManager isProhibitedAddress:actHostOnly]) {\n"
+        "                [localRoutes insertObject:_host.activeAddress atIndex:0];\n"
+        "            }\n"
+        "        }",
+        "DiscoveryWorker lanOnly paired DHCP route retention",
+    )
+    dw_file.write_text(dw_text, encoding="utf-8")
+
+    dm_file = checkout / "Limelight/Network/DiscoveryManager.m"
+    dm_text = dm_file.read_text(encoding="utf-8")
+    dm_text = _replace_exact(
+        dm_text,
+        "    NSString* prohibitedAddressMessage = [NSString stringWithFormat: @\"PiuLink only supports adding PCs on your local network on %s.\",\n"
+        "    #if TARGET_OS_TV\n"
+        "                                   \"tvOS\"\n"
+        "    #else\n"
+        "                                   \"iOS\"\n"
+        "    #endif\n"
+        "                             ];",
+        "#if TARGET_OS_TV\n"
+        "    NSString* prohibitedAddressMessage = @\"PiuLink only supports adding PCs on your local network on tvOS.\";\n"
+        "#else\n"
+        "    NSString* prohibitedAddressMessage = PLClientText(\n"
+        "        @\"Direct IP connection supports local network (LAN / VPN) addresses only. For cross-network access, enter the host's 9-digit PiuLink remote code or paste an invitation link.\",\n"
+        "        @\"直连地址仅支持同一局域网或组网地址；跨网远控请输入对方电脑 PiuLink 首页的 9 位远控码或粘贴邀请链接。\");\n"
+        "#endif",
+        "DiscoveryManager localized PiuLink prohibitedAddressMessage",
+    )
+    dm_text = _replace_exact(
+        dm_text,
+        "        if (!invitation) {\n"
+        "            NSString *saved = [PiuLinkInvite savedLink:host.uuid];\n"
+        "            if ([PiuLinkInvite isLANOnly:saved] && ![[PiuLinkInvite localAddresses:saved] containsObject:hostAddress]) {\n"
+        "                callback(nil, PLClientText(@\"This host uses a local invitation. Use one of its invited endpoints or add a new invitation.\",\n"
+        "                                            @\"这台主机使用局域网邀请。请使用邀请中的连接地址和端口，或添加新邀请。\"));\n"
+        "                return;\n"
+        "            }\n"
+        "        }",
+        "        if (!invitation) {\n"
+        "            NSString *saved = [PiuLinkInvite savedLink:host.uuid];\n"
+        "            if ([PiuLinkInvite isLANOnly:saved]) {\n"
+        "                NSArray<NSString *> *invRoutes = [PiuLinkInvite localAddresses:saved];\n"
+        "                BOOL matchedLanInvite = [invRoutes containsObject:hostAddress];\n"
+        "                if (!matchedLanInvite) {\n"
+        "                    NSString *candHost = [Utils addressPortStringToAddress:hostAddress];\n"
+        "                    uint16_t candPort = [Utils addressPortStringToPort:hostAddress] ?: PLGameStreamDedicatedHTTPPort;\n"
+        "                    for (NSString *invRoute in invRoutes) {\n"
+        "                        NSString *invHost = [Utils addressPortStringToAddress:invRoute];\n"
+        "                        uint16_t invPort = [Utils addressPortStringToPort:invRoute] ?: PLGameStreamDedicatedHTTPPort;\n"
+        "                        if (candHost.length && [candHost caseInsensitiveCompare:invHost] == NSOrderedSame &&\n"
+        "                            (candPort == invPort ||\n"
+        "                             (candPort == PLGameStreamDedicatedHTTPPort && invPort == PLGameStreamLegacyHTTPPort) ||\n"
+        "                             (candPort == PLGameStreamLegacyHTTPPort && invPort == PLGameStreamDedicatedHTTPPort))) {\n"
+        "                            matchedLanInvite = YES;\n"
+        "                            break;\n"
+        "                        }\n"
+        "                    }\n"
+        "                }\n"
+        "                if (!matchedLanInvite && !prohibitedAddress) {\n"
+        "                    TemporaryHost *knownHost = [self getHostInDiscovery:host.uuid];\n"
+        "                    if (knownHost.serverCert.length > 0) {\n"
+        "                        ServerInfoResponse *verified = [DiscoveryWorker verifiedInfoAtAddress:hostAddress\n"
+        "                                                                                    httpsPort:host.httpsPort\n"
+        "                                                                                  certificate:knownHost.serverCert\n"
+        "                                                                                       hostID:host.uuid];\n"
+        "                        if ([verified isStatusOk]) {\n"
+        "                            matchedLanInvite = YES;\n"
+        "                        }\n"
+        "                    } else {\n"
+        "                        // Unpaired manual LAN IP entry supersedes a stale unpaired LAN-only invite.\n"
+        "                        [PiuLinkInvite saveLink:nil uuid:host.uuid];\n"
+        "                        matchedLanInvite = YES;\n"
+        "                    }\n"
+        "                }\n"
+        "                if (!matchedLanInvite) {\n"
+        "                    callback(nil, PLClientText(@\"This host uses a local invitation. Use one of its invited endpoints or add a new invitation.\",\n"
+        "                                                @\"这台主机使用局域网邀请。请使用邀请中的连接地址和端口，或添加新邀请。\"));\n"
+        "                    return;\n"
+        "                }\n"
+        "            }\n"
+        "        }",
+        "DiscoveryManager lanOnly normalized port & DHCP LAN IP verification",
+    )
+    dm_text = _replace_exact(
+        dm_text,
+        "            if (![self addHostToDiscovery:host]) {\n"
+        "                TemporaryHost *existing = [self getHostInDiscovery:host.uuid];\n"
+        "#if !TARGET_OS_TV\n"
+        "                existing.companionPortDiscoveryHint = host.companionPortDiscoveryHint;\n"
+        "#endif\n"
+        "                if (existing && host.httpsPort) {\n"
+        "                    // A manual refresh can change the route while retaining the previously trusted certificates.\n"
+        "                    existing.httpsPort = host.httpsPort;\n"
+        "                    if (host.requiresDeviceAccess) existing.requiresDeviceAccess = YES;\n"
+        "                    [[[DataManager alloc] init] updateHost:existing];\n"
+        "                }",
+        "            if (![self addHostToDiscovery:host]) {\n"
+        "                TemporaryHost *existing = [self getHostInDiscovery:host.uuid];\n"
+        "#if !TARGET_OS_TV\n"
+        "                existing.companionPortDiscoveryHint = host.companionPortDiscoveryHint;\n"
+        "#endif\n"
+        "                if (existing) {\n"
+        "                    if (host.activeAddress.length) existing.activeAddress = host.activeAddress;\n"
+        "                    if (host.localAddress.length) existing.localAddress = host.localAddress;\n"
+        "                    if (host.address.length) existing.address = host.address;\n"
+        "                    if (host.httpsPort) existing.httpsPort = host.httpsPort;\n"
+        "                    if (host.requiresDeviceAccess) existing.requiresDeviceAccess = YES;\n"
+        "                    existing.state = StateOnline;\n"
+        "                    [[[DataManager alloc] init] updateHost:existing];\n"
+        "                }",
+        "DiscoveryManager refresh saved host StateOnline & activeAddress",
+    )
+    dm_file.write_text(dm_text, encoding="utf-8")
 
 
 if __name__ == "__main__":

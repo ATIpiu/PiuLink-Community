@@ -17,8 +17,9 @@ mod tests {
         encode_frame, encode_pid_payload, encode_resize_payload, extract_preview, read_frame,
         write_frame, CreateTerminalSessionRequest, IncrementalFrameReader, PollFrame,
         TerminalRingBuffer, TerminalSessionInfo, TerminalSessionsResponse,
-        TerminalTranscriptResponse, FRAME_EXIT, FRAME_INPUT, FRAME_META, FRAME_OUTPUT, FRAME_PING,
-        FRAME_PONG, FRAME_RESIZE, MAX_FRAME_PAYLOAD_BYTES, UPGRADE_PROTOCOL,
+        TerminalTranscriptResponse, Utf8ChunkStitcher, FRAME_EXIT, FRAME_INPUT, FRAME_META,
+        FRAME_OUTPUT, FRAME_PING, FRAME_PONG, FRAME_RESIZE, MAX_FRAME_PAYLOAD_BYTES,
+        UPGRADE_PROTOCOL,
     };
     use base64::Engine as _;
     use piulink_host_core::companion::{TerminalHttpRequest, TerminalHttpStream};
@@ -226,6 +227,57 @@ mod tests {
         assert_eq!(ring.snapshot(Some(4)), b"abcd");
         ring.append(b"0123456789XYZ");
         assert_eq!(ring.snapshot(None), b"3456789XYZ");
+    }
+
+    #[test]
+    fn ring_buffer_aligns_multibyte_utf8_and_partial_ansi_csi_on_wrap_and_tail() {
+        // 16-byte ring buffer with 24-byte Chinese text "终端中文输出测试" (8 chars * 3 bytes):
+        // raw 16-byte tail starts in the middle of a 3-byte codepoint; snapshot must trim
+        // leading continuation bytes and return valid UTF-8 with zero U+FFFD!
+        let mut ring = TerminalRingBuffer::new(16);
+        ring.append("终端中文输出测试".as_bytes());
+        let snap = ring.snapshot(None);
+        let text = std::str::from_utf8(&snap).expect("snapshot must be valid UTF-8");
+        assert_eq!(text, "文输出测试");
+
+        // Tail slice landing inside a 4-byte emoji ("🚀" = 4 bytes) must also align cleanly.
+        let mut emoji_ring = TerminalRingBuffer::new(32);
+        emoji_ring.append("状态🚀正常".as_bytes());
+        let tail = emoji_ring.snapshot(Some(8)); // cuts inside 🚀
+        let tail_text = std::str::from_utf8(&tail).expect("tail snapshot must be valid UTF-8");
+        assert_eq!(tail_text, "正常");
+
+        // Partial ANSI CSI sequence split across wraparound (`\x1b[38;2;255;128;0m中文`)
+        // must trim the orphan CSI parameter/final bytes instead of leaking `128;0m` garbage.
+        let mut csi_ring = TerminalRingBuffer::new(14);
+        csi_ring.append("\x1b[38;2;255;128;0m中文".as_bytes());
+        let csi_snap = csi_ring.snapshot(None);
+        assert_eq!(std::str::from_utf8(&csi_snap).unwrap(), "中文");
+    }
+
+    #[test]
+    fn utf8_chunk_stitcher_reassembles_multibyte_chars_across_8kib_conpty_boundaries() {
+        let mut payload = vec![b'a'; 8188];
+        payload.extend_from_slice(b"\r\n"); // reaches byte 8190
+        payload.extend_from_slice("中文状态正常\r\n".as_bytes()); // '中' straddles byte 8192 (2 bytes in chunk1, 1 byte in chunk2)
+        let (chunk1, chunk2) = payload.split_at(8192);
+
+        let mut stitcher = Utf8ChunkStitcher::new();
+        let out1 = stitcher.push(chunk1);
+        let out2 = stitcher.push(chunk2);
+        assert!(stitcher.finish().is_empty());
+
+        let s1 = std::str::from_utf8(&out1).expect("chunk1 output must be valid UTF-8");
+        let s2 = std::str::from_utf8(&out2).expect("chunk2 output must be valid UTF-8");
+        assert_eq!(s1.len(), 8190);
+        assert_eq!(s2, "中文状态正常\r\n");
+
+        let mut ring = TerminalRingBuffer::new(16 * 1024);
+        ring.append(&out1);
+        ring.append(&out2);
+        let preview = extract_preview("", &ring.snapshot(Some(1024)));
+        assert!(!preview.contains('\u{FFFD}'), "preview contained mojibake: {preview}");
+        assert!(preview.ends_with("中文状态正常"), "got preview: {preview}");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "piulink-linux-host"
-version = "0.8.7"
+version = "0.8.8"
 edition = "2021"
 license = "MIT"
 
@@ -29,6 +29,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 x509-parser = "0.18"
 zeroize = "1"
 piulink-client-app = { path = "../../../crates/piulink-client-app" }
+piulink-tunnel = { path = "../../../engines/rust/tunnel" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

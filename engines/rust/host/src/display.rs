@@ -18,6 +18,64 @@ mod mode_lease;
 #[path = "display_ccd.rs"]
 mod ccd;
 pub(crate) use ccd::safe_owned_monitor_detach;
+
+/// Emergency pure-CCD fallback when `PiuLink.Host.exe` is unavailable: activates all available
+/// physical monitors and detaches `ROOT#DISPLAY#PIULINK` so `safe_owned_monitor_detach()` succeeds
+/// before disabling the owned virtual display driver.
+pub(crate) fn activate_physical_and_detach_owned_monitor() -> anyhow::Result<bool> {
+    use windows_sys::Win32::Devices::Display::{
+        DisplayConfigGetDeviceInfo, DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+        DISPLAYCONFIG_DEVICE_INFO_HEADER, QDC_ALL_PATHS, QDC_VIRTUAL_MODE_AWARE, SDC_APPLY,
+    };
+    if safe_owned_monitor_detach().unwrap_or(false) {
+        return Ok(true);
+    }
+    let (paths, _) = ccd::query(QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE)?;
+    let mut physical_ids = Vec::new();
+    for path in paths {
+        if path.targetInfo.targetAvailable != 1
+            || !ccd::is_physical_output_technology(path.targetInfo.outputTechnology)
+        {
+            continue;
+        }
+        let mut adapter = DISPLAYCONFIG_ADAPTER_NAME::default();
+        adapter.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+            size: size_of::<DISPLAYCONFIG_ADAPTER_NAME>() as u32,
+            adapterId: path.targetInfo.adapterId,
+            id: 0,
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut adapter.header) } != 0 {
+            continue;
+        }
+        if ccd::is_owned_adapter_path(&ccd::text(&adapter.adapterDevicePath)) {
+            continue;
+        }
+        let Ok(interface) = ccd::monitor_path(&path) else {
+            continue;
+        };
+        if interface.trim().is_empty() {
+            continue;
+        }
+        let id = display_id(&interface, instance_and_edid(&interface).as_ref());
+        if !physical_ids.contains(&id) {
+            physical_ids.push(id);
+        }
+    }
+    if physical_ids.is_empty() {
+        return Ok(false);
+    }
+    let groups: Vec<Vec<&str>> = physical_ids.iter().map(|id| vec![id.as_str()]).collect();
+    let ccd_paths = topology_paths::build(&groups)?;
+    let mut status = topology_paths::set_status(&ccd_paths, SDC_APPLY | topology_paths::DATABASE)?;
+    if status != 0 {
+        status = topology_paths::set_status(&ccd_paths, SDC_APPLY | topology_paths::SUPPLIED)?;
+    }
+    if status != 0 {
+        ccd::sdk(status)?;
+    }
+    safe_owned_monitor_detach()
+}
 #[path = "display_inventory.rs"]
 mod inventory;
 pub(crate) use inventory::management_displays;

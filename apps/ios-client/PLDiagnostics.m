@@ -520,10 +520,27 @@ static void showUploadForm(UIViewController *owner, NSString *draft) {
             return;
         }
         diagnosticUploadInFlight = YES;
+        UIViewController *uploadOwner = weakOwner;
+        UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+        spinner.accessibilityLabel = @"正在上传诊断日志";
+        spinner.translatesAutoresizingMaskIntoConstraints = NO;
+        if (uploadOwner.viewIfLoaded.window) {
+            [uploadOwner.view addSubview:spinner];
+            [NSLayoutConstraint activateConstraints:@[
+                [spinner.centerXAnchor constraintEqualToAnchor:uploadOwner.view.centerXAnchor],
+                [spinner.centerYAnchor constraintEqualToAnchor:uploadOwner.view.centerYAnchor],
+            ]];
+            [spinner startAnimating];
+        }
         [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
         sendUploadRequest(req, 2, ^(BOOL accepted, NSString *idText, NSInteger statusCode, NSString *detail) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 diagnosticUploadInFlight = NO;
+                [spinner stopAnimating];
+                [spinner removeFromSuperview];
+                UIViewController *current = weakOwner;
+                if (!current.viewIfLoaded.window || current.isBeingDismissed || current.presentedViewController ||
+                    (current.navigationController && current.navigationController.visibleViewController != current)) return;
                 NSString *failureMessage = statusCode == 429
                     ? @"提交过于频繁，请稍后重试，本机记录已保留。"
                     : (statusCode == 400 && detail.length > 0

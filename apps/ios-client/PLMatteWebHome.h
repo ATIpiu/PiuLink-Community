@@ -76,7 +76,7 @@ static NSDictionary<NSString *, NSNumber *> *PLMatteWebCommands(void) {
 }
 - (instancetype)initWithPage:(NSURL *)page settings:(NSDictionary *)settings {
     WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
-    configuration.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+    configuration.websiteDataStore = WKWebsiteDataStore.defaultDataStore;
     configuration.preferences.javaScriptCanOpenWindowsAutomatically = NO;
     WKUserContentController *content = configuration.userContentController;
     PLMatteWebMessageSink *sink = [PLMatteWebMessageSink new];
@@ -212,7 +212,32 @@ static NSDictionary<NSString *, NSNumber *> *PLMatteWebCommands(void) {
          "padding-right:max(var(--safe-right,0px),env(safe-area-inset-right,0px))!important}"
          "#piulink-app #p-home-scroll{margin-bottom:0!important;padding-bottom:24px!important}"
          "#piulink-app .p-scroll-cue{white-space:nowrap!important;max-width:calc(100vw - 32px)!important;"
-         "bottom:max(12px,calc(max(var(--safe-bottom,0px),env(safe-area-inset-bottom,0px)) + 4px))!important}";
+         "bottom:max(12px,calc(max(var(--safe-bottom,0px),env(safe-area-inset-bottom,0px)) + 4px))!important}"
+         "#piulink-app .p-scroll-cue.is-hidden{display:none!important;pointer-events:none!important}"
+         "#piulink-app .p-hero-code-input{padding-right:54px!important;text-overflow:ellipsis!important}"
+         "#piulink-app .p-hero-pwd-input{padding-right:42px!important;text-overflow:ellipsis!important}"
+         "#piulink-app .p-hero-input::placeholder{font-size:13px!important}"
+         "@media(max-width:540px){"
+         "#piulink-app .p-device-row{gap:8px!important}"
+         "#piulink-app .p-device-main{display:grid!important;grid-template-columns:auto minmax(0,1fr)!important;grid-template-rows:auto auto!important;column-gap:10px!important;row-gap:2px!important;align-items:center!important;padding:8px 4px!important}"
+         "#piulink-app .p-device-main .p-dev-thumb{grid-row:1/span 2!important;grid-column:1!important}"
+         "#piulink-app .p-device-main .p-device-name{grid-row:1!important;grid-column:2!important;width:100%!important;min-width:0!important;font-size:14px!important}"
+         "#piulink-app .p-device-main .p-device-meta{grid-row:2!important;grid-column:2!important;font-size:12px!important}"
+         "}"
+         "@media(max-height:480px){"
+         "#piulink-app #p-overlay{align-items:center!important;padding:6px max(12px,env(safe-area-inset-left,0px)) 6px max(12px,env(safe-area-inset-right,0px))!important}"
+         "#piulink-app #p-modal,#piulink-app.p-heavy-modal #p-modal{max-width:min(680px,calc(100vw - 24px))!important;width:min(680px,calc(100vw - 24px))!important;min-height:0!important;height:auto!important;max-height:calc(100dvh - 12px)!important;display:flex!important;flex-direction:column!important}"
+         "#piulink-app #p-modal .p-modal-body,#piulink-app .p-flat-settings-body{flex:1 1 auto!important;min-height:0!important;overflow-y:auto!important;-webkit-overflow-scrolling:touch!important}"
+         "#piulink-app .p-flat-settings-head,#piulink-app .p-modal-head{padding:8px 14px 6px!important;flex:none!important}"
+         "#piulink-app .p-ios-status-card{display:none!important}"
+         "#piulink-app .p-flat-tabs{margin:0 14px 4px!important;padding:2px!important;flex:none!important}"
+         "#piulink-app .p-flat-tab{min-height:28px!important;font-size:12.5px!important}"
+         "#piulink-app .p-flat-settings-body{padding:8px 14px 14px!important;gap:8px!important}"
+         "#piulink-app .p-waiting-pill{padding:7px 12px!important;margin-bottom:6px!important}"
+         "#piulink-app .p-approval-actions{display:flex!important;flex-direction:row!important;gap:8px!important;margin-top:8px!important}"
+         "#piulink-app .p-approval-actions .p-btn{flex:1 1 0%!important;min-height:38px!important}"
+         "#piulink-app .p-modal-foot{padding:8px 14px!important;flex:none!important}"
+         "}";
     NSString *v66Script = [NSString stringWithFormat:
         @"(()=>{if(document.getElementById('pl-ios-v66-theme'))return;"
          "const s=document.createElement('style');s.id='pl-ios-v66-theme';s.textContent=%@;"

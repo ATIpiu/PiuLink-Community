@@ -14,16 +14,23 @@ enum SurroundCapture {
     private struct Route: Equatable {
         let device: AudioObjectID
         let stream: AudioObjectID
+        let streamIndex: Int
         let uid: String
         let sampleRate: Double
         let order: [Int]
     }
 
-    static func channelCount() -> Int { route()?.order.count ?? 2 }
+    // Report supported transport layouts. A stereo endpoint still feeds real
+    // front L/R audio when a client explicitly negotiates 5.1 or 7.1.
+    static func channelCount() -> Int { route() == nil ? 2 : 8 }
+
+    static func transportOrder(_ channels: Int, source: [Int]) -> [Int] {
+        Array(source.prefix(channels)) + Array(repeating: -1, count: max(0, channels - source.count))
+    }
 
     static func run(channels: Int, muteLocal: Bool = false) throws {
-        guard (channels == 6 || channels == 8), let route = route(), route.order.count >= channels else {
-            throw Failure(message: "The selected system output does not have the requested 48 kHz surround layout.")
+        guard (channels == 6 || channels == 8), let route = route() else {
+            throw Failure(message: "The selected system output has no compatible stereo or surround stream.")
         }
         var output = stat()
         let pipeFlags = fcntl(STDOUT_FILENO, F_GETFL)
@@ -33,7 +40,7 @@ enum SurroundCapture {
         }
         _ = signal(SIGPIPE, SIG_IGN)
 
-        let description = CATapDescription(excludingProcesses: excludedProcesses(), deviceUID: route.uid, stream: 0)
+        let description = CATapDescription(excludingProcesses: excludedProcesses(), deviceUID: route.uid, stream: UInt(route.streamIndex))
         description.name = "PiuLink Surround Capture"
         description.isPrivate = true
         description.isExclusive = true
@@ -61,7 +68,7 @@ enum SurroundCapture {
         try check(AudioHardwareCreateAggregateDevice(composition as CFDictionary, &aggregate), "Create the private input device")
         defer { AudioHardwareDestroyAggregateDevice(aggregate) }
 
-        let buffer = PCMBuffer(sourceChannels: route.order.count, order: Array(route.order.prefix(channels)))
+        let buffer = PCMBuffer(sourceChannels: route.order.count, order: transportOrder(channels, source: route.order))
         let context = Unmanaged.passRetained(buffer)
         defer { context.release() }
         var callback: AudioDeviceIOProcID?
@@ -90,17 +97,7 @@ enum SurroundCapture {
         var resampler: AVAudioConverter?
         var resampledSamples = [Float]()
         if abs(route.sampleRate - 48_000) > 1.0 {
-            guard let srcFmt = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: route.sampleRate,
-                channels: AVAudioChannelCount(channels),
-                interleaved: true
-            ), let dstFmt = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: 48_000,
-                channels: AVAudioChannelCount(channels),
-                interleaved: true
-            ), let conv = AVAudioConverter(from: srcFmt, to: dstFmt) else {
+            guard let conv = surroundResampler(sampleRate: route.sampleRate, channels: channels) else {
                 throw Failure(message: "Unable to create surround resampler from \(route.sampleRate) Hz to 48000 Hz.")
             }
             resampler = conv
@@ -496,15 +493,34 @@ enum SurroundCapture {
             ?? property(system, kAudioHardwarePropertyDefaultOutputDevice, initial: kAudioObjectUnknown)
         guard let device, device != kAudioObjectUnknown,
               let uid = string(device, kAudioDevicePropertyDeviceUID), !uid.isEmpty,
-              let streams = objects(device, kAudioDevicePropertyStreams, scope: output), !streams.isEmpty,
-              let labels = channelLabels(device), let order = gameStreamOrder(labels) else { return nil }
-        // Support multi-stream DAC/HDMI/virtual outputs by selecting the matching surround stream.
-        guard let match = streams.lazy.compactMap({ stream -> (AudioObjectID, AudioStreamBasicDescription)? in
+              let streams = objects(device, kAudioDevicePropertyStreams, scope: output), !streams.isEmpty else { return nil }
+        let surroundOrder = channelLabels(device).flatMap(gameStreamOrder)
+        var stereo: Route?
+        for (index, stream) in streams.enumerated() {
             guard let format = property(stream, kAudioStreamPropertyVirtualFormat, initial: AudioStreamBasicDescription()),
-                  isFloatPCM(format), format.mChannelsPerFrame == labels.count else { return nil }
-            return (stream, format)
-        }).first else { return nil }
-        return Route(device: device, stream: match.0, uid: uid, sampleRate: match.1.mSampleRate, order: order)
+                  isFloatPCM(format), format.mSampleRate > 0 else { continue }
+            if let order = surroundOrder, format.mChannelsPerFrame == order.count {
+                return Route(device: device, stream: stream, streamIndex: index, uid: uid,
+                             sampleRate: format.mSampleRate, order: order)
+            }
+            if format.mChannelsPerFrame == 2 && stereo == nil {
+                stereo = Route(device: device, stream: stream, streamIndex: index, uid: uid,
+                               sampleRate: format.mSampleRate, order: [0, 1])
+            }
+        }
+        return stereo
+    }
+
+    private static func surroundResampler(sampleRate: Double, channels: Int) -> AVAudioConverter? {
+        // Non-stereo formats require an explicit layout. PCMBuffer has already
+        // placed the speakers in wire order, so preserve the discrete indices.
+        guard channels == 6 || channels == 8,
+              let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | UInt32(channels)) else { return nil }
+        let src = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
+                                interleaved: true, channelLayout: layout)
+        let dst = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000,
+                                interleaved: true, channelLayout: layout)
+        return AVAudioConverter(from: src, to: dst)
     }
 
     private static func isFloatPCM(_ format: AudioStreamBasicDescription) -> Bool {
@@ -512,7 +528,7 @@ enum SurroundCapture {
         let planar = flags & kAudioFormatFlagIsNonInterleaved != 0
         return format.mFormatID == kAudioFormatLinearPCM &&
             (8_000...768_000).contains(format.mSampleRate) &&
-            (format.mChannelsPerFrame == 6 || format.mChannelsPerFrame == 8) &&
+            (format.mChannelsPerFrame == 2 || format.mChannelsPerFrame == 6 || format.mChannelsPerFrame == 8) &&
             format.mBitsPerChannel == 32 && format.mFramesPerPacket == 1 &&
             format.mBytesPerFrame == (planar ? 4 : 4 * format.mChannelsPerFrame) &&
             flags & kAudioFormatFlagIsFloat != 0 && flags & kAudioFormatFlagIsPacked != 0 &&
@@ -649,6 +665,10 @@ enum SurroundCapture {
             withUnsafeTemporaryAllocation(of: UnsafePointer<Float>?.self, capacity: channelCount) { channels in
                 for position in 0..<channelCount {
                     let channel = order[position]
+                    if channel < 0 || channel >= sourceChannels {
+                        channels[position] = nil
+                        continue
+                    }
                     let sound = buffers[interleaved ? 0 : channel].mData!.assumingMemoryBound(to: Float.self)
                     channels[position] = UnsafePointer(sound.advanced(by: interleaved ? channel : 0))
                 }
@@ -656,7 +676,7 @@ enum SurroundCapture {
                     let source = frame * sourceStride
                     let slot = Int((w &+ UInt64(frame)) & UInt64(Self.frameMask)) * channelCount
                     for position in 0..<channelCount {
-                        samples[slot + position] = channels[position]![source]
+                        samples[slot + position] = channels[position]?[source] ?? 0
                     }
                 }
             }

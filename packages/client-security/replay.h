@@ -10,7 +10,8 @@
 // `window->newest` and cause denial-of-service.
 typedef struct { uint64_t seen; uint32_t newest; } PlReplayWindow;
 static inline bool pl_accept_authenticated(PlReplayWindow *window, uint32_t seq) {
-    if (!window || seq == 0) return false;
+    // Sequence numbers start at zero on some hosts. The seen bit marks initialization.
+    if (!window) return false;
     if (!window->seen) {
         if (seq > PL_REPLAY_MAX_JUMP) return false;
         window->seen = 1;

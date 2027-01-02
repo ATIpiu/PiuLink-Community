@@ -17,6 +17,7 @@ final class GameHudController {
     private final Game game;
     private final Handler refreshHandler = new Handler(Looper.getMainLooper());
     private boolean tickerRunning;
+    private long lastLogMs;
     private final Runnable ticker = new Runnable() {
         @Override
         public void run() {
@@ -68,7 +69,11 @@ final class GameHudController {
                     "高级 HUD 已关闭，停止记录串流详细日志", null, null);
         }
         if (visible) {
-            refreshRustHudNow(false);
+            if (!PiuLinkRustBridge.nativeIsNdkVideoActive() && game.lastJavaHud != null) {
+                game.onPerfUpdate(game.lastJavaHud);
+            } else {
+                refreshRustHudNow(false);
+            }
             startTicker();
             if (game.performanceOverlayView.hasRows() && !game.isHidingOverlays && !game.streamMenuOpen) {
                 game.performanceOverlayView.setVisibility(View.VISIBLE);
@@ -96,6 +101,17 @@ final class GameHudController {
 
     void refreshRustHudNow(boolean allowLog) {
         if (game.performanceOverlayView == null || game.hudMode == Game.HUD_MODE_OFF) return;
+        long now = SystemClock.elapsedRealtime();
+        boolean sample = allowLog && game.hudMode == Game.HUD_MODE_DETAILED && game.connected
+                && !game.streamPageStopped && (lastLogMs == 0 || now - lastLogMs >= 10000);
+        if (!PiuLinkRustBridge.nativeIsNdkVideoActive()) {
+            // Java renderer owns structured rows and drains input counters once.
+            if (sample && game.lastJavaHud != null && !game.lastJavaHud.metrics.isEmpty()) {
+                LimeLog.infoEvent("stream.hud.detailed_stats", "stream-hud", game.lastJavaHud.metrics, null, null);
+                lastLogMs = now;
+            }
+            return;
+        }
         long packedRtt = MoonBridge.getEstimatedRttInfo();
         int rttMs = packedRtt >= 0 ? (int) (packedRtt >> 32) : 0;
         int rttVarMs = packedRtt >= 0 ? (int) (packedRtt & 0xffffffffL) : 0;
@@ -117,15 +133,15 @@ final class GameHudController {
         }
         String formatted = PiuLinkRustBridge.nativeFormatHud(
                 modeKey(game.hudMode), rttMs, rttVarMs, targetKbps, route, extra);
-        if (formatted != null && !formatted.isEmpty()
-                && !game.performanceOverlayView.hasStructuredRows()) {
+        if (formatted != null && !formatted.isEmpty()) {
             game.performanceOverlayView.setText(formatted);
             if (!game.isHidingOverlays && !game.streamMenuOpen && game.performanceOverlayView.hasRows()) {
                 game.performanceOverlayView.setVisibility(View.VISIBLE);
                 game.updatePerformanceOverlayGeometry();
             }
         }
-        if (allowLog && game.hudMode == Game.HUD_MODE_DETAILED && game.connected && !game.streamPageStopped) {
+        if (sample) {
+            lastLogMs = now;
             String logLine = PiuLinkRustBridge.nativeFormatHudLogLine(
                     rttMs, rttVarMs, targetKbps, route);
             if (logLine != null && !logLine.isEmpty()) {

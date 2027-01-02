@@ -464,8 +464,12 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
 
     private static void rememberGlobalStreamFps(Context context, int fps) {
         if (context == null || fps <= 0) return;
-        android.preference.PreferenceManager.getDefaultSharedPreferences(context).edit()
-                .putString("list_fps", String.valueOf(fps)).apply();
+        SharedPreferences.Editor editor = android.preference.PreferenceManager.getDefaultSharedPreferences(context).edit()
+                .putString("list_fps", String.valueOf(fps));
+        if (fps > 60) {
+            editor.putBoolean(PreferenceConfiguration.UNLOCK_FPS_STRING, true);
+        }
+        editor.apply();
     }
 
     /**
@@ -1272,12 +1276,7 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
         refreshButton.setMinWidth(0);
         refreshButton.setMinimumWidth(0);
         refreshButton.setPadding(padding * 2 / 3, padding / 4, padding * 2 / 3, padding / 4);
-        android.graphics.drawable.GradientDrawable refreshPill = new android.graphics.drawable.GradientDrawable();
-        refreshPill.setColor(ContextCompat.getColor(activity, R.color.piulink_surface_secondary));
-        refreshPill.setCornerRadius(padding);
-        refreshPill.setStroke(Math.max(1, Math.round(activity.getResources().getDisplayMetrics().density)),
-                ContextCompat.getColor(activity, R.color.airbuddy_input_rim));
-        refreshButton.setBackground(refreshPill);
+        refreshButton.setBackgroundResource(R.drawable.bg_sheet_choice_pill);
         FluidMotion.installPressSpring(refreshButton);
 
         LinearLayout summaryRow = new LinearLayout(activity);
@@ -1298,7 +1297,6 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
 
         ListView displayList = new ListView(activity);
         displayList.setChoiceMode(ListView.CHOICE_MODE_SINGLE);
-        displayList.setSelector(android.R.color.transparent);
         displayList.setDivider(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
         displayList.setDividerHeight(Math.max(1, padding / 3));
         displayList.setBackgroundColor(android.graphics.Color.TRANSPARENT);
@@ -1433,7 +1431,7 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
             alertDialog.dismiss();
             chooseRequest(activity, hostId, hostAddress, beforeConnection, selected);
         });
-        installTvDialogNavigation(alertDialog, displayList, -1);
+        installTvDialogNavigation(alertDialog, displayList, applyButton, selectedRow);
         alertDialog.show();
     }
 
@@ -1665,7 +1663,6 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
         int padding = Math.round(18 * activity.getResources().getDisplayMetrics().density);
         ListView modeList = new ListView(activity);
         modeList.setChoiceMode(ListView.CHOICE_MODE_SINGLE);
-        modeList.setSelector(android.R.color.transparent);
         modeList.setDivider(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
         modeList.setDividerHeight(Math.max(1, padding / 3));
         modeList.setBackgroundColor(android.graphics.Color.TRANSPARENT);
@@ -1743,11 +1740,11 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
             else saveAndAccept(activity, hostId, selected, display, true,
                     mode.width, mode.height, mode.fps, scale);
         });
-        installTvDialogNavigation(dialog, modeList, chosen[0]);
+        installTvDialogNavigation(dialog, modeList, applyButton, chosen[0]);
         dialog.show();
     }
     /** Makes system dialogs predictable and visibly navigable with TV remotes and gamepads. */
-    private static void installTvDialogNavigation(AlertDialog dialog, View initialFocus,
+    static void installTvDialogNavigation(AlertDialog dialog, ListView choices, Button primary,
                                                   int selectedListRow) {
         final long[] suppressFallbackUntil = {0};
         dialog.setOnKeyListener((ignored, keyCode, event) -> {
@@ -1783,21 +1780,19 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
             return false;
         });
         dialog.setOnShowListener(ignored -> {
-            ListView list = dialog.getListView();
-            if (list != null) {
-                list.setSelector(R.drawable.bg_dialog_choice);
-                list.setDrawSelectorOnTop(false);
-                if (selectedListRow >= 0) list.setSelection(selectedListRow);
-                list.setOnKeyListener((view, keyCode, event) -> {
-                    if (event.getAction() == KeyEvent.ACTION_DOWN &&
-                            keyCode == KeyEvent.KEYCODE_DPAD_DOWN &&
-                            list.getSelectedItemPosition() >= list.getCount() - 1) {
-                        Button positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-                        return positive != null && positive.requestFocus();
-                    }
-                    return false;
-                });
-            }
+            // Both pickers use setView(), so AlertDialog.getListView() and its positive
+            // button do not refer to the custom controls actually displayed on TV.
+            choices.setSelector(R.drawable.bg_monitor_row_focus);
+            choices.setDrawSelectorOnTop(true);
+            if (selectedListRow >= 0) choices.setSelection(selectedListRow);
+            primary.setFocusable(true);
+            choices.setOnKeyListener((view, keyCode, event) -> {
+                if (event.getAction() == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_DOWN
+                        && choices.getSelectedItemPosition() >= choices.getCount() - 1) {
+                    return primary.requestFocus();
+                }
+                return false;
+            });
             int[] buttonIds = {AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE,
                     AlertDialog.BUTTON_NEUTRAL};
             for (int buttonId : buttonIds) {
@@ -1807,8 +1802,7 @@ public static boolean isGlobalDefaultVirtualScreen(android.content.Context conte
                     button.setBackgroundResource(R.drawable.bg_dialog_choice);
                 }
             }
-            View target = initialFocus != null ? initialFocus : list;
-            if (target != null) target.post(target::requestFocus);
+            choices.post(choices::requestFocus);
         });
     }
 

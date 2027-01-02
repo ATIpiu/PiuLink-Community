@@ -1,4 +1,5 @@
 #import "PLKeyMappings.h"
+#import "PLAndroidTheme.h"
 #include "KeyMapping.h"
 #import "PLStreamEngine.h"
 
@@ -68,7 +69,7 @@ void PLReleaseHardwareKeys(void) {
     UISearchController *search = [[UISearchController alloc] initWithSearchResultsController:nil];
     search.obscuresBackgroundDuringPresentation = NO;
     search.searchResultsUpdater = self;
-    search.searchBar.placeholder = @"搜索按键";
+    search.searchBar.placeholder = PLClientText(@"Search keys", @"搜索按键");
     self.navigationItem.searchController = search;
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
     self.definesPresentationContext = YES;
@@ -111,7 +112,7 @@ void PLReleaseHardwareKeys(void) {
 @implementation PLMappingList
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"键盘按键映射";
+    self.title = PLClientText(@"Hardware Key Mappings", @"键盘按键映射");
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
         target:self action:@selector(close)];
     self.navigationItem.leftBarButtonItem.accessibilityIdentifier = @"piulink.keyMappings.done";
@@ -126,7 +127,7 @@ void PLReleaseHardwareKeys(void) {
     self.sources = [self.mappings.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *left, NSString *right) {
         return [@(left.intValue) compare:@(right.intValue)];
     }];
-    self.navigationItem.prompt = self.sources.count ? @"重新连接串流后生效" : @"点右上角添加第一条映射";
+    self.navigationItem.prompt = nil;
     [self.tableView reloadData];
 }
 - (void)persist {
@@ -142,35 +143,27 @@ void PLReleaseHardwareKeys(void) {
 - (void)add { [self editSource:nil]; }
 - (void)editSource:(NSString *)oldSource {
     __weak typeof(self) weakSelf = self;
-    [self pick:@"选择本地按键" chosen:^(NSNumber *source) {
+    [self pick:PLClientText(@"Choose Local Key", @"选择本地按键") chosen:^(NSNumber *source) {
         PLMappingList *list = weakSelf;
         NSString *key = source.stringValue;
         if (list.mappings[key] && ![key isEqual:oldSource]) {
-            [list showError:@"这个本地按键已有映射，请在列表中编辑。"];
+            [list showError:PLClientText(@"This local key already has a mapping. Edit it in the list.", @"这个本地按键已有映射，请在列表中编辑。")];
             return;
         }
-        [list pick:@"选择远端按键" chosen:^(NSNumber *target) {
+        [list pick:PLClientText(@"Choose Remote Key", @"选择远端按键") chosen:^(NSNumber *target) {
             PLMappingList *editor = weakSelf;
             if ([source isEqual:target]) {
-                [editor showError:@"请选择不同的本地和远端按键。"];
+                [editor showError:PLClientText(@"Choose different local and remote keys.", @"请选择不同的本地和远端按键。")];
                 return;
             }
-            NSString *targetKey = target.stringValue;
+            // Runtime translates the original local key once. A ↔ B is a valid swap.
             for (NSString *existingSrc in editor.mappings) {
                 if (oldSource && [existingSrc isEqualToString:oldSource]) continue;
                 if ([existingSrc isEqualToString:key]) continue;
                 if ([editor.mappings[existingSrc] isEqual:target]) {
-                    [editor showError:@"已有其他按键映射到此远端按键，可能造成键位冲突，请先调整原有映射。"];
+                    [editor showError:PLClientText(@"Another key is already mapped to this remote key. Adjust the existing mapping first.", @"已有其他按键映射到此远端按键，可能造成键位冲突，请先调整原有映射。")];
                     return;
                 }
-                if ([editor.mappings[existingSrc] isEqual:source]) {
-                    [editor showError:@"当前本地按键已被其他规则设为目标，请避免级联或循环映射。"];
-                    return;
-                }
-            }
-            if (editor.mappings[targetKey]) {
-                [editor showError:@"目标按键本身已作为其他映射的源按键，请避免级联或循环映射。"];
-                return;
             }
             if (oldSource) [editor.mappings removeObjectForKey:oldSource];
             editor.mappings[key] = target;
@@ -181,10 +174,16 @@ void PLReleaseHardwareKeys(void) {
 }
 - (void)showError:(NSString *)message {
     UIAlertController *notice = [UIAlertController alertControllerWithTitle:nil message:message preferredStyle:UIAlertControllerStyleAlert];
-    [notice addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:nil]];
+    [notice addAction:[UIAlertAction actionWithTitle:PLClientText(@"OK", @"确定") style:UIAlertActionStyleDefault handler:nil]];
     [self.navigationController.topViewController presentViewController:notice animated:YES completion:nil];
 }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 1; }
 - (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return self.sources.count; }
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
+    return self.sources.count
+        ? PLClientText(@"Changes take effect on the next stream connection.", @"重新连接串流后生效")
+        : PLClientText(@"Tap + in the top-right corner to add your first hardware key mapping.", @"点右上角 + 添加第一条硬件键盘按键映射");
+}
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [table dequeueReusableCellWithIdentifier:@"mapping"] ?:
         [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"mapping"];

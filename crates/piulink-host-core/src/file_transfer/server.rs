@@ -14,7 +14,7 @@ use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
@@ -61,7 +61,7 @@ impl FileTransferTlsServer {
         identity: &HostTlsIdentity,
     ) -> Result<Self> {
         let tls_config = identity.build_server_config()?;
-        let listener = TcpListener::bind(bind_addr)?;
+        let listener = crate::companion::bind_companion_listener(bind_addr)?;
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -366,6 +366,16 @@ fn ensure_transfer_not_revoked(
     Ok(())
 }
 
+fn prepare_inbox(inbox: &Path) -> Result<()> {
+    validate_local_inbox_path(inbox)?;
+    fs::create_dir_all(inbox)?;
+    validate_no_reparse_components(inbox)
+}
+
+fn reject_transfer(writer: &mut impl Write) {
+    let _ = writer.write_all(&[0]).and_then(|_| writer.flush());
+}
+
 fn handle_tls_transfer(
     stream: TcpStream,
     manager: &FileTransferManager,
@@ -393,7 +403,7 @@ fn handle_tls_transfer(
     tls.sock.set_read_timeout(Some(Duration::from_secs(10)))?;
     tls.sock.set_write_timeout(Some(Duration::from_secs(10)))?;
     let Some(peer_cert) = tls.conn.peer_certificates().and_then(|c| c.first()) else {
-        let _ = tls.write_all(&[0u8]);
+        reject_transfer(&mut tls);
         return Ok(());
     };
     let peer_fp = compute_cert_sha256_upper(peer_cert);
@@ -405,7 +415,7 @@ fn handle_tls_transfer(
     let initial_password_epoch = password_epoch.load(Ordering::Acquire);
     let (authorized, cfg) = is_peer_authorized_for_transfer(authority, manager, &peer_fp)?;
     if !authorized {
-        let _ = tls.write_all(&[0u8]);
+        reject_transfer(&mut tls);
         return Ok(());
     }
 
@@ -417,7 +427,7 @@ fn handle_tls_transfer(
         m if m == TRANSFER_MAGIC_FILE_V2 => (false, true),
         m if m == TRANSFER_MAGIC_DIR_V2 => (true, true),
         _ => {
-            let _ = tls.write_all(&[0u8]);
+            reject_transfer(&mut tls);
             bail!("Invalid transfer protocol magic.");
         }
     };
@@ -440,7 +450,7 @@ fn handle_tls_transfer(
         || size < 0
         || (size as u64) > max_bytes
     {
-        let _ = tls.write_all(&[0u8]);
+        reject_transfer(&mut tls);
         bail!("Invalid transfer header bounds.");
     }
 
@@ -459,13 +469,15 @@ fn handle_tls_transfer(
     };
 
     if token.ct_eq(cfg.token.as_bytes()).unwrap_u8() != 1 {
-        let _ = tls.write_all(&[0u8]);
+        reject_transfer(&mut tls);
         bail!("Unauthorized file transfer token.");
     }
 
     let inbox = PathBuf::from(&cfg.inbox_dir);
-    validate_local_inbox_path(&inbox)?;
-    fs::create_dir_all(&inbox)?;
+    if let Err(err) = prepare_inbox(&inbox) {
+        reject_transfer(&mut tls);
+        return Err(err);
+    }
 
     let resolved = match v2_ext {
         Some(ref ext) => resolve_drop_target(ext, &inbox),
@@ -546,7 +558,7 @@ fn handle_tls_transfer(
 
     if let Err(err) = write_res {
         let _ = fs::remove_file(&temp_path);
-        let _ = tls.write_all(&[0u8]);
+        reject_transfer(&mut tls);
         return Err(err);
     }
 
@@ -559,7 +571,7 @@ fn handle_tls_transfer(
             }
             Err(err) => {
                 let _ = fs::remove_file(&temp_path);
-                let _ = tls.write_all(&[0u8]);
+                reject_transfer(&mut tls);
                 return Err(err);
             }
         }
@@ -568,7 +580,7 @@ fn handle_tls_transfer(
             Ok(file_path) => file_path,
             Err(err) => {
                 let _ = fs::remove_file(&temp_path);
-                let _ = tls.write_all(&[0u8]);
+                reject_transfer(&mut tls);
                 return Err(err);
             }
         }
@@ -780,6 +792,18 @@ fn unpack_directory_stream(temp_path: &Path, inbox_dir: &Path, dir_name: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inbox_failure_has_explicit_rejection_byte() {
+        let path = std::env::temp_dir().join(format!("piulink-inbox-{}", Uuid::new_v4()));
+        fs::write(&path, b"occupied").unwrap();
+        let result = prepare_inbox(&path);
+        fs::remove_file(&path).unwrap();
+        assert!(result.is_err());
+        let mut reply = Vec::new();
+        reject_transfer(&mut reply);
+        assert_eq!(reply, [0]);
+    }
 
     #[test]
     fn validate_safe_rel_subpath_rejects_reserved_names_and_invalid_windows_chars() {

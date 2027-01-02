@@ -133,6 +133,7 @@ pub(super) fn authorize_http_route_with_transport(
         | ("GET", "/v1/transfer/roots")
         | ("POST", "/v1/transfer/list")
         | ("POST", "/v1/transfer/download")
+        | ("POST", "/v1/transfer/upload")
         | ("GET", "/v1/lock-state")
         | ("POST", "/piulink/auto-unlock")
         | ("POST", "/v1/ssh/authorize")

@@ -167,6 +167,12 @@ public final class VirtualControlsPresetManager {
     /**
      * Called after an import completes so the new active preset is shown and scrolled into view.
      */
+    public void onContainerChanged() {
+        if (isShowing()) grid.post(() -> {
+            if (isShowing()) refresh(false);
+        });
+    }
+
     public void refreshAfterImport() {
         if (isShowing()) refresh(true);
     }
@@ -644,10 +650,12 @@ public final class VirtualControlsPresetManager {
                     JSONObject entry = array.optJSONObject(i);
                     if (entry == null) continue;
                     int id = entry.optInt("id");
-                    float left = screenRect.left + entry.optInt("LEFT") * scale;
-                    float top = screenRect.top + entry.optInt("TOP") * scale;
-                    float w = entry.optInt("WIDTH") * scale;
-                    float h = entry.optInt("HEIGHT") * scale;
+                    int[] box = com.limelight.binding.input.virtual_controller.VirtualControllerLayoutSnapshot
+                            .restoreBox(entry, Math.round(screenWidthPx), Math.round(screenHeightPx));
+                    float left = screenRect.left + box[0] * scale;
+                    float top = screenRect.top + box[1] * scale;
+                    float w = box[2] * scale;
+                    float h = box[3] * scale;
                     rect.set(left, top, left + w, top + h);
                     float radius = Math.min(w, h) * 0.36f;
                     canvas.drawRoundRect(rect, radius, radius, fillPaint);

@@ -124,8 +124,8 @@ public class NvConnection {
     private volatile long hostSessionGeneration;
     private volatile boolean stopRequested;
     private volatile boolean ownsConnectionPermit;
-    private boolean ownsHostSession;
-    private int selectedHostAppId;
+    private volatile boolean ownsHostSession;
+    private volatile int selectedHostAppId;
 
     static long nextSessionGeneration() {
         return hostSessionGenerationCounter.incrementAndGet();
@@ -228,6 +228,46 @@ public class NvConnection {
         cleanup.start();
     }
 
+    /** Snapshot authority before stop(false) releases the permit for a retry. */
+    public Runnable captureReconnectQuit() {
+        final long generation = hostSessionGeneration;
+        final int appId = selectedHostAppId;
+        return guardReconnectQuit(ownsConnectionPermit && ownsHostSession, context.serverCert != null,
+                appId, generation, () -> quitOwnedApp(appId, generation));
+    }
+
+    static Runnable guardReconnectQuit(boolean owner, boolean paired, int appId, long generation, Runnable quit) {
+        if (!owner || !paired || appId <= 0 || !isSessionGenerationCurrent(generation)) return null;
+        final long captured = System.nanoTime();
+        java.util.concurrent.atomic.AtomicBoolean used = new java.util.concurrent.atomic.AtomicBoolean();
+        return () -> {
+            if (!used.compareAndSet(false, true)) return;
+            sessionControl.lock();
+            try {
+                // A retry, even of the same app, supersedes this request.
+                if (isSessionGenerationCurrent(generation)
+                        && System.nanoTime() - captured < TimeUnit.SECONDS.toNanos(30)) {
+                    quit.run();
+                }
+            } finally {
+                sessionControl.unlock();
+            }
+        };
+    }
+
+    private void quitOwnedApp(int appId, long stopGeneration) {
+        try {
+            NvHTTP http = new NvHTTP(context.serverAddress, context.httpsPort,
+                    uniqueId, context.serverCert, cryptoProvider);
+            if (directLanNetworkHandle != 0) {
+                NetHelper.bindToDirectLocalNetwork(appContext, http, context.serverAddress.address);
+            }
+            http.quitAppIfCurrent(appId, () -> isSessionGenerationCurrent(stopGeneration));
+        } catch (IOException | XmlPullParserException error) {
+            LimeLog.warning("Stream stopped; Host session cleanup failed: " + error.getMessage());
+        }
+    }
+
     private void finishStop(boolean endSession) {
         if (!ownsConnectionPermit) return;
         try {
@@ -238,16 +278,7 @@ public class NvConnection {
             }
             final long stopGeneration = hostSessionGeneration;
             if (endSession && ownsHostSession && isSessionGenerationCurrent(stopGeneration)) {
-                try {
-                    NvHTTP http = new NvHTTP(context.serverAddress, context.httpsPort,
-                            uniqueId, context.serverCert, cryptoProvider);
-                    if (directLanNetworkHandle != 0) {
-                        NetHelper.bindToDirectLocalNetwork(appContext, http, context.serverAddress.address);
-                    }
-                    http.quitAppIfCurrent(selectedHostAppId, () -> isSessionGenerationCurrent(stopGeneration));
-                } catch (IOException | XmlPullParserException error) {
-                    LimeLog.warning("Stream stopped; Host session cleanup failed: " + error.getMessage());
-                }
+                quitOwnedApp(selectedHostAppId, stopGeneration);
             }
         } finally {
             ownsHostSession = false;

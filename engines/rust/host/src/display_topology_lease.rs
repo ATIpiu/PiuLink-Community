@@ -126,6 +126,36 @@ impl TopologyLease {
         }
         Ok(())
     }
+
+    /// Returns `true` if restoring `self.pending.before` would detach any monitor in `monitor_paths`.
+    pub(crate) fn detaches_any_monitor(&self, monitor_paths: &[String]) -> bool {
+        monitor_paths
+            .iter()
+            .any(|mp| !self.pending.before.contains_interface(mp))
+    }
+
+    /// Returns `true` if a persisted pending `topology.json` journal would detach any monitor in `monitor_paths`.
+    pub(crate) fn pending_detaches_any_monitor(monitor_paths: &[String]) -> bool {
+        if monitor_paths.is_empty() {
+            return false;
+        }
+        for path in [Journal::path().ok(), Journal::legacy_path().ok()]
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(bytes) = fs::read(&path) {
+                if let Ok(pending) = serde_json::from_slice::<Pending>(&bytes) {
+                    if monitor_paths
+                        .iter()
+                        .any(|mp| !pending.before.contains_interface(mp))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 impl Pending {

@@ -118,4 +118,15 @@ public class AndroidUpdateCheckerTest {
         assertFalse(AndroidUpdateChecker.isNewerVersion("0.7.8", "0.7.9"));
         assertFalse(AndroidUpdateChecker.isNewerVersion("invalid", "0.7.8"));
     }
+
+    @org.junit.Test public void systemDownloadRequiresExactSignedLength() throws Exception {
+        byte[] sample = {1, 2, 3, 4};
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        AndroidUpdateChecker.copyExactPackage(new java.io.ByteArrayInputStream(sample), out, 4);
+        org.junit.Assert.assertArrayEquals(sample, out.toByteArray());
+        for (long invalid : new long[] {0, 3, 5, Long.MAX_VALUE}) {
+            org.junit.Assert.assertThrows(java.io.IOException.class, () ->
+                    AndroidUpdateChecker.copyExactPackage(new java.io.ByteArrayInputStream(sample), out, invalid));
+        }
+    }
 }

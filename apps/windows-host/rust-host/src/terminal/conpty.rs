@@ -13,6 +13,11 @@ mod win {
     use windows_sys::Win32::System::Console::{
         ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON,
     };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{CREATE_SUSPENDED, ResumeThread};
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
         CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
@@ -27,6 +32,7 @@ mod win {
 
     struct ConPtyShared {
         pseudo_console: HPCON,
+        job: Option<OwnedHandle>,
         process_handle: Option<Arc<OwnedHandle>>,
         exited: bool,
         exit_code: Option<i32>,
@@ -55,6 +61,23 @@ mod win {
             rows: u16,
             working_dir: Option<&Path>,
         ) -> Result<Self> {
+            let job = unsafe {
+                let raw = CreateJobObjectW(null(), null());
+                if raw.is_null() {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                let handle = OwnedHandle::from_raw_handle(raw as RawHandle);
+                let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if SetInformationJobObject(
+                    raw, JobObjectExtendedLimitInformation,
+                    (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    std::mem::size_of_val(&limits) as u32,
+                ) == 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                handle
+            };
             let clamped_cols = cols.clamp(10, 500) as i16;
             let clamped_rows = rows.clamp(4, 500) as i16;
 
@@ -171,7 +194,7 @@ mod win {
                     null(),
                     null(),
                     0,
-                    EXTENDED_STARTUPINFO_PRESENT,
+                    EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
                     null(),
                     cwd_ptr,
                     &startup_ex.StartupInfo,
@@ -195,6 +218,21 @@ mod win {
                 bail!("CreateProcessW('{command_line}') failed: {create_err}");
             }
 
+            // Attach before the shell can spawn any child outside the job.
+            unsafe {
+                if AssignProcessToJobObject(job.as_raw_handle() as HANDLE, proc_info.hProcess) == 0
+                    || ResumeThread(proc_info.hThread) == u32::MAX
+                {
+                    let error = std::io::Error::last_os_error();
+                    TerminateProcess(proc_info.hProcess, 1);
+                    CloseHandle(proc_info.hProcess);
+                    CloseHandle(proc_info.hThread);
+                    CloseHandle(input_write);
+                    CloseHandle(output_read);
+                    ClosePseudoConsole(pseudo_console);
+                    return Err(error.into());
+                }
+            }
             let pid = proc_info.dwProcessId;
             if !proc_info.hThread.is_null() {
                 unsafe {
@@ -214,6 +252,7 @@ mod win {
             let shared = Arc::new((
                 Mutex::new(ConPtyShared {
                     pseudo_console,
+                    job: Some(job),
                     process_handle: process_handle.clone(),
                     exited: false,
                     exit_code: None,
@@ -245,6 +284,7 @@ mod win {
                     }
                     let hpcon = {
                         let mut guard = waiter_shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                        drop(guard.job.take());
                         guard.exited = true;
                         guard.exit_code = Some(exit_code);
                         let h = guard.pseudo_console;
@@ -317,6 +357,7 @@ mod win {
         pub fn terminate(&self) {
             let (proc_handle, hpcon) = {
                 let mut guard = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                drop(guard.job.take());
                 let p = guard.process_handle.clone();
                 let h = guard.pseudo_console;
                 guard.pseudo_console = 0;
@@ -369,6 +410,39 @@ pub use win::ConPtyProcess;
 mod tests {
     use super::ConPtyProcess;
     use std::time::Duration;
+
+    #[test]
+    #[ignore = "starts a real child process inside a Windows pseudo console"]
+    fn conpty_drop_terminates_descendant_process() {
+        use std::{fs, os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle}, time::Instant};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        };
+        let dir = std::env::temp_dir().join(format!("piulink-pty-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let marker = dir.join("child.pid");
+        let proc = ConPtyProcess::start(
+            r#"powershell.exe -NoProfile -NonInteractive -Command "$p = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 30' -PassThru -WindowStyle Hidden; [IO.File]::WriteAllText('child.pid', [string]$p.Id); Start-Sleep -Seconds 30""#,
+            80, 24, Some(&dir),
+        ).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let pid = loop {
+            if let Some(pid) = fs::read_to_string(&marker).ok().and_then(|s| s.parse().ok()) {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "child startup timed out");
+            std::thread::sleep(Duration::from_millis(40));
+        };
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        assert!(!handle.is_null());
+        let child = unsafe { OwnedHandle::from_raw_handle(handle) };
+        assert_eq!(unsafe { WaitForSingleObject(child.as_raw_handle(), 0) }, 258);
+        drop(proc);
+        let result = unsafe { WaitForSingleObject(child.as_raw_handle(), 5000) };
+        fs::remove_file(marker).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert_eq!(result, 0, "ConPTY left its child running");
+    }
 
     #[test]
     fn conpty_terminate_and_drop_closes_handles_without_race() {

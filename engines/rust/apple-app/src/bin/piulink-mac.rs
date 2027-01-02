@@ -3,13 +3,11 @@ use piulink_apple_app::c_abi::{
     pl_apple_app_free_string, pl_apple_app_state_json,
 };
 use piulink_apple_app::markup::build_macos_matte_html;
-#[cfg(target_os = "macos")]
-use std::ffi::c_void;
 use std::ffi::{CStr, CString};
 
 #[cfg(target_os = "macos")]
 extern "C" {
-    fn pl_macos_run_window(html: *const std::ffi::c_char, app: *mut c_void) -> i32;
+    fn pl_macos_run_window(html: *const std::ffi::c_char) -> i32;
 }
 
 fn run_self_test() -> Result<(), String> {
@@ -79,6 +77,9 @@ fn run_self_test() -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "mcp") {
+        std::process::exit(i32::from(piulink_apple_app::cli::run_cli(&args[1..])));
+    }
     if let Some(pos) = args.iter().position(|a| a == "--cli") {
         let code = piulink_apple_app::cli::run_cli(&args[pos + 1..]);
         std::process::exit(i32::from(code));
@@ -93,6 +94,39 @@ fn main() {
 
     #[cfg(target_os = "macos")]
     {
+        // If someone runs `/Applications/PiuLink.app/Contents/MacOS/piulink-mac` directly from a
+        // shell or script instead of LaunchServices, macOS TCC attributes ScreenCapture/Accessibility
+        // checks to the raw Unix executable path (`piulink-mac` with a terminal icon) instead of
+        // `PiuLink.app` (`labs.atipiu.piulink.mac`). Re-launch through `/usr/bin/open -a` so TCC
+        // always binds to the outer `PiuLink.app` bundle.
+        let launched_via_ls = std::env::var("XPC_SERVICE_NAME")
+            .unwrap_or_default()
+            .starts_with("application.")
+            && std::env::var("__CFBundleIdentifier")
+                .map(|id| id.starts_with("labs.atipiu.piulink"))
+                .unwrap_or(false);
+        if !launched_via_ls && std::env::var("PIULINK_DIRECT_EXEC").as_deref() != Ok("1") {
+            if let Ok(exe) = std::env::current_exe() {
+                let exe_str = exe.to_string_lossy();
+                if !exe_str.contains("/AppTranslocation/") {
+                    if let Some(bundle) = exe.ancestors().find(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+                    }) {
+                        let mut open_cmd = std::process::Command::new("/usr/bin/open");
+                        open_cmd.arg("-a").arg(bundle);
+                        if args.len() > 1 {
+                            open_cmd.arg("--args").args(&args[1..]);
+                        }
+                        if open_cmd.status().is_ok_and(|st| st.success()) {
+                            std::process::exit(0);
+                        }
+                    }
+                }
+            }
+        }
+
         std::env::set_var("PIULINK_MAC_REAL_HOST", "1");
         let html = match build_macos_matte_html() {
             Ok(html) => html,
@@ -109,13 +143,7 @@ fn main() {
             }
         };
         unsafe {
-            let app = pl_apple_app_create(0);
-            if app.is_null() {
-                eprintln!("pl_apple_app_create returned null");
-                std::process::exit(1);
-            }
-            let rc = pl_macos_run_window(c_html.as_ptr(), app.cast());
-            pl_apple_app_destroy(app);
+            let rc = pl_macos_run_window(c_html.as_ptr());
             std::process::exit(rc);
         }
     }

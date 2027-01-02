@@ -178,7 +178,11 @@ pub(crate) fn run_with_skip(skip: usize) -> ExitCode {
         Ok(code) => code,
         Err(Error::Cancelled) => 130,
         Err(Error::Usage(message)) => {
-            eprintln!("{message}");
+            if json_output {
+                let _ = print_json(&json!({ "error": message }));
+            } else {
+                eprintln!("{message}");
+            }
             64
         }
         Err(Error::Operation(message)) => {

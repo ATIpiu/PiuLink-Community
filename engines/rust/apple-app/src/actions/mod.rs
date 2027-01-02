@@ -58,6 +58,8 @@ pub struct AppleAppController {
     #[cfg(target_os = "macos")]
     mac_rt: Option<crate::mac_runtime::MacRuntime>,
     pending_connect_app: Option<String>,
+    // Only explicit read operations can be resumed. Never retain a password or upload path.
+    pending_read: Option<(String, String, String)>,
     pending_connect_device_id: Option<String>,
     active_stream_device_id: Option<String>,
 }
@@ -80,6 +82,7 @@ impl AppleAppController {
             #[cfg(target_os = "macos")]
             mac_rt,
             pending_connect_app: None,
+            pending_read: None,
             pending_connect_device_id: None,
             active_stream_device_id: None,
         }
@@ -115,6 +118,35 @@ impl AppleAppController {
                 if let Some(ref rt) = self.mac_rt {
                     rt.sync_from_shared(&mut self.state);
                 }
+                if let Some(diag_res) = self
+                    .mac_rt
+                    .as_ref()
+                    .and_then(|rt| rt.take_diagnostics_upload_result())
+                {
+                    match diag_res {
+                        Ok(receipt) => {
+                            let base_summary = self
+                                .state
+                                .diagnostics_summary
+                                .split(" · 最近上传回执：")
+                                .next()
+                                .unwrap_or(&self.state.diagnostics_summary)
+                                .to_owned();
+                            self.state.diagnostics_summary =
+                                format!("{base_summary} · 最近上传回执：{receipt}");
+                            let msg = format!("脱敏诊断摘要已上传，20 位回执编号：{receipt}");
+                            self.state.toast = Some(msg.clone());
+                            self.state.status = msg;
+                        }
+                        Err(err) => {
+                            let msg = format!(
+                                "上传脱敏诊断摘要失败：{err}（可改用「导出诊断报告」保存到本地）"
+                            );
+                            self.state.toast = Some(msg.clone());
+                            self.state.form_error = Some(msg);
+                        }
+                    }
+                }
                 let approval_res = self
                     .mac_rt
                     .as_mut()
@@ -135,7 +167,15 @@ impl AppleAppController {
                                 let target_dev = target_dev_id
                                     .as_deref()
                                     .and_then(|id| self.state.devices.iter().find(|d| d.id == id).cloned());
-                                if let Some(dev_clone) = target_dev {
+                                if self.pending_read.is_some() {
+                                    if let Some(dev) = target_dev {
+                                        let reply = self.resume_read(&dev.id);
+                                        self.state.status = reply.message;
+                                    } else {
+                                        self.pending_read = None;
+                                        self.state.status = "原目标设备已变更，已取消读取。".into();
+                                    }
+                                } else if let Some(dev_clone) = target_dev {
                                     let effective_stream = self.effective_stream_for(&dev_clone.id);
                                     if let Some(ref mut rt) = self.mac_rt {
                                         if let Err(err) = rt.launch_stream(
@@ -209,6 +249,7 @@ impl AppleAppController {
                     | "save-remark"
                     | "save-address"
                     | "save-settings"
+                    | "reset-host-settings"
                     | "save-custom-port"
                     | "favorite"
                     | "toggle-favorite"

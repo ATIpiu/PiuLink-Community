@@ -196,7 +196,20 @@ public final class FileTransferClient implements AutoCloseable {
             pair(true, saved, computer);
         }
     }
+    static String recoveryHost(String peer, String senderUuid,
+                               java.util.function.Function<String, ComputerDetails.AddressTuple> lookup)
+            throws IOException {
+        if (!ComputerDetails.isLoopbackAddress(peer)) return peer;
+        if (senderUuid == null || senderUuid.trim().isEmpty()) throw new IOException("Missing paired sender");
+        ComputerDetails.AddressTuple route = lookup.apply(senderUuid);
+        if (route == null) throw new IOException("No active tunnel for the paired sender");
+        return route.address;
+    }
+
     static String recoverReceiveToken(Context context, String address, ComputerDetails sender) throws Exception {
+        // Resolve the verified sender's own tunnel, never the listener's loopback peer.
+        address = recoveryHost(address, sender.uuid,
+                uuid -> com.limelight.computers.DirectInviteTunnel.preferred(context, uuid));
         try (FileTransferClient client = new FileTransferClient(context, address)) {
             client.pair(false, tokenForComputer(context, sender), sender);
             return client.token;
@@ -255,6 +268,11 @@ public final class FileTransferClient implements AutoCloseable {
             token = issued; port = receivedPort;
             LimeLog.infoEvent("transfer.android.pair_completed", "file-transfer", "file transfer pairing completed", operationId, LimeLog.fields("port", receivedPort, "elapsed_ms", android.os.SystemClock.elapsedRealtime() - started));
             // A refresh is called BY this service. Do not recursively start it again.
+            if (allowApproval && Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+                new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
+                        android.widget.Toast.makeText(context, com.limelight.R.string.transfer_session_only,
+                                android.widget.Toast.LENGTH_LONG).show());
+            }
             if (allowApproval) FileReceiveService.start(context);
         }
     }
@@ -282,7 +300,9 @@ public final class FileTransferClient implements AutoCloseable {
         if (filename.length < 1 || filename.length > 512 || device.length < 8 || device.length > 128 || secret.length < 32 || secret.length > 128)
             throw new IOException("文件名或传输授权无效");
         String cleanHost = NetHelper.stripIpv6Zone(host);
-        try (Socket socket = openReceiver(cleanHost, operationId)) {
+        try (FileSendService.Lease foreground = FileSendService.begin(context);
+             SendPowerLease sendPower = SendPowerLease.acquire(context, watchdog);
+             Socket socket = openReceiver(cleanHost, operationId)) {
             synchronized (socketLock) {
                 if (cancelled) {
                     try { socket.close(); } catch (IOException ignored) { }

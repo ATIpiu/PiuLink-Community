@@ -6,8 +6,9 @@ use crate::terminal::protocol::{
     decode_exit_payload, decode_pid_payload, decode_resize_payload, encode_exit_payload,
     encode_resize_payload, extract_preview, read_frame, utc_now_rfc3339, write_frame,
     IncrementalFrameReader, PollFrame, TerminalFrame, TerminalRingBuffer, TerminalSessionInfo,
-    FRAME_EXIT, FRAME_INPUT, FRAME_META, FRAME_OUTPUT, FRAME_PING, FRAME_PONG, FRAME_RESIZE,
-    MAX_FRAME_PAYLOAD_BYTES, PERSISTED_TRANSCRIPT_MAX_BYTES, PIPE_FRAME_AUTH, PIPE_FRAME_PID,
+    Utf8ChunkStitcher, FRAME_EXIT, FRAME_INPUT, FRAME_META, FRAME_OUTPUT, FRAME_PING, FRAME_PONG,
+    FRAME_RESIZE, MAX_FRAME_PAYLOAD_BYTES, PERSISTED_TRANSCRIPT_MAX_BYTES, PIPE_FRAME_AUTH,
+    PIPE_FRAME_PID,
 };
 use std::fs::File;
 use std::io::{Read, Write};
@@ -188,11 +189,21 @@ impl LiveTerminalSession {
                         .take();
                     if let Some(mut reader) = reader_opt {
                         let mut buf = [0u8; 8192];
+                        let mut stitcher = Utf8ChunkStitcher::new();
                         loop {
                             match reader.read(&mut buf) {
                                 Ok(0) | Err(_) => break,
-                                Ok(n) => session.on_output_received(&buf[..n]),
+                                Ok(n) => {
+                                    let ready = stitcher.push(&buf[..n]);
+                                    if !ready.is_empty() {
+                                        session.on_output_received(&ready);
+                                    }
+                                }
                             }
+                        }
+                        let tail = stitcher.finish();
+                        if !tail.is_empty() {
+                            session.on_output_received(&tail);
                         }
                     }
                     let exit_code = conpty
@@ -262,7 +273,8 @@ impl LiveTerminalSession {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.ring.append(chunk);
             st.last_active_at_utc = utc_now_rfc3339();
-            st.preview = extract_preview(&st.preview, chunk);
+            let recent_tail = st.ring.snapshot(Some(1024));
+            st.preview = extract_preview(&st.preview, &recent_tail);
             st.subscribers
                 .iter()
                 .map(|s| s.tx.clone())
@@ -290,13 +302,14 @@ impl LiveTerminalSession {
             (info, targets)
         };
         self.local_pipe_stop.store(true, Ordering::Release);
+        // A client can request the transcript as soon as it observes exit.
+        if let Some(mgr) = self.manager.upgrade() {
+            mgr.on_session_updated(self, true);
+        }
         Self::send_meta_to(&targets, &info);
         let exit_frame = TerminalFrame::new(FRAME_EXIT, encode_exit_payload(exit_code).to_vec());
         for tx in targets {
             let _ = tx.try_send(exit_frame.clone());
-        }
-        if let Some(mgr) = self.manager.upgrade() {
-            mgr.on_session_updated(self, true);
         }
     }
 

@@ -72,6 +72,13 @@ Update-FileRegex 'apps/macos-client/VERSION' '\A\s*\d+\.\d+\.\d+\s*\z' "$Version
 Update-FileRegex 'engines/rust/apple-app/Cargo.toml' '(?m)(^version\s*=\s*")[^"]+(")' "`${1}$Version`${2}" 'apple-app version'
 Update-FileRegex 'engines/rust/integration/portable/Cargo.lock' '(?s)(name\s*=\s*"piulink-apple-app"\r?\nversion\s*=\s*")[^"]+(")' "`${1}$Version`${2}" 'portable Cargo.lock apple-app version'
 
+# The workspace lock pins each local package independently of its manifest.
+foreach ($crate in @('piulink-host-core','piulink-windows-host','piulink-windows-client',
+                      'piulink-linux-host','piulink-linux-client','piulink-apple-app')) {
+    $pattern = '(?m)(^name\s*=\s*"' + [regex]::Escape($crate) + '"\r?\nversion\s*=\s*")[^"]+(")'
+    Update-FileRegex 'Cargo.lock' $pattern ('${1}' + $Version + '${2}') "$crate workspace lock"
+}
+
 # Android
 Update-FileRegex 'piulink-android/app/build.gradle' '(versionName\s+")[^"]+(")' "`${1}$Version`${2}" 'android versionName'
 Update-FileRegex 'piulink-android/app/build.gradle' '(versionCode\s*=\s*)\d+' "`${1}$AndroidVersionCode" 'android versionCode'

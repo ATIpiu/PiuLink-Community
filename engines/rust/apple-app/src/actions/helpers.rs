@@ -522,6 +522,85 @@ pub fn parse_diagnostics_receipt(raw_body: &str) -> Result<String, String> {
     Err("诊断服务器未返回有效的 20 位回执编号".to_owned())
 }
 
+/// Returns true when an HTTP response status from `/piulink/v1/diagnostics` is a definitive
+/// client-side contract or rate-limit rejection (4xx) that must NOT be retried across fallback endpoints.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn is_non_retryable_diagnostics_http_status(status_code: u16) -> bool {
+    (400..500).contains(&status_code)
+}
+
+fn align_launch_dimensions(w: u32, h: u32) -> Option<(u32, u32)> {
+    if w < 320 || h < 240 {
+        return None;
+    }
+    let even_w = (w.min(8192)) & !1;
+    let even_h = (h.min(8192)) & !1;
+    (even_w >= 320 && even_h >= 240).then_some((even_w, even_h))
+}
+
+/// Resolves symbolic resolution presets (`match_host`, `match_client`, `720p`..`4k`) or numeric `WxH`
+/// into an even `(width, height)` pair accepted by `PiuLinkStream --resolution WxH`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn resolve_effective_launch_resolution(
+    raw_resolution: &str,
+    host_display_size: Option<(u32, u32)>,
+    client_display_size: Option<(u32, u32)>,
+) -> (u32, u32) {
+    let trimmed = raw_resolution.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("match_host")
+        || trimmed.eq_ignore_ascii_case("host")
+    {
+        return host_display_size
+            .and_then(|(w, h)| align_launch_dimensions(w, h))
+            .unwrap_or((1920, 1080));
+    }
+    if trimmed.eq_ignore_ascii_case("match_client") || trimmed.eq_ignore_ascii_case("client") {
+        return client_display_size
+            .and_then(|(w, h)| align_launch_dimensions(w, h))
+            .or_else(|| host_display_size.and_then(|(w, h)| align_launch_dimensions(w, h)))
+            .unwrap_or((1920, 1080));
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "720p" => return (1280, 720),
+        "1080p" => return (1920, 1080),
+        "1440p" | "2k" => return (2560, 1440),
+        "2160p" | "4k" => return (3840, 2160),
+        _ => {}
+    }
+    trimmed
+        .split_once('x')
+        .or_else(|| trimmed.split_once('X'))
+        .or_else(|| trimmed.split_once('×'))
+        .and_then(|(w, h)| {
+            let pw = w.trim().parse::<u32>().ok()?;
+            let ph = h.trim().parse::<u32>().ok()?;
+            align_launch_dimensions(pw, ph)
+        })
+        .unwrap_or((1920, 1080))
+}
+
+/// Falls back from `av1` to `hevc` when the requested mode exceeds SVT-AV1 real-time bounds
+/// (`>3840x2160` landscape / `>2160x3840` portrait, `>120` FPS, HDR, or YUV 4:4:4).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn resolve_effective_launch_codec(
+    raw_codec: &str,
+    width: u32,
+    height: u32,
+    fps: u32,
+    hdr: bool,
+    yuv444: bool,
+) -> String {
+    let trimmed = raw_codec.trim();
+    if trimmed.eq_ignore_ascii_case("av1") {
+        let av1_dims_ok = (width <= 3840 && height <= 2160) || (width <= 2160 && height <= 3840);
+        if hdr || yuv444 || fps > 120 || !av1_dims_ok {
+            return "hevc".to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
 /// Builds a redacted `/piulink/v1/diagnostics` JSON payload for macOS, bounded to `MAX_DIAG_UPLOAD_BYTES`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn build_mac_diagnostics_upload_payload(
@@ -531,12 +610,23 @@ pub fn build_mac_diagnostics_upload_payload(
     summary_detail: &str,
     redacted_log_lines: &[String],
 ) -> String {
+    let valid_time = now_sec.clamp(946_684_800, 4_102_444_800);
     let clean_ver = normalize_diag_semver(version);
-    let clean_desc: String = description.trim().chars().take(500).collect();
-    let clean_summary: String = summary_detail.trim().chars().take(480).collect();
+    let clean_desc: String = description
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .take(500)
+        .collect();
+    let clean_summary: String = summary_detail
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(240)
+        .collect();
 
     let mut events = vec![serde_json::json!({
-        "time": now_sec,
+        "time": valid_time,
         "code": "diag.snapshot",
         "level": "info",
         "detail": clean_summary,
@@ -556,10 +646,10 @@ pub fn build_mac_diagnostics_upload_payload(
         } else {
             "info"
         };
-        let detail: String = trimmed.chars().take(240).collect();
+        let detail: String = trimmed.chars().filter(|c| !c.is_control()).take(240).collect();
         events.push(serde_json::json!({
-            "time": now_sec,
-            "code": "diag.log",
+            "time": valid_time,
+            "code": "host.log",
             "level": level,
             "detail": detail,
         }));
@@ -568,7 +658,7 @@ pub fn build_mac_diagnostics_upload_payload(
     loop {
         let payload = serde_json::json!({
             "schema": 1,
-            "platform": "macos",
+            "platform": "macos-client",
             "version": clean_ver,
             "description": if clean_desc.is_empty() { "macos-app-upload" } else { clean_desc.as_str() },
             "events": events,
@@ -585,9 +675,46 @@ pub fn build_mac_diagnostics_upload_payload(
 #[cfg(test)]
 mod dedup_tests {
     use super::{
-        build_mac_diagnostics_upload_payload, normalize_diag_semver, parse_diagnostics_receipt,
-        AppleAppController, MAX_DIAG_UPLOAD_BYTES,
+        build_mac_diagnostics_upload_payload, is_non_retryable_diagnostics_http_status,
+        normalize_diag_semver, parse_diagnostics_receipt, resolve_effective_launch_codec,
+        resolve_effective_launch_resolution, AppleAppController, MAX_DIAG_UPLOAD_BYTES,
     };
+
+    #[test]
+    fn launch_resolution_and_codec_resolve_match_host_and_av1_limits() {
+        assert_eq!(
+            resolve_effective_launch_resolution("match_host", Some((2560, 1600)), Some((1920, 1080))),
+            (2560, 1600)
+        );
+        assert_eq!(
+            resolve_effective_launch_resolution("match_host", None, Some((3024, 1964))),
+            (1920, 1080)
+        );
+        assert_eq!(
+            resolve_effective_launch_resolution("match_client", Some((2560, 1440)), Some((3025, 1965))),
+            (3024, 1964)
+        );
+        assert_eq!(
+            resolve_effective_launch_resolution("3840x2160", Some((1920, 1080)), None),
+            (3840, 2160)
+        );
+        assert_eq!(
+            resolve_effective_launch_codec("av1", 5120, 2880, 60, false, false),
+            "hevc"
+        );
+        assert_eq!(
+            resolve_effective_launch_codec("av1", 1920, 1080, 144, false, false),
+            "hevc"
+        );
+        assert_eq!(
+            resolve_effective_launch_codec("av1", 3840, 2160, 120, false, false),
+            "av1"
+        );
+        assert!(is_non_retryable_diagnostics_http_status(400));
+        assert!(is_non_retryable_diagnostics_http_status(429));
+        assert!(!is_non_retryable_diagnostics_http_status(502));
+        assert!(!is_non_retryable_diagnostics_http_status(0));
+    }
 
     #[test]
     fn diagnostics_receipt_parser_accepts_plain_and_json_20_char_hex() {
@@ -623,9 +750,14 @@ mod dedup_tests {
         assert!(json_str.len() <= MAX_DIAG_UPLOAD_BYTES);
         let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
         assert_eq!(parsed["schema"], 1);
-        assert_eq!(parsed["platform"], "macos");
+        assert_eq!(parsed["platform"], "macos-client");
         assert_eq!(parsed["version"], "0.7.13");
-        assert_eq!(parsed["events"][0]["code"], "diag.snapshot");
+        let events = parsed["events"].as_array().unwrap();
+        assert!((1..=96).contains(&events.len()));
+        assert_eq!(events[0]["code"], "diag.snapshot");
+        for ev in &events[1..] {
+            assert_eq!(ev["code"], "host.log");
+        }
     }
 
     #[test]

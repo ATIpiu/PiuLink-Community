@@ -546,7 +546,7 @@ impl Topology {
     }
 
     fn source_index(&self, path: &DISPLAYCONFIG_PATH_INFO) -> Result<usize> {
-        let index = unsafe { path.sourceInfo.Anonymous.modeInfoIdx } as usize;
+        let index = ccd::mode_index(path.flags, unsafe { path.sourceInfo.Anonymous.modeInfoIdx }) as usize;
         let mode = self.modes.get(index).context("missing source mode")?;
         ensure!(
             mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
@@ -592,12 +592,12 @@ impl Topology {
                 .iter()
                 .enumerate()
                 .all(|(index, path)| index == selected
-                    || (unsafe { path.sourceInfo.Anonymous.modeInfoIdx }) as usize != source),
+                    || (ccd::mode_index(path.flags, unsafe { path.sourceInfo.Anonymous.modeInfoIdx })) as usize != source),
             "display remapping cannot change a shared source mode"
         );
         let source = unsafe { &mut self.modes[source].Anonymous.sourceMode };
         [source.width, source.height] = size;
-        let target_index = unsafe { self.paths[selected].targetInfo.Anonymous.modeInfoIdx };
+        let target_index = ccd::mode_index(self.paths[selected].flags, unsafe { self.paths[selected].targetInfo.Anonymous.modeInfoIdx });
         if let Some(mode) = self.modes.get(target_index as usize) {
             let target = &self.paths[selected].targetInfo;
             ensure!(
@@ -609,11 +609,14 @@ impl Topology {
             for path in &mut self.paths {
                 let source = unsafe { &mut path.sourceInfo.Anonymous.modeInfoIdx };
                 let target = unsafe { &mut path.targetInfo.Anonymous.modeInfoIdx };
-                for index in [source, target] {
-                    if *index > target_index && *index != u32::MAX {
-                        *index -= 1;
-                    }
-                }
+                let shift = |index: u32| {
+                    if index != u32::MAX && index > target_index { index - 1 } else { index }
+                };
+                let flags = path.flags;
+                let desktop = *target & 0xffff;
+                let desktop = if desktop == 0xffff { desktop } else { shift(desktop) };
+                *source = ccd::mode_word(flags, shift(ccd::mode_index(flags, *source)), *source);
+                *target = ccd::mode_word(flags, shift(ccd::mode_index(flags, *target)), desktop);
             }
         } else {
             ensure!(target_index == u32::MAX, "missing target mode");
@@ -621,6 +624,7 @@ impl Topology {
         let target = &mut self.paths[selected].targetInfo;
         // A supplied target mode would take precedence over refreshRate.
         // Keep the source and the other paths, and let CCD choose a matching video timing.
+        // Invalidate the paired desktop-image index too when the timing is rebuilt.
         target.Anonymous.modeInfoIdx = u32::MAX;
         target.refreshRate = DISPLAYCONFIG_RATIONAL {
             Numerator: refresh.numerator,

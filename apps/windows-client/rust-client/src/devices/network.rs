@@ -178,6 +178,7 @@ pub(crate) fn matches_self_host_address(raw_target: &str) -> bool {
     let Ok(ip) = host_no_zone.parse::<IpAddr>() else {
         return false;
     };
+    let ip = ip.to_canonical();
     let is_exact_localhost = match ip {
         IpAddr::V4(v4) => v4 == Ipv4Addr::LOCALHOST,
         IpAddr::V6(v6) => v6 == std::net::Ipv6Addr::LOCALHOST,
@@ -189,12 +190,11 @@ pub(crate) fn matches_self_host_address(raw_target: &str) -> bool {
     if matches!(ip, IpAddr::V4(v4) if v4.is_loopback()) {
         return false;
     }
-    match ip {
-        IpAddr::V4(v4) => ipv4_interfaces()
-            .map(|ifaces| ifaces.iter().any(|i| i.address == v4))
-            .unwrap_or(false),
-        IpAddr::V6(_) => false,
-    }
+    // Let Winsock check all local unicast addresses, including VPN adapters
+    // and IPv6. Binding port zero sends no packets and needs no DNS lookup.
+    !ip.is_multicast()
+        && !matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
+        && std::net::UdpSocket::bind((ip, 0)).is_ok()
 }
 
 pub(crate) fn is_self_host_address(raw_target: &str) -> bool {
@@ -229,6 +229,56 @@ fn subnet_mask(prefix: u8) -> u32 {
     u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0)
 }
 
+// A VPN adapter can have a /32 address and independent routes to remote
+// subnets. Never use the default Internet route or expand discovery scans.
+fn routed_private_hint(target: Ipv4Addr) -> bool {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetBestRoute, MIB_IPFORWARDROW};
+    if !target.is_private() {
+        return false;
+    }
+    let mut row = MIB_IPFORWARDROW::default();
+    let destination = u32::from_ne_bytes(target.octets());
+    // SAFETY: row is writable for the duration of this synchronous call.
+    if unsafe { GetBestRoute(destination, 0, &mut row) } != 0 {
+        return false;
+    }
+    private_route_mask(target, u32::from_be(row.dwForwardMask))
+}
+
+fn private_route_mask(target: Ipv4Addr, mask: u32) -> bool {
+    let min_prefix = match target.octets() {
+        [10, ..] => 8,
+        [172, 16..=31, ..] => 12,
+        [192, 168, ..] => 16,
+        _ => return false,
+    };
+    mask.leading_ones() >= min_prefix && mask.count_ones() == mask.leading_ones()
+}
+
+#[test]
+fn overlay_routes_accept_private_host_and_subnet_but_not_split_defaults() {
+    let addr = Ipv4Addr::new(10, 9, 8, 7);
+    for prefix in [8, 16, 24, 32] {
+        assert!(private_route_mask(addr, subnet_mask(prefix)));
+    }
+    for mask in [0, 0x80000000, 0xff00ff00] {
+        assert!(!private_route_mask(addr, mask));
+    }
+    assert!(!private_route_mask(Ipv4Addr::new(192, 168, 3, 4), 0xff000000));
+    assert!(!private_route_mask(Ipv4Addr::new(198, 18, 3, 4), u32::MAX));
+}
+
+#[test]
+#[ignore = "needs a private routed peer and a local adapter"]
+fn live_private_route_and_local_adapter() {
+    let target = std::env::var("PIULINK_TEST_PEER_IPV4").unwrap().parse().unwrap();
+    assert!(routed_private_hint(target));
+    assert!(!matches_self_host_address(&target.to_string()));
+    let local = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    local.connect((target, 48989)).unwrap();
+    assert!(matches_self_host_address(&local.local_addr().unwrap().ip().to_string()));
+}
+
 pub(super) fn on_link_ipv4(endpoint: &Endpoint) -> bool {
     let Ok(target) = endpoint.host.parse::<Ipv4Addr>() else {
         return false;
@@ -236,7 +286,7 @@ pub(super) fn on_link_ipv4(endpoint: &Endpoint) -> bool {
     if target.is_loopback() || target.is_unspecified() || is_benchmark_or_tun_fake_ip(target) {
         return false;
     }
-    ipv4_interfaces().is_ok_and(|interfaces| {
+    enumerate_ipv4_interfaces(false).is_ok_and(|interfaces| {
         interfaces.iter().any(|interface| {
             interface.active
                 && (1..=32).contains(&interface.prefix)
@@ -245,7 +295,7 @@ pub(super) fn on_link_ipv4(endpoint: &Endpoint) -> bool {
                     & subnet_mask(interface.prefix)
                     == 0
         })
-    })
+    }) || routed_private_hint(target)
 }
 
 pub(crate) fn is_local_approval_route(source: IpAddr, target: IpAddr) -> bool {
@@ -320,7 +370,7 @@ fn direct_http(timeout: Duration) -> Agent {
 fn server_info<T>(
     agent: &Agent,
     endpoint: &Endpoint,
-    parse: fn(&roxmltree::Document<'_>) -> Option<T>,
+    parse: impl FnOnce(&roxmltree::Document<'_>) -> Option<T>,
 ) -> Option<T> {
     let host = if endpoint.host.contains(':') {
         format!("[{}]", endpoint.host)
@@ -379,18 +429,30 @@ pub(super) fn read_host_id(endpoint: &Endpoint, cancelled: &AtomicBool) -> Optio
     )
 }
 
-pub(super) fn read_host_name(endpoint: &Endpoint, cancelled: &AtomicBool) -> Option<String> {
-    if cancelled.load(Ordering::Acquire) {
+pub(super) fn read_host_name(
+    endpoint: &Endpoint,
+    expected: Option<Uuid>,
+    cancelled: &AtomicBool,
+) -> Option<String> {
+    if cancelled.load(Ordering::Acquire)
+        || (expected.is_none() && endpoint.host.parse::<IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback()))
+    {
         return None;
     }
     server_info(
         &direct_http(Duration::from_millis(800)),
         endpoint,
-        parse_host_name,
+        |doc| parse_host_name(doc, expected),
     )
 }
 
-fn parse_host_name(xml: &roxmltree::Document<'_>) -> Option<String> {
+fn parse_host_name(xml: &roxmltree::Document<'_>, expected: Option<Uuid>) -> Option<String> {
+    // A stopped tunnel's local address may now reach our wildcard Host.
+    // Check identity in the very same response that supplies the name.
+    if expected.is_some() && parse_host_id(xml) != expected {
+        return None;
+    }
     let root = xml.root_element();
     if root.attribute("status_code")? != "200" {
         return None;
@@ -605,6 +667,15 @@ impl<'a> Invite<'a> {
             .collect()
     }
 
+    pub(crate) fn tunnel_responds(host_id: Uuid, address: Ipv4Addr) -> bool {
+        let endpoint = Endpoint {
+            host: address.to_string(),
+            port: crate::devices::DEFAULT_PORT,
+        };
+        server_info(&direct_http(Duration::from_millis(750)), &endpoint, parse_host_id)
+            == Some(host_id)
+    }
+
     pub(crate) fn verify_route(&self, endpoint: &Endpoint) -> bool {
         server_info(
             &direct_http(Duration::from_secs(3)),
@@ -623,7 +694,7 @@ impl<'a> Invite<'a> {
         // P2P hole-punching by 3s + 3s = 6s before v2/open starts.
         let direct = direct_http(Duration::from_millis(750));
         check_cancelled(cancelled).map_err(Invalid)?;
-        let local_ifaces = ipv4_interfaces().unwrap_or_default();
+        let local_ifaces = enumerate_ipv4_interfaces(false).unwrap_or_default();
         let is_plausible_direct = |ip: IpAddr| -> bool {
             let ip = ip.to_canonical();
             if !is_candidate(ip) {
@@ -631,8 +702,9 @@ impl<'a> Invite<'a> {
             }
             match ip {
                 IpAddr::V4(v4) if v4.is_private() => {
-                    // Only probe RFC1918 hints if we actually share a local IPv4 subnet (or have no interface list).
+                    // Include VPN routes independent of the adapter prefix.
                     local_ifaces.is_empty()
+                        || routed_private_hint(v4)
                         || local_ifaces.iter().any(|iface| {
                             iface.active
                                 && (1..=32).contains(&iface.prefix)
@@ -1194,6 +1266,10 @@ unsafe fn decode_wide_cstr(ptr: *const u16) -> String {
 }
 
 fn ipv4_interfaces() -> io::Result<Vec<Interface>> {
+    enumerate_ipv4_interfaces(true)
+}
+
+fn enumerate_ipv4_interfaces(physical_only: bool) -> io::Result<Vec<Interface>> {
     use std::{mem::size_of, ptr::null};
     use windows_sys::Win32::{
         Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA},
@@ -1226,12 +1302,15 @@ fn ipv4_interfaces() -> io::Result<Vec<Interface>> {
         let mut interfaces = Vec::new();
         unsafe {
             while let Some(current) = adapter.as_ref() {
-                if current.IfType != IF_TYPE_SOFTWARE_LOOPBACK && current.IfType != IF_TYPE_TUNNEL {
+                if current.IfType != IF_TYPE_SOFTWARE_LOOPBACK
+                    && (!physical_only || current.IfType != IF_TYPE_TUNNEL)
+                {
                     let friendly_name = decode_wide_cstr(current.FriendlyName);
                     let description = decode_wide_cstr(current.Description);
-                    if !friendly_name.is_empty()
-                        && is_physical_windows_adapter_name(&friendly_name)
-                        && !is_virtual_windows_adapter_description(&description)
+                    if !physical_only
+                        || (!friendly_name.is_empty()
+                            && is_physical_windows_adapter_name(&friendly_name)
+                            && !is_virtual_windows_adapter_description(&description))
                     {
                         let active = current.OperStatus == IfOperStatusUp;
                         let mut unicast = current.FirstUnicastAddress;
@@ -1377,7 +1456,25 @@ mod tests {
     }
 
     #[test]
+    fn invite_name_requires_the_expected_identity_in_the_same_response() {
+        let id = uuid::Uuid::new_v4();
+        let data = format!(r#"<root status_code="200"><hostname>PC</hostname><uniqueid>{id}</uniqueid></root>"#);
+        let doc = roxmltree::Document::parse(&data).unwrap();
+        assert_eq!(parse_host_name(&doc, Some(id)).as_deref(), Some("PC"));
+        assert!(parse_host_name(&doc, Some(uuid::Uuid::new_v4())).is_none());
+        let missing = roxmltree::Document::parse(r#"<root status_code="200"><hostname>PC</hostname></root>"#).unwrap();
+        assert!(parse_host_name(&missing, Some(id)).is_none());
+        assert_eq!(parse_host_name(&missing, None).as_deref(), Some("PC"));
+    }
+
+    #[test]
     fn enumerates_windows_adapters_without_invalid_prefixes() {
+        for iface in enumerate_ipv4_interfaces(false).unwrap().into_iter().filter(|i| i.active) {
+            assert!(matches_self_host_address(&format!("{}:48989", iface.address)));
+        }
+        assert!(matches_self_host_address("[::ffff:127.0.0.1]:48989"));
+        assert!(!matches_self_host_address("[::ffff:127.22.33.44]:48989"));
+        assert!(!matches_self_host_address("224.0.0.251"));
         assert!(ipv4_interfaces()
             .unwrap()
             .iter()

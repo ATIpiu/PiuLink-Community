@@ -1288,11 +1288,24 @@ fn parse_serverinfo_active_stream(response: &str) -> bool {
 }
 
 #[cfg(windows)]
+#[path = "../configured_port.rs"]
+mod configured_port;
+
+#[cfg(windows)]
 fn prelogin_worker_has_active_stream() -> bool {
+    let configured = load_prelogin_local_app_data().and_then(|(base, _)| {
+        std::fs::read_to_string(base.join("PiuLink").join("RustHost").join("host.conf")).ok()
+    }).and_then(|raw| configured_port::parse_configured_port(&raw));
+    let port = configured.unwrap_or(48989);
+    probe_prelogin_stream(port) || (port == 47989 && probe_prelogin_stream(48989))
+}
+
+#[cfg(windows)]
+fn probe_prelogin_stream(port: u16) -> bool {
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 48989));
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(150)) else {
         return false;
     };

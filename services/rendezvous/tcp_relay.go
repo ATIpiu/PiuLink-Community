@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -20,6 +21,8 @@ const (
 	tcpRelayPairTimeout      = 20 * time.Second
 	tcpRelayMaxHandshakeLine = 2048
 	tcpRelayMaxPendingRooms  = 2048
+	tcpRelayMaxPerPeer       = 64
+	tcpRelayWriteTimeout     = 15 * time.Second
 )
 
 type tcpRelayHello struct {
@@ -43,28 +46,27 @@ type tcpRelayWaiter struct {
 	role        string
 	fingerprint string
 	ready       chan tcpRelayPairResult
-	createdAt   time.Time
+	checked     chan error
 }
 
 type tcpRelayPairResult struct {
-	peer            net.Conn
-	peerReader      *bufio.Reader
-	peerFingerprint string
-	err             error
+	done <-chan struct{}
+	err  error
 }
 
-// tcpRelayServer pairs authenticated host and source TCP connections by leaseId+ticket
+// tcpRelayServer pairs host and source TCP connections by leaseId+ticket
 // and bridges them full-duplex so PiuLink tunnels can bypass ISP UDP QoS throttling.
 type tcpRelayServer struct {
-	mu      sync.Mutex
-	waiting map[string]*tcpRelayWaiter
-	now     func() time.Time
+	mu          sync.Mutex
+	waiting     map[string]*tcpRelayWaiter
+	activeConns atomic.Int64
+	byPeer      map[string]int
 }
 
 func newTCPRelayServer() *tcpRelayServer {
 	return &tcpRelayServer{
 		waiting: make(map[string]*tcpRelayWaiter),
-		now:     time.Now,
+		byPeer:  make(map[string]int),
 	}
 }
 
@@ -108,9 +110,30 @@ func writeTCPRelayAck(conn net.Conn, ack tcpRelayAck) error {
 
 func (s *tcpRelayServer) handleConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
+	host, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+	peer := normalizePeerKey(host)
+	s.mu.Lock()
+	if s.byPeer[peer] >= tcpRelayMaxPerPeer || s.activeConns.Load() >= 2*tcpRelayMaxPendingRooms {
+		s.mu.Unlock()
+		return
+	}
+	s.byPeer[peer]++
+	s.activeConns.Add(1)
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.byPeer[peer]--
+		if s.byPeer[peer] == 0 {
+			delete(s.byPeer, peer)
+		}
+		s.activeConns.Add(-1)
+		s.mu.Unlock()
+	}()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 
 	_ = conn.SetReadDeadline(time.Now().Add(tcpRelayHandshakeTimeout))
-	br := bufio.NewReaderSize(conn, 64*1024)
+	br := bufio.NewReaderSize(conn, tcpRelayMaxHandshakeLine)
 	line, err := br.ReadSlice('\n')
 	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil || len(line) > tcpRelayMaxHandshakeLine {
@@ -152,20 +175,26 @@ func (s *tcpRelayServer) handleConn(ctx context.Context, conn net.Conn) {
 		delete(s.waiting, hello.LeaseID)
 		s.mu.Unlock()
 
-		// Second peer arrived: notify waiter and bridge directly from this goroutine.
-		peerFP := existing.fingerprint
-		if err := writeTCPRelayAck(conn, tcpRelayAck{OK: true, PeerFingerprint: peerFP}); err != nil {
-			existing.ready <- tcpRelayPairResult{err: err}
+		// Interrupt the pending peek, then take exclusive ownership of the reader.
+		_ = existing.conn.SetReadDeadline(time.Now())
+		err := <-existing.checked
+		_ = existing.conn.SetReadDeadline(time.Time{})
+		if err != nil {
+			_ = writeTCPRelayAck(conn, tcpRelayAck{Error: "peer disconnected"})
 			return
 		}
 		if err := writeTCPRelayAck(existing.conn, tcpRelayAck{OK: true, PeerFingerprint: hello.Fingerprint}); err != nil {
 			existing.ready <- tcpRelayPairResult{err: err}
 			return
 		}
+		if err := writeTCPRelayAck(conn, tcpRelayAck{OK: true, PeerFingerprint: existing.fingerprint}); err != nil {
+			existing.ready <- tcpRelayPairResult{err: err}
+			return
+		}
+		bridgeDone := make(chan struct{})
+		defer close(bridgeDone)
 		existing.ready <- tcpRelayPairResult{
-			peer:            conn,
-			peerReader:      br,
-			peerFingerprint: hello.Fingerprint,
+			done: bridgeDone,
 		}
 		bridgeBidirectional(ctx, conn, br, existing.conn, existing.reader)
 		return
@@ -184,48 +213,88 @@ func (s *tcpRelayServer) handleConn(ctx context.Context, conn net.Conn) {
 		role:        hello.Role,
 		fingerprint: hello.Fingerprint,
 		ready:       make(chan tcpRelayPairResult, 1),
-		createdAt:   s.now(),
+		checked:     make(chan error, 1),
 	}
+	deadline := time.Now().Add(tcpRelayPairTimeout)
+	_ = conn.SetReadDeadline(deadline)
 	s.waiting[hello.LeaseID] = waiter
 	s.mu.Unlock()
 
-	timer := time.NewTimer(tcpRelayPairTimeout)
-	defer timer.Stop()
-
-	select {
-	case res := <-waiter.ready:
-		if res.err != nil {
+	// Preserve pipelined application data. EOF frees the room immediately.
+	_, err = br.Peek(1)
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		err = nil
+	}
+	waiter.checked <- err
+	if err != nil || !time.Now().Before(deadline) {
+		s.mu.Lock()
+		owned := s.waiting[hello.LeaseID] == waiter
+		if owned {
+			delete(s.waiting, hello.LeaseID)
+		}
+		s.mu.Unlock()
+		if err != nil {
 			return
 		}
-		// Bridge is driven by the second peer's goroutine; wait until the socket closes.
-		<-ctx.Done()
+		if owned {
+			_ = writeTCPRelayAck(conn, tcpRelayAck{Error: "peer wait timeout"})
+			return
+		}
+	}
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
 	case <-timer.C:
 		s.mu.Lock()
-		if cur, still := s.waiting[hello.LeaseID]; still && cur == waiter {
+		owned := s.waiting[hello.LeaseID] == waiter
+		if owned {
 			delete(s.waiting, hello.LeaseID)
 		}
 		s.mu.Unlock()
-		_ = writeTCPRelayAck(conn, tcpRelayAck{OK: false, Error: "peer wait timeout"})
+		if owned {
+			_ = writeTCPRelayAck(conn, tcpRelayAck{Error: "peer wait timeout"})
+			return
+		}
 	case <-ctx.Done():
 		s.mu.Lock()
-		if cur, still := s.waiting[hello.LeaseID]; still && cur == waiter {
+		if s.waiting[hello.LeaseID] == waiter {
 			delete(s.waiting, hello.LeaseID)
 		}
 		s.mu.Unlock()
+		return
+	case res := <-waiter.ready:
+		if res.err == nil {
+			<-res.done
+		}
+		return
 	}
+	// A match claimed the room just as the timer fired. Only the matcher writes ACKs.
+	if res := <-waiter.ready; res.err == nil {
+		<-res.done
+	}
+}
+
+type relayWriter struct{ conn net.Conn }
+
+func (w relayWriter) Write(data []byte) (int, error) {
+	if err := w.conn.SetWriteDeadline(time.Now().Add(tcpRelayWriteTimeout)); err != nil {
+		return 0, err
+	}
+	return w.conn.Write(data)
 }
 
 func bridgeBidirectional(ctx context.Context, a net.Conn, ra *bufio.Reader, b net.Conn, rb *bufio.Reader) {
 	done := make(chan struct{}, 2)
 	go func() {
-		_, _ = io.Copy(b, ra)
+		_, _ = io.Copy(relayWriter{b}, ra)
 		if tc, ok := b.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
 		done <- struct{}{}
 	}()
 	go func() {
-		_, _ = io.Copy(a, rb)
+		_, _ = io.Copy(relayWriter{a}, rb)
 		if tc, ok := a.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}

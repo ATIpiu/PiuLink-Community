@@ -1,7 +1,7 @@
 use super::approvals::{ApprovalDecision, PendingApprovalQueue};
 use super::auth::{authorize_http_route_with_transport, canonical_peer_ip};
 use super::lease::{
-    acquire_display_lease, release_display_lease, renew_display_lease, revoke_display_lease,
+    acquire_display_lease_with_policy, release_display_lease, renew_display_lease, revoke_display_lease,
     ActiveDisplayLease,
 };
 use super::sessions::{ActiveSessionGuard, SessionKind};
@@ -14,7 +14,7 @@ use super::{
 };
 use crate::auto_unlock::{is_screen_locked, is_valid_credential, trigger_unlock, AutoUnlockController};
 use crate::display::{
-    build_companion_inventory, create_virtual_display, remove_virtual_display, validate_selection,
+    wire_inventory, create_virtual_display, remove_virtual_display, validate_selection,
     virtual_display_status, DisplayRestoreJournal, LinuxDisplay,
 };
 use crate::host_state::{
@@ -62,14 +62,33 @@ pub(super) fn refresh_displays_if_configured(
     state: &Arc<RwLock<CompanionServerConfig>>,
     refresher: &DisplayRefresherCell,
     fallback: &[LinuxDisplay],
+    leases: &LeaseCell,
 ) -> Vec<LinuxDisplay> {
     let cb = refresher.read().ok().and_then(|g| g.clone());
-    let Some(cb) = cb else {
-        return fallback.to_vec();
+    let mut fresh = if let Some(cb) = cb {
+        let displays = cb();
+        if let Ok(mut guard) = state.write() {
+            guard.displays = displays.clone();
+        }
+        displays
+    } else {
+        fallback.to_vec()
     };
-    let fresh = cb();
-    if let Ok(mut guard) = state.write() {
-        guard.displays = fresh.clone();
+    // Apply the synthetic mode only to the response. Release, timeout or
+    // replacement restores the original inventory without touching the desktop.
+    let lease = leases.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((id, width, height, fps)) = lease.as_ref()
+        .filter(|l| l.expires_at > Instant::now())
+        .and_then(|l| l.headless_mode.as_ref())
+    {
+        if let Some(d) = fresh.iter_mut().find(|d| d.backend == crate::display::DisplayBackend::Headless
+            && d.is_virtual && d.device_id == *id) {
+            d.width = *width;
+            d.height = *height;
+            d.bounds.width = *width;
+            d.bounds.height = *height;
+            d.refresh_rate = *fps;
+        }
     }
     fresh
 }
@@ -178,7 +197,13 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
         );
     }
     let method = req_parts[0];
-    let path = req_parts[1];
+    let raw_target = req_parts[1];
+    let (path, raw_query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw_target, None),
+    };
+    let is_streaming_upload = method == "POST" && path == "/v1/transfer/upload";
+    let max_allowed_body = request_body_limit(method, path);
 
     let mut content_length: Option<usize> = None;
     let mut headers = std::collections::HashMap::<String, String>::new();
@@ -238,8 +263,15 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                     );
                 }
             };
-            if parsed > MAX_BODY_BYTES {
-                let resp = serde_json::json!({ "error": "payload_too_large" });
+            if parsed > max_allowed_body {
+                let resp = if is_streaming_upload {
+                    serde_json::json!({
+                        "error": "payload_too_large",
+                        "maxBytes": super::files::MAX_UPLOAD_BYTES,
+                    })
+                } else {
+                    serde_json::json!({ "error": "payload_too_large" })
+                };
                 return write_http_json(
                     reader.into_inner(),
                     413,
@@ -271,6 +303,17 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
             status,
             reason,
             &serde_json::to_vec(&resp).unwrap_or_default(),
+        );
+    }
+
+    if is_streaming_upload {
+        let _ = reader.get_ref().clear_read_deadline();
+        return super::files::handle_upload(
+            &mut reader,
+            &headers,
+            raw_query,
+            content_length.unwrap_or(0) as u64,
+            owner,
         );
     }
 
@@ -458,10 +501,11 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
             }
         }
         ("GET", "/v1/displays") => {
-            let displays = refresh_displays_if_configured(state, refresher, &snapshot.displays);
-            let inv = build_companion_inventory(
+            let displays = refresh_displays_if_configured(state, refresher, &snapshot.displays, leases);
+            let inv = wire_inventory(
                 &displays,
                 snapshot.selected_display_id.as_deref(),
+                &snapshot.host_fingerprint,
             );
             let payload = serde_json::to_vec(&inv).unwrap_or_default();
             write_http_json(stream, 200, "OK", &payload)?;
@@ -490,7 +534,7 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                 .unwrap_or(60);
             match create_virtual_display(width, height, fps) {
                 Ok(status) => {
-                    let _ = refresh_displays_if_configured(state, refresher, &snapshot.displays);
+                    let _ = refresh_displays_if_configured(state, refresher, &snapshot.displays, leases);
                     let payload = serde_json::to_vec(&status).unwrap_or_default();
                     write_http_json(stream, 200, "OK", &payload)?;
                 }
@@ -508,7 +552,7 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
         ("POST", "/v1/displays/virtual/remove") => {
             match remove_virtual_display() {
                 Ok(status) => {
-                    let _ = refresh_displays_if_configured(state, refresher, &snapshot.displays);
+                    let _ = refresh_displays_if_configured(state, refresher, &snapshot.displays, leases);
                     let payload = serde_json::to_vec(&status).unwrap_or_default();
                     write_http_json(stream, 200, "OK", &payload)?;
                 }
@@ -539,9 +583,9 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
                     let displays =
-                        refresh_displays_if_configured(state, refresher, &snapshot.displays);
+                        refresh_displays_if_configured(state, refresher, &snapshot.displays, leases);
                     let target = if let Some(id) = explicit_device_id {
-                        displays.iter().find(|d| d.device_id == id)
+                        displays.iter().find(|d| d.matches_companion_id(&snapshot.host_fingerprint, id))
                     } else if smart_super_screen == Some(true) {
                         displays
                             .iter()
@@ -552,8 +596,14 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                     }
                     .or_else(|| displays.first())
                     .cloned();
+                    let mut local_selection = sel.clone();
+                    if let (Some(disp), Some(id)) = (&target, explicit_device_id) {
+                        if disp.matches_companion_id(&snapshot.host_fingerprint, id) {
+                            local_selection.device_id = Some(disp.device_id.clone());
+                        }
+                    }
                     match target {
-                        Some(disp) if validate_selection(&disp, &sel).is_ok() => {
+                        Some(disp) if validate_selection(&disp, &local_selection).is_ok() => {
                             let req_request_id = raw_json.as_ref().and_then(|v| {
                                 v.get("requestId")
                                     .or_else(|| v.get("request_id"))
@@ -566,19 +616,60 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                             let mut conflict = false;
                             let mut acquired_lease: Option<ActiveDisplayLease> = None;
                             if let Some(caller) = owner {
-                                match acquire_display_lease(
+                                // Display ownership follows the same two-sided policy
+                                // as /launch. Never use an unauthenticated loopback hint.
+                                let replace = is_tls && raw_json.as_ref()
+                                    .and_then(|v| v.get("replaceSession"))
+                                    .and_then(|v| v.as_bool()) == Some(true)
+                                    && snapshot.sunshine_state_path.as_deref()
+                                        .and_then(|file| file.parent())
+                                        .is_some_and(crate::host_control::allows_session_takeover);
+                                match acquire_display_lease_with_policy(
                                     leases,
                                     caller,
                                     req_request_id.as_deref(),
                                     Instant::now(),
+                                    replace,
+                                    (disp.backend == crate::display::DisplayBackend::Headless && disp.is_virtual)
+                                        .then(|| (
+                                            disp.device_id.clone(),
+                                            sel.width.unwrap_or(disp.width),
+                                            sel.height.unwrap_or(disp.height),
+                                            sel.fps.filter(|&fps| fps > 0 && disp.modes.iter().any(|m|
+                                                m.width == sel.width.unwrap_or(disp.width)
+                                                && m.height == sel.height.unwrap_or(disp.height)
+                                                && m.fps == fps)).unwrap_or(disp.refresh_rate),
+                                        )),
                                 ) {
                                     Some(lease) => acquired_lease = Some(lease),
                                     None => conflict = true,
                                 }
                             }
                             if !conflict {
+                                let mut current = leases.lock().unwrap_or_else(|e| e.into_inner());
+                                if current.as_ref().map(|l| l.generation) != acquired_lease.as_ref().map(|l| l.generation) {
+                                    return write_http_json(stream, 409, "Conflict", br#"{"error":"stream_active"}"#);
+                                }
                                 if let Ok(mut guard) = state.write() {
                                     let prev_displays = guard.displays.clone();
+                                    // Only the authenticated lease holder may retarget capture.
+                                    // Geometry comes from this host's inventory, never the request.
+                                    if is_tls {
+                                        if let (Some(lease), Some(profile), Some(region)) = (
+                                            current.as_mut(),
+                                            guard.sunshine_state_path.as_deref().and_then(|p| p.parent()),
+                                            crate::display::x11_capture_region(&displays, &disp),
+                                        ) {
+                                            let lock = profile.join("capture-x11.lock");
+                                            crate::host_state::write_atomic_private(&lock, b"")
+                                                .map_err(std::io::Error::other)?;
+                                            lease.x11_capture = Some(Arc::new(std::fs::File::open(lock)?));
+                                            crate::host_state::write_atomic_private(
+                                                &profile.join("capture-x11.json"),
+                                                &serde_json::to_vec(&region)?,
+                                            ).map_err(std::io::Error::other)?;
+                                        }
+                                    }
                                     guard.selected_display_id = Some(disp.device_id.clone());
                                     if let Some(ref journal_path) = guard.display_journal_path {
                                         let journal =
@@ -607,7 +698,8 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                             } else {
                                 let mut resp = serde_json::json!({
                                     "status": "ready",
-                                    "selectedDeviceId": disp.device_id,
+                                    "selectedDeviceId": explicit_device_id.map(str::to_owned)
+                                        .unwrap_or_else(|| disp.companion_id(&snapshot.host_fingerprint)),
                                     "journalWritten": journal_written,
                                 });
                                 if let Some(smart) = smart_super_screen {
@@ -869,7 +961,8 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                                 "level": "info",
                                 "detail": format!("joint_upload correlation={} client={} client_report={}", corr_bg, client_platform, client_report_id),
                             })];
-                            let mut log_candidates: Vec<PathBuf> = Vec::new();
+                            let mut log_candidates: Vec<PathBuf> =
+                                crate::host_state::resolve_host_log_path().into_iter().collect();
                             if let Some(state_home) = std::env::var_os("XDG_STATE_HOME") {
                                 log_candidates.push(PathBuf::from(state_home).join("piulink").join("host.log"));
                             } else if let Some(home) = std::env::var_os("HOME") {
@@ -893,7 +986,7 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                                     continue;
                                 }
                                 let mut buf = Vec::new();
-                                if file.read_to_end(&mut buf).is_err() {
+                                if file.take(32 * 1024).read_to_end(&mut buf).is_err() {
                                     continue;
                                 }
                                 let text = String::from_utf8_lossy(&buf);
@@ -926,14 +1019,16 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                                 }
                                 break;
                             }
-                            let payload = serde_json::json!({
+                            let Some(payload) = bounded_diagnostic_payload(serde_json::json!({
                                 "schema": 1,
                                 "platform": "linux-host",
                                 "version": env!("CARGO_PKG_VERSION"),
                                 "description": format!("joint-upload correlation={} client={} clientReport={}", corr_bg, client_platform, client_report_id),
                                 "events": events,
-                            })
-                            .to_string();
+                            })) else {
+                                eprintln!("[piulink-linux-host] diagnostic metadata exceeds upload budget");
+                                return;
+                            };
                             let agent = ureq::Agent::config_builder()
                                 .timeout_global(Some(std::time::Duration::from_secs(10)))
                                 .max_redirects(0)
@@ -1019,7 +1114,14 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
                         let valid_name = (1..=80).contains(&device_name.len())
                             && !device_name.chars().any(|c| c.is_control());
-                        if !valid_id || !valid_name {
+                        let receiver_port: Result<Option<u16>, ()> = match val.get("receiverPort") {
+                            None | Some(serde_json::Value::Null) => Ok(None),
+                            Some(v) => match v.as_u64() {
+                                Some(p) if (1..=65535).contains(&p) => Ok(Some(p as u16)),
+                                _ => Err(()),
+                            },
+                        };
+                        if !valid_id || !valid_name || receiver_port.is_err() {
                             let resp = serde_json::json!({ "error": "invalid_request" });
                             write_http_json(
                                 stream,
@@ -1035,12 +1137,20 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                                 device_name,
                                 canonical_peer_ip(peer.ip()),
                             );
-                            let resp = serde_json::json!({
+                            let mut resp = serde_json::json!({
                                 "status": "ready",
                                 "transport": "tls-v2",
-                                "token": token,
                                 "port": FILE_TRANSFER_PORT,
+                                "tls": true,
+                                "protocol": "tls-v2",
+                                "token": token,
+                                "hostFingerprint": snapshot.host_fingerprint,
+                                "directoryV1": true,
+                                "paired": true,
                             });
+                            if let Ok(Some(rp)) = receiver_port {
+                                resp["receiverPort"] = serde_json::Value::Number(rp.into());
+                            }
                             write_http_json(
                                 stream,
                                 200,
@@ -1277,12 +1387,57 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                 Ok(val) => {
                     let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("status");
                     match action {
-                        "status" | "inventory" | "list" => {
-                            let fresh = refresh_displays_if_configured(state, refresher, &snapshot.displays);
-                            let inv = build_companion_inventory(&fresh, snapshot.selected_display_id.as_deref());
+                        "status" | "inventory" | "list" | "capture" => {
+                            let fresh = refresh_displays_if_configured(state, refresher, &snapshot.displays, leases);
+                            let mut selected = snapshot.selected_display_id.clone();
+                            if action == "capture" {
+                                let session = val.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+                                let key = val.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                                let active = leases.lock().unwrap_or_else(|e| e.into_inner());
+                                if !is_tls || !active.as_ref().is_some_and(|lease| {
+                                    Some(lease.owner.as_str()) == owner && lease.active(Instant::now())
+                                        && !session.is_empty() && (lease.lease_id == session
+                                            || lease.request_id.as_deref() == Some(session))
+                                }) {
+                                    return write_http_json(stream, 403, "Forbidden", br#"{"error":"not_session_owner"}"#);
+                                }
+                                let Some(target) = fresh.iter().find(|d| d.matches_companion_id(&snapshot.host_fingerprint, key)) else {
+                                    return write_http_json(stream, 409, "Conflict", br#"{"error":"outputs_changed"}"#);
+                                };
+                                let (Some(profile), Some(region)) = (
+                                    snapshot.sunshine_state_path.as_deref().and_then(|p| p.parent()),
+                                    crate::display::x11_capture_region(&fresh, target),
+                                ) else {
+                                    return write_http_json(stream, 400, "Bad Request", br#"{"error":"unsupported"}"#);
+                                };
+                                let file = profile.join("capture-x11.json");
+                                let ack = file.with_extension("ack");
+                                let previous = std::fs::read(&file)?;
+                                let next = serde_json::to_vec(&region)?;
+                                crate::host_state::write_atomic_private(&file, &next).map_err(std::io::Error::other)?;
+                                // Keep the lease pinned until the encoder confirms its new view.
+                                let due = Instant::now() + std::time::Duration::from_millis(900);
+                                while std::fs::read(&ack).ok().as_ref() != Some(&next) {
+                                    if Instant::now() >= due {
+                                        crate::host_state::write_atomic_private(&file, &previous).map_err(std::io::Error::other)?;
+                                        return write_http_json(stream, 503, "Service Unavailable", br#"{"error":"capture_unavailable"}"#);
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_millis(20));
+                                }
+                                selected = Some(target.device_id.clone());
+                                if let Ok(mut guard) = state.write() {
+                                    guard.selected_display_id = selected.clone();
+                                }
+                            }
+                            let inv = wire_inventory(&fresh, selected.as_deref(), &snapshot.host_fingerprint);
+                            let outputs: Vec<_> = inv.displays.iter().map(|d| serde_json::json!({
+                                "key": d.session_output_key, "name": d.name, "virtual": d.is_virtual,
+                                "capture": d.is_selected, "active": true, "width": d.width, "height": d.height,
+                            })).collect();
                             let resp = serde_json::json!({
                                 "status": "ok",
                                 "inventory": inv,
+                                "outputs": outputs,
                             });
                             write_http_json(
                                 stream,
@@ -1297,7 +1452,7 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                             let fps = val.get("fps").and_then(|v| v.as_u64()).map(|v| v as u32).unwrap_or(60);
                             match create_virtual_display(width, height, fps) {
                                 Ok(status) => {
-                                    let _ = refresh_displays_if_configured(state, refresher, &snapshot.displays);
+                                    let _ = refresh_displays_if_configured(state, refresher, &snapshot.displays, leases);
                                     write_http_json(stream, 200, "OK", &serde_json::to_vec(&status).unwrap())?;
                                 }
                                 Err(err) => {
@@ -1308,7 +1463,7 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
                         }
                         "virtualRemove" => match remove_virtual_display() {
                             Ok(status) => {
-                                let _ = refresh_displays_if_configured(state, refresher, &snapshot.displays);
+                                let _ = refresh_displays_if_configured(state, refresher, &snapshot.displays, leases);
                                 write_http_json(stream, 200, "OK", &serde_json::to_vec(&status).unwrap())?;
                             }
                             Err(err) => {
@@ -1494,6 +1649,7 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
             if stream.write_all(upgrade_resp.as_bytes()).is_err() || stream.flush().is_err() {
                 return Ok(());
             }
+            let _ = stream.clear_read_deadline();
             let mic_session = ActiveSessionGuard::register(SessionKind::Microphone, owner);
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(250)));
             let mut frame = [0u8; MIC_PCM_FRAME_BYTES];
@@ -1636,7 +1792,7 @@ pub(super) fn handle_http_request_io<S: CompanionIo>(
             }
         }
         ("GET", p) | ("POST", p) | ("DELETE", p) if p.starts_with("/v1/terminal") => {
-            super::terminal::handle_terminal_http(stream, method, p, &body, owner)?;
+            super::terminal::handle_terminal_http(stream, method, raw_target, &headers, &body, owner)?;
         }
         _ => {
             let resp = serde_json::json!({ "error": "not_found" });
@@ -1851,6 +2007,38 @@ where
     }
 }
 
+fn request_body_limit(method: &str, path: &str) -> usize {
+    match (method, path) {
+        ("POST", "/v1/transfer/upload") => super::files::MAX_UPLOAD_BYTES,
+        // Escaped control characters may take six bytes each. write_text still
+        // enforces the decoded UTF-8 limit independently.
+        ("POST", "/v1/displays/clipboard") => super::clipboard::MAX_CLIPBOARD_BYTES * 6 + MAX_BODY_BYTES,
+        _ => MAX_BODY_BYTES,
+    }
+}
+
+/// Keep the snapshot and newest complete events. Budget the serialized form,
+/// including escaping and UTF-8, against the diagnostics receiver's limit.
+fn bounded_diagnostic_payload(mut report: serde_json::Value) -> Option<String> {
+    const LIMIT: usize = 32 * 1024;
+    let payload = report.to_string();
+    if payload.len() <= LIMIT {
+        return Some(payload);
+    }
+    let mut excess = payload.len() - LIMIT;
+    let events = report.get_mut("events")?.as_array_mut()?;
+    let mut drop_count = 0;
+    for event in events.iter().skip(1) {
+        excess = excess.saturating_sub(event.to_string().len() + 1);
+        drop_count += 1;
+        if excess == 0 {
+            events.drain(1..=drop_count);
+            return Some(report.to_string());
+        }
+    }
+    None
+}
+
 fn clipboard_unavailable_hint_for_env(is_wayland: bool) -> &'static str {
     if is_wayland {
         "Install wl-clipboard on the Linux host (sudo apt install wl-clipboard)."
@@ -1931,6 +2119,29 @@ mod tests {
     fn clipboard_unavailable_hint_matches_session_type() {
         assert!(clipboard_unavailable_hint_for_env(true).contains("sudo apt install wl-clipboard"));
         assert!(clipboard_unavailable_hint_for_env(false).contains("sudo apt install xclip"));
+    }
+
+    #[test]
+    fn clipboard_envelope_larger_than_8k_does_not_raise_other_route_limits() {
+        let text = "\u{1}".repeat(super::super::clipboard::MAX_CLIPBOARD_BYTES);
+        let body = serde_json::json!({"text":text, "sequence":10}).to_string();
+        assert!(body.len() <= super::request_body_limit("POST", "/v1/displays/clipboard"));
+        assert_eq!(super::request_body_limit("POST", "/v1/diagnostics/upload"), super::MAX_BODY_BYTES);
+    }
+
+    #[test]
+    fn diagnostics_fit_receiver_keeping_snapshot_and_newest_utf8_events() {
+        let mut events = vec![serde_json::json!({"code":"diag.snapshot"})];
+        for id in 0..64 {
+            events.push(serde_json::json!({"id":id,"detail":"中😀\n\"".repeat(80)}));
+        }
+        let report = super::bounded_diagnostic_payload(serde_json::json!({"events":events})).unwrap();
+        assert!(report.len() <= 32 * 1024);
+        let decoded: serde_json::Value = serde_json::from_str(&report).unwrap();
+        let retained = decoded["events"].as_array().unwrap();
+        assert_eq!(retained[0]["code"], "diag.snapshot");
+        assert_eq!(retained.last().unwrap()["id"], 63);
+        assert!(retained.len() < 65);
     }
 
     #[test]

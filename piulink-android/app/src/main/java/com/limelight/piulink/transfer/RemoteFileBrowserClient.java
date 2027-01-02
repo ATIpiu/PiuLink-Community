@@ -124,16 +124,92 @@ public final class RemoteFileBrowserClient {
         return new DirectoryListing(resolvedPath, parent, entries, truncated);
     }
 
+    static boolean requiresPermanentTrust(int status, String body) {
+        if (status != 403 || body == null) return false;
+        try {
+            return "permanent_trust_required".equals(new JSONObject(body).optString("error"));
+        } catch (org.json.JSONException invalid) {
+            return false;
+        }
+    }
+
+    private static String errorBody(HttpsURLConnection conn) {
+        try (InputStream input = conn.getErrorStream()) {
+            if (input == null) return "";
+            byte[] buffer = new byte[4096];
+            int used = 0;
+            while (used < buffer.length) {
+                int count = input.read(buffer, used, buffer.length - used);
+                if (count <= 0) break;
+                used += count;
+            }
+            return new String(buffer, 0, used, StandardCharsets.UTF_8);
+        } catch (IOException ignored) {
+            return "";
+        }
+    }
+
     public static String downloadToDownloads(
             Context context,
             String host,
             ComputerDetails computer,
             String remotePath,
             String fileName,
-            DownloadProgress progress
+            DownloadProgress progress,
+            android.os.CancellationSignal cancel
     ) throws Exception {
-        HttpsURLConnection conn = openCompanionConnection(context, host, computer, "POST", "/v1/transfer/download", 120000);
+        checkCancelled(cancel);
+        Network direct = NetHelper.getBindableLocalNetworkForAddress(context, NetHelper.stripIpv6Zone(host));
         try {
+            return download(context, host, computer, remotePath, fileName, progress, direct, cancel);
+        } catch (IOException denied) {
+            if (direct == null || !NetHelper.isNetworkBindingDenied(denied)
+                    || Thread.currentThread().isInterrupted()) throw denied;
+            NetHelper.noteDirectNetworkBindingDenied(direct);
+            return download(context, host, computer, remotePath, fileName, progress, null, cancel);
+        }
+    }
+
+    static long copyDownload(InputStream in, OutputStream out, long total, DownloadProgress progress,
+                             android.os.CancellationSignal cancel) throws IOException {
+        long received = 0;
+        byte[] buf = new byte[65536];
+        long lastNotify = 0;
+        for (;;) {
+            checkCancelled(cancel);
+            int n = in.read(buf);
+            checkCancelled(cancel);
+            if (n < 0) break;
+            if (received + n > TransferIo.MAX_BYTES) throw new IOException("下载文件超过 2 GiB 上限");
+            if (total >= 0 && received + n > total) throw new IOException("Download exceeds declared size");
+            out.write(buf, 0, n);
+            received += n;
+            long now = android.os.SystemClock.elapsedRealtime();
+            if (progress != null && received != total && now - lastNotify >= 150) {
+                lastNotify = now;
+                progress.onProgress(received, total);
+            }
+        }
+        if (total >= 0 && received != total) {
+            throw new IOException("Incomplete download: expected " + total + " bytes, received " + received);
+        }
+        out.flush();
+        return received;
+    }
+
+    private static void checkCancelled(android.os.CancellationSignal cancel) throws java.io.InterruptedIOException {
+        cancel.throwIfCanceled();
+        if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException();
+    }
+
+    private static String download(Context context, String host, ComputerDetails computer, String remotePath,
+                                   String fileName, DownloadProgress progress, Network network,
+                                   android.os.CancellationSignal cancel) throws Exception {
+        checkCancelled(cancel);
+        HttpsURLConnection conn = openCompanionConnection(context, host, computer, "POST", "/v1/transfer/download", 120000, network);
+        try {
+            cancel.setOnCancelListener(() -> new Thread(conn::disconnect, "transfer-cancel").start());
+            checkCancelled(cancel);
             byte[] body = new JSONObject().put("path", remotePath).toString().getBytes(StandardCharsets.UTF_8);
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
@@ -142,6 +218,9 @@ public final class RemoteFileBrowserClient {
                 out.write(body);
             }
             int code = conn.getResponseCode();
+            if (code == 403 && requiresPermanentTrust(code, errorBody(conn))) {
+                throw new IOException(context.getString(com.limelight.R.string.transfer_permanent_trust_required));
+            }
             if (code == 404) {
                 throw new IOException("电脑端版本较旧或文件不存在，请更新电脑端 PiuLink Host");
             }
@@ -192,30 +271,12 @@ public final class RemoteFileBrowserClient {
                     savedLabel = destFile.getAbsolutePath();
                 }
 
-                long received = 0;
-                try (InputStream in = conn.getInputStream(); OutputStream out = destStream) {
-                    byte[] buf = new byte[65536];
-                    long lastNotify = 0;
-                    int n;
-                    while ((n = in.read(buf)) != -1) {
-                        if (received + n > TransferIo.MAX_BYTES) {
-                            throw new IOException("下载文件超过 2 GiB 上限");
-                        }
-                        out.write(buf, 0, n);
-                        received += n;
-                        long now = android.os.SystemClock.elapsedRealtime();
-                        if (progress != null && now - lastNotify >= 150) {
-                            lastNotify = now;
-                            progress.onProgress(received, total);
-                        }
-                    }
-                    out.flush();
+                long received;
+                // The destination was already allocated. Close it even if opening the source fails.
+                try (OutputStream out = destStream; InputStream in = conn.getInputStream()) {
+                    received = copyDownload(in, out, total, progress, cancel);
                 }
-
-                if (total > 0 && received != total) {
-                    throw new IOException("Incomplete download: expected " + total + " bytes, received " + received);
-                }
-                if (progress != null) progress.onProgress(received, total > 0 ? total : received);
+                checkCancelled(cancel);
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && createdUri != null) {
                     ContentValues done = new ContentValues();
@@ -224,6 +285,7 @@ public final class RemoteFileBrowserClient {
                         throw new IOException("无法提交下载文件到媒体库");
                     }
                 }
+                if (progress != null) progress.onProgress(received, total > 0 ? total : received);
                 return savedLabel;
             } catch (Exception e) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && createdUri != null) {
@@ -235,6 +297,7 @@ public final class RemoteFileBrowserClient {
                 throw e;
             }
         } finally {
+            cancel.setOnCancelListener(null);
             conn.disconnect();
         }
     }
@@ -265,6 +328,9 @@ public final class RemoteFileBrowserClient {
         }
         JSONObject data = resp.optJSONObject("data");
         int code = data != null ? data.optInt("status", 0) : 0;
+        if (code == 403 && data != null && requiresPermanentTrust(code, data.optString("body", ""))) {
+            throw new IOException(context.getString(com.limelight.R.string.transfer_permanent_trust_required));
+        }
         if (code == 404) {
             throw new IOException("电脑端暂不支持远程浏览文件，请更新电脑端 PiuLink Host");
         }
@@ -277,7 +343,7 @@ public final class RemoteFileBrowserClient {
     }
 
     private static HttpsURLConnection openCompanionConnection(
-            Context context, String host, ComputerDetails computer, String method, String path, int readTimeoutMs
+            Context context, String host, ComputerDetails computer, String method, String path, int readTimeoutMs, Network network
     ) throws Exception {
         if (computer == null || computer.serverCert == null) {
             throw new IOException("未找到电脑配对证书");
@@ -286,7 +352,6 @@ public final class RemoteFileBrowserClient {
         String authorityHost = NetHelper.formatAuthorityHost(cleanHost);
         int companionPort = DeviceAccessFlow.companionPort(context, computer.uuid, cleanHost);
         URL url = new URL("https://" + authorityHost + ":" + companionPort + path);
-        Network network = NetHelper.getBindableLocalNetworkForAddress(context, cleanHost);
         HttpsURLConnection conn = (HttpsURLConnection) (network == null ? url.openConnection() : network.openConnection(url));
         new NvHTTP(new ComputerDetails.AddressTuple(cleanHost, companionPort), 0, "",
                 computer.serverCert, PlatformBinding.getCryptoProvider(context))

@@ -88,7 +88,7 @@ impl QueueDelay {
             let median = f64::from(samples[1]);
             if self.baseline_ms == 0.0 || median < self.baseline_ms {
                 self.baseline_ms = median;
-            } else if !elevated {
+            } else {
                 self.baseline_ms += ((median - self.baseline_ms) * 0.04).min(1.0);
             }
         }
@@ -207,6 +207,7 @@ pub struct AutoBitrate {
     last_unacked_ms: Option<u64>,
     last_probe_ms: Option<u64>,
     recovery_backoff: u32,
+    last_policer_hit_ms: Option<u64>,
     qos_ceiling: Option<u32>,
     qos_ceiling_until_ms: Option<u64>,
 }
@@ -263,6 +264,7 @@ impl AutoBitrate {
             last_unacked_ms: None,
             last_probe_ms: None,
             recovery_backoff: 0,
+            last_policer_hit_ms: None,
             qos_ceiling: None,
             qos_ceiling_until_ms: None,
         })
@@ -303,6 +305,15 @@ impl AutoBitrate {
             render_ms,
             rtt_ms,
         )
+    }
+
+    pub(crate) fn note_command_timeout(&mut self, now_ms: u64) {
+        if self.pending.take().is_some() {
+            self.last_change_ms = Some(now_ms);
+            self.last_unacked_ms = Some(now_ms);
+            self.pressure.clear();
+            self.healthy = 0;
+        }
     }
 
     pub(crate) fn observe_with_received_fps(
@@ -417,6 +428,10 @@ impl AutoBitrate {
             && received >= MIN_KBPS
             && received.saturating_mul(100) < acknowledged.saturating_mul(75)
             && (rendered_fps < self.fps as f32 * 0.35 || network_loss >= 50.0);
+        // A burst can justify an immediate cut. Reserve the long cap for repeated evidence.
+        let confirmed_policer = qos_policer_hit && self.last_policer_hit_ms
+            .is_some_and(|prev| now_ms.saturating_sub(prev) <= MAX_SAMPLE_GAP_MS);
+        self.last_policer_hit_ms = qos_policer_hit.then_some(now_ms);
         let emergency = qos_policer_hit
             || processing_ms > frame_ms * 1.5
             || (!receiver_keeping_up
@@ -471,11 +486,10 @@ impl AutoBitrate {
             if qos_policer_hit {
                 let qos_target = (received.saturating_mul(3) / 4).clamp(MIN_KBPS, acknowledged);
                 let soft_ceiling = (received.saturating_mul(4) / 5).clamp(MIN_KBPS, self.ceiling);
-                self.qos_ceiling = Some(match self.qos_ceiling {
-                    Some(prev) => prev.min(soft_ceiling),
-                    None => soft_ceiling,
-                });
-                self.qos_ceiling_until_ms = Some(now_ms.saturating_add(QOS_CEILING_HOLD_MS));
+                if confirmed_policer {
+                    self.qos_ceiling = Some(self.qos_ceiling.map_or(soft_ceiling, |prev| prev.min(soft_ceiling)));
+                    self.qos_ceiling_until_ms = Some(now_ms.saturating_add(QOS_CEILING_HOLD_MS));
+                }
                 next = next.min(qos_target);
             }
             if next < acknowledged {
@@ -1089,14 +1103,18 @@ mod tests {
             2_000, 23_000, 2_754, 0.0, 0.0, 76.7, 0.0, 0.0, 0.0, 39,
         );
         assert_eq!(snapped, 2_065);
-        // Once encoder acknowledges 2065 kbps and runs clean at 60fps, recovery stays capped
-        // by the soft QoS ceiling (2754 * 4 / 5 = 2203 kbps) during the hold window.
+        assert_eq!(state.qos_ceiling, None);
+        let reduced = state.observe_with_received_fps(
+            3_000, snapped, 1_200, 0.0, 0.0, 76.7, 0.0, 0.0, 0.0, 39,
+        );
+        assert_eq!(state.qos_ceiling, Some(960));
+        // The second loss burst confirms a ceiling after the encoder acknowledged the first cut.
         let mut recovered = 0;
-        for sec in 3..30 {
+        for sec in 4..30 {
             let next = state.observe_with_received_fps(
                 sec * 1_000,
-                2_065,
-                1_900,
+                reduced,
+                reduced,
                 60.0,
                 60.0,
                 0.0,
@@ -1110,7 +1128,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(recovered, 2_203);
+        assert_eq!(recovered, 960);
     }
 
     #[test]
@@ -1124,5 +1142,61 @@ mod tests {
         // t=2s (still inside cooldown): Host ACKed 8 Mbps, decode is STILL severely overloaded.
         // Sustained emergency at/below standard_floor drops floor to MIN_KBPS -> 2_000 kbps.
         assert_eq!(sample(&mut state, 2_000, 8_000, 5.0, 0.0, 0.0, 40.0, 2.0), 2_000);
+    }
+
+    #[test]
+    fn permanent_upward_rtt_route_shift_adapts_baseline_and_recovers_bitrate() {
+        let mut state = AutoBitrate::new(30_000, 45_000, 60).unwrap();
+        // Establish low-latency baseline at 12ms.
+        for tick in 0..5 {
+            assert_eq!(
+                state.observe_with_received_fps(
+                    tick * 1000,
+                    30_000,
+                    27_000,
+                    60.0,
+                    60.0,
+                    0.0,
+                    0.0,
+                    2.0,
+                    1.0,
+                    12,
+                ),
+                0
+            );
+        }
+
+        // Route shifts permanently to 45ms (> 12 + 25 = 37ms), triggering initial queue_cut to 24_000.
+        let mut ack = 30_000;
+        let mut saw_cut = false;
+        let mut recovered = 0;
+        for tick in 5..80 {
+            let req = state.observe_with_received_fps(
+                tick * 1000,
+                ack,
+                ack * 9 / 10,
+                60.0,
+                60.0,
+                0.0,
+                0.0,
+                2.0,
+                1.0,
+                45,
+            );
+            if req > 0 {
+                if req < ack {
+                    saw_cut = true;
+                    ack = req;
+                } else if saw_cut && req > ack {
+                    recovered = req;
+                    break;
+                }
+            }
+        }
+        assert!(saw_cut, "expected initial queue_cut on sudden 12ms -> 45ms jump");
+        assert!(
+            recovered > 24_000,
+            "expected bitrate to recover after baseline_ms adapted to 45ms route shift, got {recovered}"
+        );
     }
 }

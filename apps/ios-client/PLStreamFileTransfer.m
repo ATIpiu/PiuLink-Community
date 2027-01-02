@@ -1,4 +1,5 @@
 #import "PLStreamFileTransfer.h"
+#import "PLStreamGesturesGuide.h"
 #import "PLAndroidTheme.h"
 #import "PLMobileBridge.h"
 #import "TemporaryHost.h"
@@ -30,7 +31,7 @@ extern void PLPresentSendFile(UIViewController *owner, TemporaryHost *host, UIVi
     PLStreamFileTransferViewController *vc = [[PLStreamFileTransferViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     vc.host = host;
     vc.tunnelPortBlock = tunnelPort;
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    UINavigationController *nav = [[PLStreamPanelNavigationController alloc] initWithRootViewController:vc];
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
     [presenter presentViewController:nav animated:YES completion:nil];
 }
@@ -48,7 +49,7 @@ extern void PLPresentSendFile(UIViewController *owner, TemporaryHost *host, UIVi
     }
     if (!matched) {
         matched = [[TemporaryHost alloc] init];
-        matched.uuid = config.host ?: @"stream-host";
+        matched.uuid = config.hostUUID.length ? config.hostUUID : (config.host ?: @"stream-host");
         matched.name = config.appName ?: @"Host";
         matched.activeAddress = config.host;
         matched.httpsPort = config.httpsPort;
@@ -226,7 +227,7 @@ static NSString *PLSanitizedDownloadFileName(NSString *rawName) {
 }
 
 - (void)downloadEntry:(PLRemoteFileEntry *)entry fromRect:(CGRect)rect {
-    if (!self.browser || entry.isDirectory) return;
+    if (!self.browser || entry.isDirectory || self.presentedViewController) return;
     NSURL *destURL = [self uniqueDownloadURLForFileName:entry.name];
     if (!destURL) {
         UIAlertController *errAlert = [UIAlertController alertControllerWithTitle:PLClientText(@"Download Failed", @"下载失败")
@@ -242,54 +243,58 @@ static NSString *PLSanitizedDownloadFileName(NSString *rawName) {
     [alert addAction:[UIAlertAction actionWithTitle:PLClientText(@"Cancel", @"取消")
                                               style:UIAlertActionStyleCancel
                                             handler:^(UIAlertAction *a) { [progress cancel]; }]];
-    [PLTopPresenter(self) presentViewController:alert animated:YES completion:nil];
-
     PLRemoteFileBrowser *browser = self.browser;
     __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSError *error = nil;
-        BOOL ok = [browser downloadRemoteFile:entry.path
-                                       toPath:destURL.path
-                                     progress:progress
-                                     onUpdate:^(uint64_t received, uint64_t total) {
+    // A cached file or an immediate server rejection can finish before
+    // presentation. Wait for UIKit to complete the transition before starting.
+    [self presentViewController:alert animated:YES completion:^{
+        if (!weakSelf || progress.isCancelled) return;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *error = nil;
+            BOOL ok = [browser downloadRemoteFile:entry.path
+                                           toPath:destURL.path
+                                         progress:progress
+                                         onUpdate:^(uint64_t received, uint64_t total) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (progress.isCancelled || !alert.presentingViewController) return;
+                    NSString *got = [NSByteCountFormatter stringFromByteCount:(long long)received countStyle:NSByteCountFormatterCountStyleFile];
+                    NSString *all = [NSByteCountFormatter stringFromByteCount:(long long)total countStyle:NSByteCountFormatterCountStyleFile];
+                    alert.message = [NSString stringWithFormat:@"%@\n%@ / %@", entry.name, got, all];
+                });
+            } error:&error];
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (progress.isCancelled || !alert.presentingViewController) return;
-                NSString *got = [NSByteCountFormatter stringFromByteCount:(long long)received countStyle:NSByteCountFormatterCountStyleFile];
-                NSString *all = [NSByteCountFormatter stringFromByteCount:(long long)total countStyle:NSByteCountFormatterCountStyleFile];
-                alert.message = [NSString stringWithFormat:@"%@\n%@ / %@", entry.name, got, all];
-            });
-        } error:&error];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            PLStreamFileTransferViewController *owner = weakSelf;
-            if (!owner) return;
-            void (^finish)(void) = ^{
-                if (ok) {
-                    UIAlertController *done = [UIAlertController alertControllerWithTitle:PLClientText(@"Download Complete", @"下载完成")
-                        message:[NSString stringWithFormat:PLClientText(@"Saved to Files → PiuLink Downloads/%@", @"已保存至「文件」→ PiuLink Downloads/%@"), destURL.lastPathComponent]
-                        preferredStyle:UIAlertControllerStyleAlert];
-                    [done addAction:[UIAlertAction actionWithTitle:PLClientText(@"Share / Open", @"分享 / 打开") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-                        UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[destURL] applicationActivities:nil];
-                        share.popoverPresentationController.sourceView = owner.tableView;
-                        share.popoverPresentationController.sourceRect = rect;
-                        [PLTopPresenter(owner) presentViewController:share animated:YES completion:nil];
-                    }]];
-                    [done addAction:[UIAlertAction actionWithTitle:PLClientText(@"Done", @"完成") style:UIAlertActionStyleCancel handler:nil]];
-                    [PLTopPresenter(owner) presentViewController:done animated:YES completion:nil];
-                } else if (!progress.isCancelled) {
-                    UIAlertController *errAlert = [UIAlertController alertControllerWithTitle:PLClientText(@"Download Failed", @"下载失败")
-                        message:error.localizedDescription ?: PLClientText(@"Could not download file.", @"无法下载该文件。")
-                        preferredStyle:UIAlertControllerStyleAlert];
-                    [errAlert addAction:[UIAlertAction actionWithTitle:PLClientText(@"OK", @"确定") style:UIAlertActionStyleCancel handler:nil]];
-                    [PLTopPresenter(owner) presentViewController:errAlert animated:YES completion:nil];
+                PLStreamFileTransferViewController *owner = weakSelf;
+                if (!owner || progress.isCancelled || alert.isBeingDismissed) return;
+                void (^finish)(void) = ^{
+                    if (!owner.viewIfLoaded.window || progress.isCancelled) return;
+                    if (ok) {
+                        UIAlertController *done = [UIAlertController alertControllerWithTitle:PLClientText(@"Download Complete", @"下载完成")
+                            message:[NSString stringWithFormat:PLClientText(@"Saved to Files → PiuLink Downloads/%@", @"已保存至「文件」→ PiuLink Downloads/%@"), destURL.lastPathComponent]
+                            preferredStyle:UIAlertControllerStyleAlert];
+                        [done addAction:[UIAlertAction actionWithTitle:PLClientText(@"Share / Open", @"分享 / 打开") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                            UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[destURL] applicationActivities:nil];
+                            share.popoverPresentationController.sourceView = owner.tableView;
+                            share.popoverPresentationController.sourceRect = rect;
+                            [PLTopPresenter(owner) presentViewController:share animated:YES completion:nil];
+                        }]];
+                        [done addAction:[UIAlertAction actionWithTitle:PLClientText(@"Done", @"完成") style:UIAlertActionStyleCancel handler:nil]];
+                        [PLTopPresenter(owner) presentViewController:done animated:YES completion:nil];
+                    } else if (!progress.isCancelled) {
+                        UIAlertController *errAlert = [UIAlertController alertControllerWithTitle:PLClientText(@"Download Failed", @"下载失败")
+                            message:error.localizedDescription ?: PLClientText(@"Could not download file.", @"无法下载该文件。")
+                            preferredStyle:UIAlertControllerStyleAlert];
+                        [errAlert addAction:[UIAlertAction actionWithTitle:PLClientText(@"OK", @"确定") style:UIAlertActionStyleCancel handler:nil]];
+                        [PLTopPresenter(owner) presentViewController:errAlert animated:YES completion:nil];
+                    }
+                };
+                if (alert.presentingViewController) {
+                    [alert dismissViewControllerAnimated:YES completion:finish];
+                } else {
+                    finish();
                 }
-            };
-            if (alert.presentingViewController) {
-                [alert dismissViewControllerAnimated:YES completion:finish];
-            } else {
-                finish();
-            }
+            });
         });
-    });
+    }];
 }
 
 #pragma mark - Table View
@@ -310,14 +315,10 @@ static NSString *PLSanitizedDownloadFileName(NSString *rawName) {
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 1;
-    if (self.loading || self.statusMessage.length > 0) {
-        if (self.currentListing) return 1 + (self.currentListing.entries.count > 0 ? (NSInteger)self.currentListing.entries.count : 1);
-        return 1;
-    }
-    if (self.currentListing) {
-        return 1 + (NSInteger)self.currentListing.entries.count;
-    }
-    return (NSInteger)self.roots.count;
+    NSInteger parentRows = self.currentListing ? 1 : 0;
+    if (self.loading) return parentRows + 1;
+    NSInteger rows = self.currentListing ? self.currentListing.entries.count : self.roots.count;
+    return parentRows + rows + (self.statusMessage.length ? 1 : 0);
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -339,6 +340,17 @@ static NSString *PLSanitizedDownloadFileName(NSString *rawName) {
         return cell;
     }
 
+    NSInteger itemIndex = indexPath.row - (self.currentListing ? 1 : 0);
+    if (self.loading || self.statusMessage.length) {
+        if (itemIndex == 0) {
+            cell.textLabel.text = self.statusMessage ?: PLClientText(@"Loading…", @"加载中…");
+            cell.textLabel.textColor = PLClientMuted();
+            cell.textLabel.numberOfLines = 0;
+            return cell;
+        }
+        itemIndex--;
+    }
+    cell.textLabel.numberOfLines = 1;
     if (self.currentListing) {
         if (indexPath.row == 0) {
             cell.textLabel.text = self.currentListing.parent.length
@@ -347,31 +359,20 @@ static NSString *PLSanitizedDownloadFileName(NSString *rawName) {
             cell.imageView.image = [UIImage systemImageNamed:@"arrow.uturn.up"];
             return cell;
         }
-        if (self.loading || (self.statusMessage.length > 0 && self.currentListing.entries.count == 0)) {
-            cell.textLabel.text = self.statusMessage ?: PLClientText(@"Loading…", @"加载中…");
-            cell.textLabel.textColor = PLClientMuted();
-            return cell;
-        }
-        PLRemoteFileEntry *entry = self.currentListing.entries[(NSUInteger)(indexPath.row - 1)];
+        PLRemoteFileEntry *entry = self.currentListing.entries[(NSUInteger)itemIndex];
         cell.textLabel.text = entry.name;
         if (entry.isDirectory) {
             cell.imageView.image = [UIImage systemImageNamed:@"folder.fill"];
             cell.detailTextLabel.text = PLClientText(@"Folder", @"文件夹");
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else {
-            cell.imageView.image = [UIImage systemImageNamed:@"doc.fill"];
             cell.detailTextLabel.text = [NSByteCountFormatter stringFromByteCount:(long long)entry.size countStyle:NSByteCountFormatterCountStyleFile];
-            cell.accessoryType = UITableViewCellAccessoryDetailButton;
+            cell.imageView.image = [UIImage systemImageNamed:@"arrow.down.doc.fill"];
         }
         return cell;
     }
 
-    if (self.loading || self.statusMessage.length > 0) {
-        cell.textLabel.text = self.statusMessage ?: PLClientText(@"Loading…", @"加载中…");
-        cell.textLabel.textColor = PLClientMuted();
-        return cell;
-    }
-    PLRemoteFileRoot *root = self.roots[(NSUInteger)indexPath.row];
+    PLRemoteFileRoot *root = self.roots[(NSUInteger)itemIndex];
     cell.textLabel.text = root.label;
     cell.detailTextLabel.text = root.path;
     cell.imageView.image = [UIImage systemImageNamed:[root.kind isEqualToString:@"drive"] ? @"externaldrive.fill" : @"folder.fill"];
@@ -386,6 +387,7 @@ static NSString *PLSanitizedDownloadFileName(NSString *rawName) {
         return;
     }
     if (self.loading) return;
+    NSInteger itemIndex = indexPath.row - (self.currentListing ? 1 : 0) - (self.statusMessage.length ? 1 : 0);
     if (self.currentListing) {
         if (indexPath.row == 0) {
             if (self.currentListing.parent.length) {
@@ -397,9 +399,8 @@ static NSString *PLSanitizedDownloadFileName(NSString *rawName) {
             }
             return;
         }
-        NSInteger idx = indexPath.row - 1;
-        if (idx < 0 || idx >= (NSInteger)self.currentListing.entries.count) return;
-        PLRemoteFileEntry *entry = self.currentListing.entries[(NSUInteger)idx];
+        if (itemIndex < 0 || itemIndex >= (NSInteger)self.currentListing.entries.count) return;
+        PLRemoteFileEntry *entry = self.currentListing.entries[(NSUInteger)itemIndex];
         if (entry.isDirectory) {
             [self loadDirectory:entry.path];
         } else {
@@ -407,8 +408,8 @@ static NSString *PLSanitizedDownloadFileName(NSString *rawName) {
         }
         return;
     }
-    if (indexPath.row < (NSInteger)self.roots.count) {
-        [self loadDirectory:self.roots[(NSUInteger)indexPath.row].path];
+    if (itemIndex >= 0 && itemIndex < (NSInteger)self.roots.count) {
+        [self loadDirectory:self.roots[(NSUInteger)itemIndex].path];
     }
 }
 

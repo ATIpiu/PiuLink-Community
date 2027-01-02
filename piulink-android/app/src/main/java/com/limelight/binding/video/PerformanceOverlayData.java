@@ -20,7 +20,14 @@ public final class PerformanceOverlayData {
 
     public final List<Row> rows;
 
+    public final String metrics;
+
     public PerformanceOverlayData(List<Row> rows) {
+        this(rows, "");
+    }
+
+    public PerformanceOverlayData(List<Row> rows, String metrics) {
+        this.metrics = metrics;
         this.rows = Collections.unmodifiableList(new ArrayList<>(rows));
     }
 }

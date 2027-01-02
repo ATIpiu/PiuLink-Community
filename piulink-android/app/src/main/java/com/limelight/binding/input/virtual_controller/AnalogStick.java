@@ -255,6 +255,18 @@ public class AnalogStick extends VirtualControllerElement {
     }
 
     @Override
+    protected void cancelActiveInput() {
+        super.cancelActiveInput();
+        timeLastClick = -timeoutDoubleClick;
+        if (!isPressed() && stick_state == STICK_STATE.NO_MOVEMENT) return;
+        setPressed(false);
+        stick_state = STICK_STATE.NO_MOVEMENT;
+        notifyOnRevoke();
+        notifyOnMovement(0, 0);
+        invalidate();
+    }
+
+    @Override
     public boolean onElementTouchEvent(MotionEvent event) {
         // save last click state
         CLICK_STATE lastClickState = click_state;

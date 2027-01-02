@@ -36,20 +36,64 @@ impl HdrLease {
     }
 
     pub(crate) fn restore(&self) -> Result<()> {
+        self.restore_status().map(drop)
+    }
+
+    pub(crate) fn restore_status(&self) -> Result<bool> {
         self.recovery.restore(Some(&self.generation), &WindowsHdr)
     }
 
     #[cfg(test)]
-    fn restore_with(&self, devices: &impl Display) -> Result<()> {
+    fn restore_with(&self, devices: &impl Display) -> Result<bool> {
         self.recovery.restore(Some(&self.generation), devices)
     }
 
     pub(crate) fn recover_pending() -> Result<()> {
+        Self::recover_pending_status().map(drop)
+    }
+
+    pub(crate) fn recover_pending_status() -> Result<bool> {
         let path = Recovery::path()?;
         if path.try_exists()? {
-            Recovery::lock(path)?.restore(None, &WindowsHdr)?;
+            return Recovery::lock(path)?.restore(None, &WindowsHdr);
         }
-        Ok(())
+        Ok(true)
+    }
+
+    pub(crate) fn unresolved_monitor_paths(&self) -> Vec<String> {
+        if let Ok(Some(record)) = self.recovery.read() {
+            return record
+                .entries
+                .into_iter()
+                .filter(|e| e.attempted)
+                .map(|e| e.monitor_path)
+                .collect();
+        }
+        self.targets
+            .iter()
+            .map(|t| t.monitor_path.clone())
+            .collect()
+    }
+
+    pub(crate) fn pending_monitor_paths() -> Vec<String> {
+        let Ok(path) = Recovery::path() else {
+            return Vec::new();
+        };
+        let Ok(file) = fs::File::open(path) else {
+            return Vec::new();
+        };
+        let Ok(journal) = serde_json::from_reader::<_, Journal>(file) else {
+            return Vec::new();
+        };
+        if journal.validate().is_err() {
+            return Vec::new();
+        }
+        journal
+            .entries
+            .into_iter()
+            .filter(|e| e.attempted)
+            .map(|e| e.monitor_path)
+            .collect()
     }
 
     fn still_applied_with(&self, devices: &impl Display) -> bool {
@@ -145,7 +189,7 @@ impl HdrLease {
         })();
         if let Err(error) = apply {
             return match recovery.restore_record(record, devices, true) {
-                Ok(()) => Err(error),
+                Ok(_) => Err(error),
                 Err(recovery_error) => {
                     Err(error.context(format!("HDR rollback remains pending: {recovery_error:#}")))
                 }
@@ -272,10 +316,10 @@ impl Recovery {
         crate::display_persistence::write_atomic_json(&self.path, journal)
     }
 
-    fn restore(&self, owner: Option<&str>, devices: &impl Display) -> Result<()> {
+    fn restore(&self, owner: Option<&str>, devices: &impl Display) -> Result<bool> {
         let Some(record) = self.read()? else {
             ensure!(owner.is_none(), "the active HDR recovery record is missing");
-            return Ok(());
+            return Ok(true);
         };
         ensure!(
             owner.is_none_or(|expected| expected == record.generation),
@@ -284,7 +328,7 @@ impl Recovery {
         self.restore_record(record, devices, true)
     }
 
-    fn restore_record(&self, mut record: Journal, devices: &impl Display, defer_missing: bool) -> Result<()> {
+    fn restore_record(&self, mut record: Journal, devices: &impl Display, defer_missing: bool) -> Result<bool> {
         let mut unresolved = Vec::new();
         let mut failure = None;
         for entry in record
@@ -308,11 +352,11 @@ impl Recovery {
         if let Some(error) = failure {
             return Err(error).context("preserving unresolved HDR recovery");
         }
-        if !record.entries.is_empty() { return Ok(()); }
+        if !record.entries.is_empty() { return Ok(false); }
         // Storing an empty record before cleanup keeps the operation idempotent
         // if the deletion itself is interrupted.
         fs::remove_file(&self.path)?;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -664,7 +708,11 @@ mod tests {
             .unwrap();
         // Unplug monitor B (e.g. cable disconnect or KVM switch) before session ends.
         display.devices.borrow_mut().remove("B");
-        lease.restore_with(&display).unwrap();
+        assert!(
+            !lease.restore_with(&display).unwrap(),
+            "deferred missing monitor must report Ok(false) so DisplayModes continues polling"
+        );
+        assert_eq!(lease.unresolved_monitor_paths(), vec!["B".to_string()]);
         assert_eq!(display.stored("A"), Some(false));
         assert!(display.path.exists());
         let pending = display.load();
@@ -677,7 +725,7 @@ mod tests {
 
         // When monitor B returns later, deferred recovery completes and removes hdr.json.
         display.attach("B", 99, Some(true));
-        display.lock().restore(None, &display).unwrap();
+        assert!(display.lock().restore(None, &display).unwrap());
         assert_eq!(display.stored("B"), Some(false));
         assert!(!display.path.exists());
     }

@@ -1,6 +1,9 @@
 package com.limelight.preferences;
 
 import androidx.core.content.ContextCompat;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 
 import com.limelight.utils.TouchDialog;
 
@@ -57,6 +60,7 @@ public final class LogActivity extends ThemedActivity {
     private LogPages pages;
     private AlertDialog activeDialog;
     private int pad;
+    private int bottomSystemInset;
     private boolean hasUploadStatus;
     private String uploadDescription = "";
     private int restoredFileIndex = -1;
@@ -150,15 +154,25 @@ public final class LogActivity extends ThemedActivity {
         logText.setTypeface(android.graphics.Typeface.MONOSPACE);
         logText.setPadding(pad, pad, pad, pad);
 
-        HorizontalScrollView horizontal = new HorizontalScrollView(this);
-        horizontal.addView(logText, new HorizontalScrollView.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         scroll = new ScrollView(this);
-        scroll.addView(horizontal);
+        scroll.setFillViewport(true);
+        scroll.setClipToPadding(false);
+        scroll.addView(logText, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         setContentView(root);
         UiHelper.notifyNewRootView(this);
+        View contentFrame = findViewById(android.R.id.content);
+        ViewCompat.setOnApplyWindowInsetsListener(root, (v, windowInsets) -> {
+            Insets bars = windowInsets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.navigationBars());
+            int contentBottom = contentFrame != null ? contentFrame.getPaddingBottom() : 0;
+            bottomSystemInset = Math.max(0, bars.bottom - contentBottom);
+            scroll.setPadding(0, 0, 0, bottomSystemInset + pad);
+            return windowInsets;
+        });
+        ViewCompat.requestApplyInsets(root);
         if (savedInstanceState == null && getIntent().getBooleanExtra(EXTRA_START_UPLOAD, false)) {
             root.post(this::showUploadDialog);
         }
@@ -260,7 +274,10 @@ public final class LogActivity extends ThemedActivity {
 
     private void applyLayoutForOrientation(Configuration config) {
         boolean landscape = config != null && config.orientation == Configuration.ORIENTATION_LANDSCAPE;
-        root.setPadding(pad, landscape ? pad / 2 : pad, pad, landscape ? pad / 2 : pad);
+        root.setPadding(pad, landscape ? pad / 2 : pad, pad, 0);
+        if (scroll != null) {
+            scroll.setPadding(0, 0, 0, bottomSystemInset + (landscape ? pad / 2 : pad));
+        }
         summary.setVisibility(landscape && !hasUploadStatus ? View.GONE : View.VISIBLE);
 
         controlsHost.removeAllViews();

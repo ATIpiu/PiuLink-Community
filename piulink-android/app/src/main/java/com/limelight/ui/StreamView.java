@@ -27,7 +27,13 @@ public class StreamView extends SurfaceView {
     private boolean textInputEnabled;
     private long inputGeneration;
 
+    private long servedGeneration = -1;
+
     public void invalidateInputSession() { inputGeneration++; }
+
+    public boolean needsInputRestart() {
+        return textInputEnabled && servedGeneration != inputGeneration;
+    }
 
     public void setDesiredAspectRatio(double aspectRatio) {
         this.desiredAspectRatio = aspectRatio;
@@ -121,6 +127,7 @@ public class StreamView extends SurfaceView {
         outAttrs.initialSelStart = 0;
         outAttrs.initialSelEnd = 0;
         final long generation = ++inputGeneration;
+        servedGeneration = generation;
         final Editable editable = new SpannableStringBuilder();
         Selection.setSelection(editable, 0);
         return new BaseInputConnection(this, true) {

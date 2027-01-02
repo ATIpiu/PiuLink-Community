@@ -1,0 +1,208 @@
+--- a/Limelight/Input/AbsoluteTouchHandler.m
++++ b/Limelight/Input/AbsoluteTouchHandler.m
+@@ -29,2 +29,5 @@
+     NSTimer* longPressTimer;
++    BOOL leftPressed, rightPressed;
++    BOOL scrolling;
++    CGFloat lastScrollY;
+     UITouch* lastTouchDown;
+@@ -42,4 +45,4 @@
+ - (void)onLongPressStart:(NSTimer*)timer {
+-    // Raise the left click and start a right click
+-    PLSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
++    if (leftPressed || !lastTouchDown) return;
++    rightPressed = YES;
+     PLSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_RIGHT);
+@@ -51,2 +54,7 @@
+         [self cancelStreamTouch];
++        if (event.allTouches.count == 2) {
++            scrolling = YES;
++            lastScrollY = 0;
++            for (UITouch *finger in event.allTouches) lastScrollY += [finger locationInView:view].y / 2.0;
++        }
+         return;
+@@ -64,4 +72,5 @@
+     
+-    // Press the left button down
+-    PLSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
++    // A second finger may still turn this into a scroll or keyboard gesture.
++    // Commit only on a completed tap or a confirmed drag.
++    scrolling = NO;
+     
+@@ -79,7 +88,17 @@
+ - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
+-    // Ignore touch move events with more than one finger
+-    if ([[event allTouches] count] > 1) {
+-        [self cancelStreamTouch];
++    if (scrolling && event.allTouches.count == 2) {
++        CGFloat y = 0;
++        for (UITouch *finger in event.allTouches) y += [finger locationInView:view].y / 2.0;
++        UIView *ancestor = view.superview;
++        while (ancestor && ![ancestor isKindOfClass:UIScrollView.class]) ancestor = ancestor.superview;
++        UIScrollView *viewport = (UIScrollView *)ancestor;
++        if (!viewport || (viewport.zoomScale <= viewport.minimumZoomScale + 0.001 &&
++                          viewport.pinchGestureRecognizer.state != UIGestureRecognizerStateChanged)) {
++            short delta = (short)MAX(-32767, MIN(32767, (y - lastScrollY) * 10.0));
++            if (delta) PLSendHighResScrollEvent(delta);
++        }
++        lastScrollY = y;
+         return;
+     }
++    if (!lastTouchDown || event.allTouches.count != 1) return;
+     
+@@ -90,2 +109,6 @@
+              pow((touchLocation.y / view.bounds.size.height) - (lastTouchDownLocation.y / view.bounds.size.height), 2)) > LONG_PRESS_ACTIVATION_DELTA) {
++        if (!leftPressed && !rightPressed) {
++            PLSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
++            leftPressed = YES;
++        }
+         // Moved too far since touch down. Cancel the long press timer.
+@@ -105,8 +128,11 @@
+ 
+-        // Left button up on finger up
+-        PLSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+-
+-        // Raise right button too in case we triggered a long press gesture
+-        PLSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_RIGHT);
+-        
++        scrolling = NO;
++        if (!lastTouchDown) return;
++        if (rightPressed) {
++            PLSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_RIGHT);
++        } else {
++            if (!leftPressed) PLSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
++            PLSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
++        }
++        leftPressed = rightPressed = NO;
+         // Remember this last touch for touch-down deadzoning
+@@ -121,7 +147,6 @@
+     longPressTimer = nil;
+-    if (lastTouchDown != nil) {
+-        PLSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+-        PLSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_RIGHT);
+-        lastTouchDown = nil;
+-    }
++    if (leftPressed) PLSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
++    if (rightPressed) PLSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_RIGHT);
++    leftPressed = rightPressed = scrolling = NO;
++    lastTouchDown = nil;
+ }
+--- a/Limelight/Input/StreamView.m
++++ b/Limelight/Input/StreamView.m
+@@ -42,2 +42,4 @@
+     BOOL singleTapCandidate;
++    BOOL threeFingerPending, threeFingerMoved;
++    CGPoint threeFingerStart, threeFingerLast;
+ #endif
+@@ -604,2 +606,19 @@
+             singleTapCandidate = NO;
++        }
++        if (event.allTouches.count == 3 && ![self plShouldUseNativeMultiTouch]) {
++            [touchHandler touchesCancelled:unconsumedTouches withEvent:event];
++            threeFingerPending = YES;
++            threeFingerMoved = NO;
++            threeFingerStart = CGPointZero;
++            for (UITouch *t in event.allTouches) {
++                CGPoint p = [t locationInView:self];
++                threeFingerStart.x += p.x / 3;
++                threeFingerStart.y += p.y / 3;
++            }
++            threeFingerLast = threeFingerStart;
++            return;
++        }
++        if (threeFingerPending) {
++            threeFingerMoved = YES;
++            return;
+         }
+@@ -882,2 +901,19 @@
+ #if !TARGET_OS_TV
++        if (threeFingerPending) {
++            if (event.allTouches.count == 3) {
++                CGPoint center = CGPointZero;
++                for (UITouch *t in event.allTouches) {
++                    CGPoint p = [t locationInView:self];
++                    center.x += p.x / 3;
++                    center.y += p.y / 3;
++                }
++                if (hypot(center.x - threeFingerStart.x, center.y - threeFingerStart.y) > 8)
++                    threeFingerMoved = YES;
++                if (threeFingerMoved && streamTouchpadZoom > 1) {
++                    [self zoomStreamVideoBy:1 around:threeFingerLast to:center];
++                    threeFingerLast = center;
++                }
++            }
++            return;
++        }
+         if (singleTapCandidate && unconsumedTouches.count == 1) {
+@@ -958,3 +994,3 @@
+     }
+-    singleTapCandidate = NO;
++    singleTapCandidate = threeFingerPending = NO;
+ #endif
+@@ -1001,2 +1037,9 @@
+ #if !TARGET_OS_TV
++        if (threeFingerPending) {
++            if (event.allTouches.count == touches.count) {
++                threeFingerPending = NO;
++                if (!threeFingerMoved) [self toggleStreamKeyboard];
++            }
++            return;
++        }
+         BOOL fireSingleTap = singleTapCandidate && [[event allTouches] count] == 1 && unconsumedTouches.count == 1 && !keyInputField.isFirstResponder;
+@@ -1020,3 +1063,3 @@
+ #if !TARGET_OS_TV
+-    singleTapCandidate = NO;
++    singleTapCandidate = threeFingerPending = NO;
+     if (unconsumedTouches.count > 0) {
+--- a/Limelight/Input/KeyboardInputField.m
++++ b/Limelight/Input/KeyboardInputField.m
+@@ -10,3 +10,48 @@
+ 
+-@implementation KeyboardInputField
++@implementation KeyboardInputField {
++    NSMutableSet<UIPress *> *_streamPresses;
++}
++
++// Keep printable input and marked text on the IME path. Route physical
++// navigation keys and shortcuts through the same mapped path as StreamView.
++- (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
++    NSMutableSet *local = presses.mutableCopy;
++    if (@available(iOS 13.4, tvOS 13.4, *)) {
++        if (!_streamPresses) _streamPresses = [NSMutableSet set];
++        for (UIPress *press in presses) {
++            UIKey *key = press.key;
++            if (!key || !self.superview || self.markedTextRange) continue;
++            UIKeyboardHIDUsage code = key.keyCode;
++            BOOL nav = code == UIKeyboardHIDUsageKeyboardTab ||
++                (code >= UIKeyboardHIDUsageKeyboardRightArrow && code <= UIKeyboardHIDUsageKeyboardUpArrow);
++            BOOL modifier = code >= UIKeyboardHIDUsageKeyboardLeftControl && code <= UIKeyboardHIDUsageKeyboardRightGUI;
++            if (nav || modifier || (key.modifierFlags & (UIKeyModifierCommand | UIKeyModifierControl))) {
++                [_streamPresses addObject:press];
++                [local removeObject:press];
++                [self.superview pressesBegan:[NSSet setWithObject:press] withEvent:event];
++            }
++        }
++    }
++    if (local.count) [super pressesBegan:local withEvent:event];
++}
++
++- (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
++    NSMutableSet *local = presses.mutableCopy;
++    for (UIPress *press in presses) if ([_streamPresses containsObject:press]) {
++        [self.superview pressesEnded:[NSSet setWithObject:press] withEvent:event];
++        [_streamPresses removeObject:press];
++        [local removeObject:press];
++    }
++    if (local.count) [super pressesEnded:local withEvent:event];
++}
++
++- (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
++    NSMutableSet *local = presses.mutableCopy;
++    for (UIPress *press in presses) if ([_streamPresses containsObject:press]) {
++        [self.superview pressesCancelled:[NSSet setWithObject:press] withEvent:event];
++        [_streamPresses removeObject:press];
++        [local removeObject:press];
++    }
++    if (local.count) [super pressesCancelled:local withEvent:event];
++}
+ 

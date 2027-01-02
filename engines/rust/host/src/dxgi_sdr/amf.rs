@@ -472,6 +472,7 @@ impl Encoder {
     pub fn open(texture: &ID3D11Texture2D, settings: &Settings) -> Result<Self> {
         let mut desc = Default::default();
         unsafe { texture.GetDesc(&mut desc) };
+        validate_reconfigure_dimensions(settings.codec, settings.width, settings.height)?;
         let amf_format = match desc.Format {
             DXGI_FORMAT_NV12 => AMF_SURFACE_NV12,
             DXGI_FORMAT_P010 => AMF_SURFACE_P010,
@@ -780,7 +781,7 @@ impl Encoder {
                         warn_prop("Av1MaxNumRefFrames", AmfVariant::int64(i64::from(settings.refs)));
                     }
                     warn_prop("Av1InputFullRangeColor", AmfVariant::bool(full_range));
-                    warn_prop("Av1NominalRange", AmfVariant::bool(full_range));
+                    warn_prop("Av1OutputFullRangeColor", AmfVariant::bool(full_range));
                     warn_prop("Av1InputColorProfile", AmfVariant::int64(color_profile));
                     warn_prop("Av1OutputColorProfile", AmfVariant::int64(color_profile));
                     warn_prop("Av1OutputColorTransferChar", AmfVariant::int64(i64::from(settings.color.transfer)));

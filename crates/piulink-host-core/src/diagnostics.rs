@@ -658,6 +658,18 @@ unsafe fn decode_wide_cstr(ptr: *const u16) -> String {
 
 #[cfg(windows)]
 fn enumerate_windows_ipv4_addrs() -> Vec<std::net::Ipv4Addr> {
+    windows_adapter_ipv4_addrs(false)
+}
+
+#[cfg(windows)]
+fn is_tailscale_adapter(name: &str, description: &str) -> bool {
+    description.eq_ignore_ascii_case("Tailscale Tunnel")
+        || (name.eq_ignore_ascii_case("Tailscale")
+            && description.eq_ignore_ascii_case("Tailscale"))
+}
+
+#[cfg(windows)]
+fn windows_adapter_ipv4_addrs(tailscale_only: bool) -> Vec<std::net::Ipv4Addr> {
     use std::ffi::c_void;
     use std::net::Ipv4Addr;
 
@@ -793,14 +805,18 @@ fn enumerate_windows_ipv4_addrs() -> Vec<std::net::Ipv4Addr> {
         let entry = unsafe { &*adapter };
         if entry.oper_status == IF_OPER_STATUS_UP
             && entry.if_type != IF_TYPE_SOFTWARE_LOOPBACK
-            && entry.if_type != IF_TYPE_TUNNEL
+            && (tailscale_only || entry.if_type != IF_TYPE_TUNNEL)
         {
             let name = unsafe { decode_wide_cstr(entry.friendly_name) };
             let desc = unsafe { decode_wide_cstr(entry.description) };
-            if !name.is_empty()
-                && is_physical_windows_adapter_name(&name)
-                && !is_virtual_windows_adapter_description(&desc)
-            {
+            let matches = if tailscale_only {
+                is_tailscale_adapter(&name, &desc)
+            } else {
+                !name.is_empty()
+                    && is_physical_windows_adapter_name(&name)
+                    && !is_virtual_windows_adapter_description(&desc)
+            };
+            if matches {
                 let mut has_gateway = false;
                 let mut gw = entry.first_gateway_address;
                 while !gw.is_null() {
@@ -833,7 +849,11 @@ fn enumerate_windows_ipv4_addrs() -> Vec<std::net::Ipv4Addr> {
                         let sin = unsafe { std::ptr::read_unaligned(u.address.lp_sockaddr) };
                         if sin.sin_family == AF_INET {
                             let ip = Ipv4Addr::from(sin.sin_addr.to_ne_bytes());
-                            if is_local_hint_ipv4(ip) {
+                            if tailscale_only {
+                                if matches!(ip.octets(), [100, 64..=127, _, _]) {
+                                    primary_v4.push((metric, ip));
+                                }
+                            } else if is_local_hint_ipv4(ip) {
                                 if has_gateway && is_rfc1918_ipv4(ip) {
                                     primary_v4.push((metric, ip));
                                 } else {
@@ -1113,8 +1133,54 @@ fn resolve_tailscale_executable() -> Option<PathBuf> {
     }
 }
 
+#[cfg(windows)]
+fn tailscale_service_health(
+    state: crate::service_control::ServiceRunState,
+    tunnel_ip: Option<std::net::Ipv4Addr>,
+) -> (ComponentHealth, Option<String>) {
+    use crate::service_control::ServiceRunState;
+    let (health, summary, ip) = match (state, tunnel_ip) {
+        (ServiceRunState::Running, Some(ip)) =>
+            (ComponentState::Ready, "Tailscale tunnel active", Some(ip.to_string())),
+        (ServiceRunState::Running, None) =>
+            (ComponentState::NeedsAttention, "Tailscale service running, tunnel address unavailable", None),
+        (ServiceRunState::Stopped, _) =>
+            (ComponentState::Stopped, "Tailscale service stopped", None),
+        (ServiceRunState::NotInstalled, _) =>
+            (ComponentState::Missing, "Tailscale service and CLI not found", None),
+        _ => (ComponentState::Unknown, "Unable to verify Tailscale service status", None),
+    };
+    (ComponentHealth::new("Tailscale", health, summary, ip.clone()), ip)
+}
+
 pub(crate) fn probe_tailscale() -> (ComponentHealth, Option<String>) {
-    let Some(exe) = resolve_tailscale_executable() else {
+    probe_tailscale_with_cli(resolve_tailscale_executable())
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a running Tailscale service with a live IPv4 adapter"]
+fn live_tailscale_without_cli() {
+    let (health, address) = probe_tailscale_with_cli(None);
+    assert_eq!(health.state, ComponentState::Ready);
+    assert!(address.is_some());
+    assert!(address == probe_tailscale().1);
+}
+
+fn probe_tailscale_with_cli(exe: Option<PathBuf>) -> (ComponentHealth, Option<String>) {
+    let Some(exe) = exe else {
+        // Detect custom installs without executing an arbitrary PATH entry.
+        #[cfg(windows)]
+        {
+            let status = crate::service_control::query_service_status("Tailscale");
+            let ip = if status.state == crate::service_control::ServiceRunState::Running {
+                windows_adapter_ipv4_addrs(true).into_iter().next()
+            } else {
+                None
+            };
+            return tailscale_service_health(status.state, ip);
+        }
+        #[cfg(not(windows))]
         return (
             ComponentHealth::new(
                 "Tailscale",
@@ -1578,6 +1644,26 @@ mod tests {
                 vec!["Block Rule".to_string()]
             )
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn nonstandard_tailscale_install_requires_running_service_and_active_tunnel_for_ready() {
+        use crate::service_control::ServiceRunState;
+        assert!(super::is_tailscale_adapter("renamed", "Tailscale Tunnel"));
+        assert!(!super::is_tailscale_adapter("Tailscale", "Other VPN"));
+        let ip = Some(std::net::Ipv4Addr::new(100, 65, 1, 2));
+        for (state, address, expected) in [
+            (ServiceRunState::Running, ip, super::ComponentState::Ready),
+            (ServiceRunState::Running, None, super::ComponentState::NeedsAttention),
+            (ServiceRunState::Stopped, ip, super::ComponentState::Stopped),
+            (ServiceRunState::NotInstalled, ip, super::ComponentState::Missing),
+            (ServiceRunState::AccessDenied, ip, super::ComponentState::Unknown),
+        ] {
+            let (health, hint) = super::tailscale_service_health(state, address);
+            assert_eq!(health.state, expected);
+            assert_eq!(hint.is_some(), expected == super::ComponentState::Ready);
+        }
     }
 
     #[test]

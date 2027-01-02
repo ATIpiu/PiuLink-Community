@@ -78,7 +78,7 @@ impl Snapshot {
             );
             let source_mode = read_mode(
                 &modes,
-                unsafe { path.sourceInfo.Anonymous.modeInfoIdx },
+                ccd::mode_index(if flags & QDC_VIRTUAL_MODE_AWARE != 0 { path.flags } else { 0 }, unsafe { path.sourceInfo.Anonymous.modeInfoIdx }),
                 DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
                 source,
             )?
@@ -86,7 +86,7 @@ impl Snapshot {
             let mode = unsafe { source_mode.Anonymous.sourceMode };
             let signal = read_mode(
                 &modes,
-                unsafe { path.targetInfo.Anonymous.modeInfoIdx },
+                ccd::mode_index(if flags & QDC_VIRTUAL_MODE_AWARE != 0 { path.flags } else { 0 }, unsafe { path.targetInfo.Anonymous.modeInfoIdx }),
                 DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
                 target,
             )?
@@ -138,6 +138,12 @@ impl Snapshot {
             .iter()
             .filter(|path| path.geometry.position == [0, 0])
             .map(|path| path.device.clone())
+    }
+
+    pub(super) fn contains_interface(&self, monitor_path: &str) -> bool {
+        self.paths
+            .iter()
+            .any(|path| path.interface.eq_ignore_ascii_case(monitor_path))
     }
 
     pub(super) fn same_layout(&self, other: &Self) -> bool {
@@ -275,7 +281,7 @@ impl Snapshot {
                     adapterId: adapter(saved.source),
                     id: saved.source[2],
                     Anonymous: DISPLAYCONFIG_PATH_SOURCE_INFO_0 {
-                        modeInfoIdx: source,
+                        modeInfoIdx: ccd::mode_word(saved.flags, source, u32::MAX),
                     },
                     statusFlags: 0,
                 },
@@ -283,7 +289,7 @@ impl Snapshot {
                     adapterId: adapter(saved.target),
                     id: saved.target[2],
                     Anonymous: DISPLAYCONFIG_PATH_TARGET_INFO_0 {
-                        modeInfoIdx: target,
+                        modeInfoIdx: ccd::mode_word(saved.flags, target, u32::MAX),
                     },
                     outputTechnology: saved.orientation[0],
                     rotation: saved.orientation[1],

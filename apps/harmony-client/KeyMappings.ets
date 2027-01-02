@@ -174,13 +174,14 @@ export class KeyboardMappingSession {
   translate(source: number, down: boolean, modifiers: number): MappedKeyboardEvent {
     if (this.destinations.size === 0) return new MappedKeyboardEvent(source, modifiers, true);
     const previous = this.held.get(source);
-    if (down === (previous !== undefined)) return new MappedKeyboardEvent(source, modifiers, false);
+    if (!down && previous === undefined) return new MappedKeyboardEvent(source, modifiers, false);
     const target = previous ?? this.destinations.get(source) ?? source;
     const owners = this.owners.get(target) ?? 0;
-    if (down) {
+    const repeat = down && previous !== undefined;
+    if (down && !repeat) {
       this.held.set(source, target);
       this.owners.set(target, owners + 1);
-    } else {
+    } else if (!down) {
       this.held.delete(source);
       if (owners <= 1) {
         this.owners.delete(target);
@@ -194,6 +195,8 @@ export class KeyboardMappingSession {
       physical |= modifierFor(from);
       remote |= modifierFor(to);
     });
-    return new MappedKeyboardEvent(target, (modifiers & ~physical) | remote, down ? owners === 0 : owners === 1);
+    // The native bridge derives the extended-key flag from the destination.
+    const flags = source === target ? modifiers : (modifiers & ~0x10);
+    return new MappedKeyboardEvent(target, (flags & ~physical) | remote, repeat || (down ? owners === 0 : owners === 1));
   }
 }

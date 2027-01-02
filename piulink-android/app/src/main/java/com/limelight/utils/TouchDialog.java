@@ -44,6 +44,7 @@ public final class TouchDialog extends AlertDialog.Builder {
         if (!UiHelper.isTouchscreenClient(context)) {
             AlertDialog tvDialog = super.create();
             FluidMotion.attachDialog(tvDialog);
+            installFocusButtonStyling(tvDialog);
             return tvDialog;
         }
         ImageButton close = closeButton(context);
@@ -80,6 +81,7 @@ public final class TouchDialog extends AlertDialog.Builder {
     public static void fitOnShow(AlertDialog dialog) {
         if (FluidMotion.deferLegacyDialogDecor(dialog, () -> fitOnShow(dialog))) return;
         FluidMotion.attachDialog(dialog);
+        installFocusButtonStyling(dialog);
         Window window = dialog.getWindow();
         if (window == null) return;
         // Vendor AlertControllers can replace the window size when installing their panel.
@@ -170,6 +172,34 @@ public final class TouchDialog extends AlertDialog.Builder {
         row.addView(custom, new LinearLayout.LayoutParams(0, -2, 1));
         row.addView(close, dp(context, 42), dp(context, 42));
         return row;
+    }
+
+    private static void installFocusButtonStyling(AlertDialog dialog) {
+        if (FluidMotion.deferLegacyDialogDecor(dialog, () -> installFocusButtonStyling(dialog))) return;
+        Window window = dialog.getWindow();
+        if (window == null) return;
+        window.getDecorView().post(() -> {
+            if (!dialog.isShowing()) return;
+            Context ctx = dialog.getContext();
+            int padH = dp(ctx, 14);
+            int padV = dp(ctx, 8);
+            for (int which : new int[] {
+                    AlertDialog.BUTTON_POSITIVE,
+                    AlertDialog.BUTTON_NEGATIVE,
+                    AlertDialog.BUTTON_NEUTRAL
+            }) {
+                android.widget.Button btn = dialog.getButton(which);
+                if (btn != null) {
+                    btn.setBackgroundResource(R.drawable.bg_dialog_choice);
+                    btn.setPadding(padH, padV, padH, padV);
+                    btn.setAllCaps(false);
+                    btn.setTextColor(ContextCompat.getColor(ctx,
+                            which == AlertDialog.BUTTON_POSITIVE
+                                    ? R.color.piulink_blue
+                                    : R.color.piulink_text_primary));
+                }
+            }
+        });
     }
 
     static int dp(Context context, int value) {

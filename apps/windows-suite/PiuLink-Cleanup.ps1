@@ -16,11 +16,39 @@ $serviceFiles = @{
 }
 $keys = @('HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')
 
+function Resolve-ServiceExecutablePath([string]$PathName) {
+    if ([string]::IsNullOrWhiteSpace($PathName)) { return '' }
+    $expanded = [Environment]::ExpandEnvironmentVariables($PathName.Trim())
+    $exe = if ($expanded.StartsWith('"')) {
+        if ($expanded -match '^"([^"]+)"') { $Matches[1].Trim() } else { $expanded.Trim('"').Trim() }
+    } elseif ($expanded -match '(?i)^(.+?\.exe)(?:\s|$)') {
+        $Matches[1].Trim()
+    } else {
+        ($expanded -split '\s+', 2)[0].Trim()
+    }
+    if ([string]::IsNullOrWhiteSpace($exe)) { return '' }
+    try { [IO.Path]::GetFullPath($exe) } catch { $exe }
+}
+
+function Test-ExpectedServicePath([string]$ActualExePath, [string[]]$ExpectedPaths) {
+    if ([string]::IsNullOrWhiteSpace($ActualExePath)) { return $false }
+    foreach ($candidate in $ExpectedPaths) {
+        $normCandidate = try { [IO.Path]::GetFullPath($candidate) } catch { $candidate }
+        if ([string]::Equals($ActualExePath, $normCandidate, [StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Get-OwnedService([string]$Name) {
     foreach ($key in $serviceFiles.Keys) {
         if ($Name -and $key -ne $Name) { continue }
         $service = Get-CimInstance Win32_Service -Filter "Name='$key'"
-        if ($service -and $service.PathName.Trim().Trim('"') -in $serviceFiles[$key]) { $service }
+        if ($service) {
+            $exePath = Resolve-ServiceExecutablePath $service.PathName
+            if (Test-ExpectedServicePath $exePath $serviceFiles[$key]) { $service }
+        }
     }
 }
 function Assert-HostServiceOwnership {

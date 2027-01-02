@@ -90,6 +90,7 @@ public class StreamSettings extends ThemedActivity {
     private String activeFilterName;
     private int horizontalInsetLeft;
     private int horizontalInsetRight;
+    private int bottomSystemInset;
 
     // HACK for Android 9
     static DisplayCutout displayCutoutP;
@@ -162,29 +163,42 @@ public class StreamSettings extends ThemedActivity {
         root.setOnApplyWindowInsetsListener((view, windowInsets) -> {
             int safeLeft = 0;
             int safeRight = 0;
+            int safeBottom = 0;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 android.graphics.Insets sysAndCutout = windowInsets.getInsets(
-                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                        WindowInsets.Type.systemBars()
+                                | WindowInsets.Type.navigationBars()
+                                | WindowInsets.Type.displayCutout());
                 safeLeft = sysAndCutout.left;
                 safeRight = sysAndCutout.right;
+                safeBottom = sysAndCutout.bottom;
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 safeLeft = windowInsets.getSystemWindowInsetLeft();
                 safeRight = windowInsets.getSystemWindowInsetRight();
+                safeBottom = windowInsets.getSystemWindowInsetBottom();
                 DisplayCutout cutout = windowInsets.getDisplayCutout();
                 if (cutout != null) {
                     safeLeft = Math.max(safeLeft, cutout.getSafeInsetLeft());
                     safeRight = Math.max(safeRight, cutout.getSafeInsetRight());
+                    safeBottom = Math.max(safeBottom, cutout.getSafeInsetBottom());
                 }
             } else {
                 safeLeft = windowInsets.getSystemWindowInsetLeft();
                 safeRight = windowInsets.getSystemWindowInsetRight();
+                safeBottom = windowInsets.getSystemWindowInsetBottom();
             }
             int contentPadLeft = contentFrame.getPaddingLeft();
             int contentPadRight = contentFrame.getPaddingRight();
+            int contentPadBottom = contentFrame.getPaddingBottom();
             int extraLeft = Math.max(0, safeLeft - contentPadLeft);
             int extraRight = Math.max(0, safeRight - contentPadRight);
+            int extraBottom = Math.max(0, safeBottom - contentPadBottom);
             if (view.getPaddingLeft() != extraLeft || view.getPaddingRight() != extraRight) {
                 view.setPadding(extraLeft, view.getPaddingTop(), extraRight, view.getPaddingBottom());
+            }
+            if (bottomSystemInset != extraBottom) {
+                bottomSystemInset = extraBottom;
+                applyBottomWindowInsets();
             }
             if (horizontalInsetLeft != safeLeft || horizontalInsetRight != safeRight) {
                 horizontalInsetLeft = safeLeft;
@@ -194,6 +208,26 @@ public class StreamSettings extends ThemedActivity {
             return windowInsets;
         });
         root.requestApplyInsets();
+    }
+
+    private void applyBottomWindowInsets() {
+        if (sectionScroller instanceof ViewGroup) {
+            ViewGroup scrollerGroup = (ViewGroup) sectionScroller;
+            scrollerGroup.setClipToPadding(false);
+            scrollerGroup.setPadding(
+                    scrollerGroup.getPaddingLeft(),
+                    scrollerGroup.getPaddingTop(),
+                    scrollerGroup.getPaddingRight(),
+                    bottomSystemInset + dp(12));
+        }
+        if (settingsList != null) {
+            settingsList.setClipToPadding(false);
+            settingsList.setPadding(
+                    settingsList.getPaddingLeft(),
+                    settingsList.getPaddingTop(),
+                    settingsList.getPaddingRight(),
+                    bottomSystemInset + dp(16));
+        }
     }
 
     private void applyResponsiveChromeAndWidth() {
@@ -405,6 +439,7 @@ public class StreamSettings extends ThemedActivity {
             settingsList.setDivider(null);
             settingsList.setItemsCanFocus(true);
         }
+        applyBottomWindowInsets();
         settingsList.setOnKeyListener((view, keyCode, event) -> {
             if (keyCode == KeyEvent.KEYCODE_DPAD_UP &&
                     event.getAction() == KeyEvent.ACTION_DOWN && isListAtTop(settingsList)) {
@@ -467,6 +502,7 @@ public class StreamSettings extends ThemedActivity {
         }
         horizontalInsetLeft = 0;
         horizontalInsetRight = 0;
+        bottomSystemInset = 0;
         bindSettingsLayout();
         UiHelper.notifyNewRootView(this);
         reloadSettings();
@@ -622,7 +658,11 @@ public class StreamSettings extends ThemedActivity {
                 outIndex++;
             }
 
-            if (value != null && value.equalsIgnoreCase(pref.getValue())) {
+            // Never silently clobber an explicit resolution or frame-rate value that the user
+            // already selected and persisted in StreamSettings / MobileSettingsOverview.
+            if (value != null && value.equalsIgnoreCase(pref.getValue())
+                    && !PreferenceConfiguration.FPS_PREF_STRING.equals(preferenceKey)
+                    && !PreferenceConfiguration.RESOLUTION_PREF_STRING.equals(preferenceKey)) {
                 onMatched.run();
             }
 
@@ -1250,9 +1290,10 @@ public class StreamSettings extends ThemedActivity {
             Preference selectedGroup = findPreference(selectedSection);
             if (selectedGroup instanceof PreferenceCategory) {
                 PreferenceCategory group = (PreferenceCategory) selectedGroup;
-                if ("category_basic_settings".equals(selectedSection)) {
-                    // Display target, resolution, and frame rate now have one authoritative
-                    // per-PC entry in the in-stream Display settings panel.
+                if ("category_basic_settings".equals(selectedSection)
+                        && UiHelper.isTouchscreenClient(getActivity())) {
+                    // Non-touch clients have no mobile overview. Keep their
+                    // resolution, frame rate and automatic display controls here.
                     Preference smartDisplay = findPreference("checkbox_smart_display");
                     Preference resolution = findPreference(PreferenceConfiguration.RESOLUTION_PREF_STRING);
                     Preference frameRate = findPreference(PreferenceConfiguration.FPS_PREF_STRING);
@@ -1289,8 +1330,19 @@ public class StreamSettings extends ThemedActivity {
             for (int i = 0; i < group.getPreferenceCount(); i++) {
                 Preference item = group.getPreference(i);
                 if (item instanceof ListPreference) {
-                    CharSequence description = item.getSummary();
-                    item.setSummary("%s" + (description == null ? "" : "\n" + description.toString().replace("%", "%%")));
+                    ListPreference listPref = (ListPreference) item;
+                    CharSequence description = listPref.getSummary();
+                    CharSequence currentEntry = listPref.getEntry();
+                    String descStr = description == null ? "" : description.toString().trim();
+                    String entryStr = currentEntry == null ? "" : currentEntry.toString().trim();
+                    if (descStr.isEmpty() || "%s".equals(descStr) || descStr.equals(entryStr)) {
+                        listPref.setSummary("%s");
+                    } else if (!entryStr.isEmpty() && descStr.startsWith(entryStr + "\n")) {
+                        String rest = descStr.substring(entryStr.length() + 1).trim();
+                        listPref.setSummary(rest.isEmpty() ? "%s" : ("%s\n" + rest.replace("%", "%%")));
+                    } else {
+                        listPref.setSummary("%s\n" + descStr.replace("%", "%%"));
+                    }
                 } else if (item instanceof android.preference.PreferenceGroup) {
                     showCurrentValues((android.preference.PreferenceGroup) item);
                 }

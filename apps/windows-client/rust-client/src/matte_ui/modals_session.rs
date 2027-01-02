@@ -576,6 +576,7 @@ pub(super) fn render_ssh_modal(mut state: Signal<MatteUiState>) -> Element {
     let connecting = s.ssh_connecting;
     let status = s.ssh_status.clone();
     let trust = s.ssh_pending_trust.clone();
+    let forget = s.ssh_pending_forget.clone();
     let lines = s.ssh_lines.join("\n");
     let cmd_val = s.ssh_cmd.clone();
     drop(s);
@@ -614,6 +615,54 @@ pub(super) fn render_ssh_modal(mut state: Signal<MatteUiState>) -> Element {
                 div { class: "p-banner",
                     Icon { kind: IconKind::Terminal, size: 16 }
                     span { "{status}" }
+                }
+            }
+            if !connected && !connecting && trust.is_none() {
+                if let Some((profile, old)) = forget {
+                    div { class: "p-banner",
+                        span { "移除 {old.endpoint()} 的已保存指纹 {old.fingerprint()}？请先向主机管理员核实变更。" }
+                        button {
+                            r#type: "button", class: "p-btn p-secondary",
+                            onclick: move |_| {
+                                state.write().ssh_pending_forget = None;
+                                let result = ssh_store().and_then(|store| {
+                                    if store.host_pin(&profile)?.as_ref() == Some(&old) {
+                                        store.forget_host_key(&profile)?;
+                                        Ok(true)
+                                    } else {
+                                        Ok(false)
+                                    }
+                                });
+                                match result {
+                                    Ok(true) => announce(state, "旧指纹已移除。请重新连接并核对新指纹。"),
+                                    Ok(false) => announce(state, "指纹已变化，请重新核对。"),
+                                    Err(err) => announce(state, err.to_string()),
+                                }
+                            },
+                            "确认移除"
+                        }
+                        button { r#type: "button", class: "p-btn p-ghost",
+                            onclick: move |_| { state.write().ssh_pending_forget = None; }, "取消" }
+                    }
+                } else {
+                    button {
+                        r#type: "button", class: "p-btn p-ghost",
+                        onclick: move |_| {
+                            let (host, port, user) = {
+                                let st = state.read();
+                                (st.ssh_host.clone(), st.ssh_port.trim().parse::<u16>().unwrap_or(0), st.ssh_user.clone())
+                            };
+                            let result = SshProfile::new(&host, port, &user).and_then(|profile| {
+                                Ok(ssh_store()?.host_pin(&profile)?.map(|old| (profile, old)))
+                            });
+                            match result {
+                                Ok(Some(pair)) => { state.write().ssh_pending_forget = Some(pair); }
+                                Ok(None) => announce(state, "该地址没有保存的 SSH 主机指纹。"),
+                                Err(err) => announce(state, err.to_string()),
+                            }
+                        },
+                        "重置主机指纹"
+                    }
                 }
             }
             if let Some((prof, pin)) = trust {

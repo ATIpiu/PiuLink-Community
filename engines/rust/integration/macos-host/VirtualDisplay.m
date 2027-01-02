@@ -188,6 +188,24 @@ static size_t display_refresh_rates(unsigned initial_fps, BOOL multi, unsigned r
 
 static Geometry g_catalog_geometries[kModeCapacity];
 static size_t g_catalog_count = 0;
+static size_t g_builtin_count = 0;
+
+// Keep the original display presets and use the rest as an LRU for logical sizes.
+// The current 2x backing mode lives only in the settings sent to WindowServer.
+static void remember_logical_geometry(Geometry target) {
+    size_t pos = 0;
+    while (pos < g_catalog_count && !same_geometry(g_catalog_geometries[pos], target)) ++pos;
+    if (pos < g_builtin_count || g_builtin_count >= kModeCapacity) return;
+    if (pos == kModeCapacity) pos = g_builtin_count;
+    if (pos < g_catalog_count) {
+        for (size_t i = pos + 1; i < g_catalog_count; ++i) {
+            g_catalog_geometries[i - 1] = g_catalog_geometries[i];
+        }
+        --g_catalog_count;
+    }
+    g_catalog_geometries[g_catalog_count++] = target;
+}
+
 static unsigned g_catalog_rates[5];
 static size_t g_catalog_rate_count = 0;
 static BOOL g_catalog_multi = NO;
@@ -255,6 +273,7 @@ static id<PreviewDisplay> create_display(PreviewClasses classes, const Geometry 
     // Remember the registered mode catalog so subsequent in-place resizes keep
     // all existing modes while placing the new target mode first.
     g_catalog_count = count < kModeCapacity ? count : kModeCapacity;
+    g_builtin_count = g_catalog_count;
     for (size_t i = 0; i < g_catalog_count; ++i) {
         g_catalog_geometries[i] = geometries[i];
     }
@@ -597,7 +616,7 @@ bool piulink_virtual_display_update_mode(
                 [modes addObject:logical_mode];
             }
         }
-        Geometry backing_target = {.width = backing_w, .height = backing_h};
+        Geometry logical_target = {.width = width, .height = height};
         Geometry fallback_geometries[kModeCapacity];
         const Geometry *catalog = g_catalog_geometries;
         size_t catalog_count = g_catalog_count;
@@ -605,7 +624,7 @@ bool piulink_virtual_display_update_mode(
         const unsigned *rates = g_catalog_rates;
         size_t rate_count = g_catalog_rate_count;
         if (catalog_count == 0) {
-            catalog_count = display_modes(backing_target, YES, fallback_geometries);
+            catalog_count = display_modes(logical_target, YES, fallback_geometries);
             catalog = fallback_geometries;
             rate_count = display_refresh_rates((unsigned)llround(refresh_rate), YES, fallback_rates);
             rates = fallback_rates;
@@ -632,18 +651,7 @@ bool piulink_virtual_display_update_mode(
         if (![display applySettings:settings]) {
             return false;
         }
-        // Keep the newly requested backing geometry and refresh rate in the
-        // preserved catalog if space permits.
-        BOOL known = NO;
-        for (size_t i = 0; i < g_catalog_count; ++i) {
-            if (same_geometry(g_catalog_geometries[i], backing_target)) {
-                known = YES;
-                break;
-            }
-        }
-        if (!known && g_catalog_count < kModeCapacity) {
-            g_catalog_geometries[g_catalog_count++] = backing_target;
-        }
+        remember_logical_geometry(logical_target);
         unsigned rounded_fps = (unsigned)llround(refresh_rate);
         BOOL rate_known = NO;
         for (size_t r = 0; r < g_catalog_rate_count; ++r) {

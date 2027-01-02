@@ -146,6 +146,10 @@ impl Tunnel {
         self.address
     }
 
+    pub(super) fn stop(&self) {
+        self.session.stop();
+    }
+
     pub(super) fn is_live(&self) -> bool {
         self.session.alive()
     }

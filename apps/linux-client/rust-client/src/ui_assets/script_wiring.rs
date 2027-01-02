@@ -2,6 +2,82 @@ pub(super) fn render_script_wiring() -> String {
     format!(
         r#"
     // Modals & buttons wiring
+    const btnDiscoverLan = document.getElementById('btn-discover-lan');
+    const lanDiscoverPanel = document.getElementById('lan-discover-panel');
+    const lanDiscoverList = document.getElementById('lan-discover-list');
+    const btnCloseDiscover = document.getElementById('btn-close-discover');
+    if (btnCloseDiscover && lanDiscoverPanel) {{
+      btnCloseDiscover.addEventListener('click', () => {{
+        lanDiscoverPanel.style.display = 'none';
+      }});
+    }}
+    if (btnDiscoverLan && lanDiscoverPanel && lanDiscoverList) {{
+      btnDiscoverLan.addEventListener('click', async () => {{
+        if (btnDiscoverLan.disabled) return;
+        const isZh = CURRENT_LANG.startsWith('zh');
+        const origText = btnDiscoverLan.textContent;
+        btnDiscoverLan.disabled = true;
+        btnDiscoverLan.textContent = isZh ? '正在扫描…' : 'Scanning…';
+        lanDiscoverPanel.style.display = 'block';
+        lanDiscoverList.textContent = isZh
+          ? '正在扫描局域网 PiuLink 主机 (mDNS + ARP + /24)…'
+          : 'Scanning local network for PiuLink hosts…';
+        try {{
+          const res = await api('hosts/discover', {{ timeoutMs: 1600 }});
+          const found = (res && res.hosts) || [];
+          lanDiscoverList.innerHTML = '';
+          if (!found.length) {{
+            lanDiscoverList.innerHTML = `<div class="pl-muted" style="padding:8px 2px;">${{
+              isZh
+                ? '未发现局域网在线被控端（请确认对方已开启被控服务并与本机处于同一局域网，或直接使用 9 位远控码跨网连接）。'
+                : 'No online LAN hosts discovered on this subnet.'
+            }}</div>`;
+          }} else {{
+            found.forEach(item => {{
+              const row = document.createElement('div');
+              row.className = 'pl-row-between pl-list-row';
+              const sub = `${{item.address}}:${{item.httpPort || 48989}}${{item.macAddress ? ' · ' + item.macAddress : ''}}`;
+              row.innerHTML = `
+                <div>
+                  <strong>${{escapeHtml(item.name)}}</strong>
+                  <div class="pl-muted" style="font-size:12px;">${{escapeHtml(sub)}}</div>
+                </div>
+                <button class="p-btn p-primary pl-mini-btn" type="button">${{
+                  item.alreadySaved
+                    ? (isZh ? '更新并连接' : 'Connect')
+                    : (isZh ? '添加并连接' : 'Add & Connect')
+                }}</button>
+              `;
+              row.querySelector('button').addEventListener('click', async () => {{
+                try {{
+                  const saved = await api('hosts/save', {{
+                    uuid: item.uuid,
+                    name: item.name,
+                    address: item.address,
+                    port: Number(item.httpPort) || 48989,
+                    mac: item.macAddress || null
+                  }});
+                  await refreshHosts();
+                  if (saved && saved.pairState === 'paired') {{
+                    await openHostDetail(saved.uuid);
+                  }} else if (saved && saved.uuid) {{
+                    await runAuthorizeHost(saved.uuid);
+                  }}
+                }} catch (e) {{ toast(e.message, true); }}
+              }});
+              lanDiscoverList.appendChild(row);
+            }});
+            toast(isZh ? `已发现 ${{found.length}} 台局域网设备` : `Discovered ${{found.length}} LAN host(s)`);
+          }}
+        }} catch (e) {{
+          lanDiscoverList.textContent = e.message || String(e);
+          toast(e.message || String(e), true);
+        }} finally {{
+          btnDiscoverLan.disabled = false;
+          btnDiscoverLan.textContent = origText;
+        }}
+      }});
+    }}
     document.getElementById('btn-open-add-host').addEventListener('click', () => {{
       document.getElementById('modal-add-host').style.display = 'flex';
     }});
@@ -516,7 +592,7 @@ pub(super) fn render_script_wiring() -> String {
         const raw = localStorage.getItem(LINUX_REMOTE_HIST_KEY);
         if (!raw) return [];
         const parsed = JSON.parse(raw);
-        return Array.isArray(parsed) ? parsed.filter(i => i && typeof i.target === 'string' && i.target.trim()).slice(0, 20) : [];
+        return Array.isArray(parsed) ? parsed.filter(i => i && typeof i.target === 'string' && i.target.trim() && !i.target.includes('/join#')).slice(0, 20) : [];
       }} catch (_) {{ return []; }}
     }}
     function saveLinuxRemoteHistory(list) {{
@@ -546,7 +622,7 @@ pub(super) fn render_script_wiring() -> String {
     }}
     function recordLinuxRemoteHistory(raw, label) {{
       const trimmed = String(raw || '').trim();
-      if (!trimmed) return;
+      if (!trimmed || trimmed.includes("/join#")) return;
       const digits = trimmed.replace(/[\s-]+/g, '');
       const isCode = /^[1-9]\d{{8}}$/.test(digits);
       const target = isCode ? digits : trimmed;
@@ -593,7 +669,7 @@ pub(super) fn render_script_wiring() -> String {
             const sub = (item.label && item.label !== display && !String(item.label).endsWith(display))
               ? (rel ? item.label + ' · ' + rel : item.label)
               : rel;
-            pickBtn.innerHTML = '<div class="v6-hero-history-main"><span class="v6-hero-history-code">' + esc(display) + '</span><span class="v6-hero-history-badge">' + esc(linuxHistoryBadge(item.kind)) + '</span></div>' + (sub ? '<span class="v6-hero-history-sub">' + esc(sub) + '</span>' : '');
+            pickBtn.innerHTML = '<div class="v6-hero-history-main"><span class="v6-hero-history-code">' + escapeHtml(display) + '</span><span class="v6-hero-history-badge">' + escapeHtml(linuxHistoryBadge(item.kind)) + '</span></div>' + (sub ? '<span class="v6-hero-history-sub">' + escapeHtml(sub) + '</span>' : '');
             pickBtn.addEventListener('click', () => {{
               if (heroCodeInp) heroCodeInp.value = display;
               closeHeroHistoryDrop();
@@ -658,8 +734,8 @@ pub(super) fn render_script_wiring() -> String {
             row.className = 'pl-display-pill';
             const left = document.createElement('div');
             left.style.cssText = 'min-width:0;flex:1;';
-            left.innerHTML = '<div style="font-weight:620;font-family:Consolas,monospace;">' + esc(display) + ' <span class="pl-badge" style="margin-left:6px;">' + esc(linuxHistoryBadge(item.kind)) + '</span></div>' +
-              '<div class="pl-muted" style="font-size:12px;">' + esc((item.label || display) + (rel ? (' · ' + rel) : '')) + '</div>';
+            left.innerHTML = '<div style="font-weight:620;font-family:Consolas,monospace;">' + escapeHtml(display) + ' <span class="pl-badge" style="margin-left:6px;">' + escapeHtml(linuxHistoryBadge(item.kind)) + '</span></div>' +
+              '<div class="pl-muted" style="font-size:12px;">' + escapeHtml((item.label || display) + (rel ? (' · ' + rel) : '')) + '</div>';
             const acts = document.createElement('div');
             acts.className = 'pl-actions';
             const goBtn = document.createElement('button');
@@ -727,7 +803,7 @@ pub(super) fn render_script_wiring() -> String {
       }});
     }}
     async function connectByHeroRemoteCode() {{
-      if (!heroCodeInp || !heroConnectBtn) return;
+      if (!heroCodeInp || !heroConnectBtn || heroConnectBtn.disabled) return;
       const code = heroCodeInp.value.trim();
       const pw = heroPwdInp ? heroPwdInp.value.trim() : '';
       if (!code) {{
@@ -743,6 +819,13 @@ pub(super) fn render_script_wiring() -> String {
         const hostRec = (added && added.host) || added;
         const uuid = hostRec && (hostRec.uuid || (added && added.uuid) || hostRec.id);
         if (!uuid) throw new Error('未能解析目标主机 UUID');
+        const digitsOnly = code.replace(/[\s-]+/g, '');
+        const isRemoteCodeOrInvite = /^[1-9]\d{{8}}$/.test(digitsOnly) || code.includes('/join#');
+        if (isRemoteCodeOrInvite && added && added.routeMode === 'p2p') {{
+          heroConnectBtn.textContent = '正在建立 P2P 隧道…';
+          await api('hosts/p2p-open', {{ uuid }});
+        }}
+        heroConnectBtn.textContent = '正在验证授权…';
         const heroRemEl = document.getElementById('hero-remember-password');
         const rememberPassword = !!(heroRemEl && heroRemEl.checked);
         if (pw) {{
@@ -750,7 +833,6 @@ pub(super) fn render_script_wiring() -> String {
             uuid,
             password: pw,
             rememberPassword,
-            invitation: code,
             requestApproval: false
           }});
           if (authRes && !authRes.readyForAppList && authRes.status !== 'Authorized' && authRes.status !== 'AlreadyAuthorized') {{
@@ -759,7 +841,6 @@ pub(super) fn render_script_wiring() -> String {
         }} else if (!hostRec || hostRec.pairState !== 'paired') {{
           const authRes = await api('hosts/authorize', {{
             uuid,
-            invitation: code,
             requestApproval: true
           }});
           if (authRes && !authRes.readyForAppList && authRes.status !== 'Authorized' && authRes.status !== 'AlreadyAuthorized') {{
@@ -1193,6 +1274,7 @@ pub(super) fn render_script_wiring() -> String {
       ['pref-privacy-screen', 'privacyScreen'],
       ['pref-lock-on-disconnect', 'lockOnDisconnect'],
       ['pref-capture-system-keys', 'captureSystemKeys'],
+      ['pref-sync-clipboard', 'syncClipboard'],
     ].forEach(([elId, key]) => {{
       const el = document.getElementById(elId);
       if (el) {{
@@ -1321,10 +1403,31 @@ pub(super) fn render_script_wiring() -> String {
       await closeHostOnboarding(true);
       toast('已完成新手引导');
     }});
+    const modalCancelButtons = {{
+      'modal-add-host': 'btn-cancel-add-host',
+      'modal-invite': 'btn-cancel-invite',
+      'modal-authorize': 'btn-cancel-auth',
+      'modal-history': 'btn-close-history-modal'
+    }};
+    for (const [id, button] of Object.entries(modalCancelButtons)) {{
+      const modal = document.getElementById(id);
+      modal?.addEventListener('click', e => {{
+        if (e.target === modal) document.getElementById(button)?.click();
+      }});
+    }}
     document.addEventListener('keydown', e => {{
-      const modal = document.getElementById('modal-host-onboarding');
-      if (e.key === 'Escape' && modal && modal.style.display === 'flex') {{
-        closeHostOnboarding(true);
+      if (e.isComposing || e.defaultPrevented) return;
+      const visible = Array.from(document.querySelectorAll('.pl-modal'))
+        .filter(m => m.style.display === 'flex').pop();
+      if (!visible) return;
+      if (e.key === 'Escape') {{
+        e.preventDefault();
+        if (visible.id === 'modal-host-onboarding') closeHostOnboarding(true);
+        else document.getElementById(modalCancelButtons[visible.id])?.click();
+      }} else if (e.key === 'Enter' && !e.repeat && visible.id === 'modal-authorize'
+          && e.target?.id === 'auth-password-input') {{
+        e.preventDefault();
+        document.getElementById('btn-submit-auth-password')?.click();
       }}
     }});
 
@@ -1633,7 +1736,7 @@ pub(super) fn render_script_wiring() -> String {
               `<div class="p-notice-body">当前版本 v${{cur}}，建议前往下载页更新以获取最新修复。</div>` +
             `</div>` +
             `<div class="p-notice-actions">` +
-              `<a class="p-btn p-primary p-notice-btn" href="${{url}}" target="_blank" rel="noopener">立即更新</a>` +
+              `<button class="p-btn p-primary p-notice-btn" type="button" data-download-update>下载并校验</button><a class="p-btn p-secondary p-notice-btn" href="${{url}}" target="_blank" rel="noopener">版本说明</a>` +
               `<button class="p-btn p-secondary p-notice-btn" type="button" data-skip-ver="${{v}}">跳过此版本</button>` +
             `</div>` +
           `</div>`
@@ -1677,6 +1780,26 @@ pub(super) fn render_script_wiring() -> String {
             toast('关闭公告失败: ' + (e && e.message ? e.message : String(e)), true);
           }}
         }});
+      }});
+      const download = stack.querySelector('[data-download-update]');
+      download?.addEventListener('click', async () => {{
+        const release = state.update;
+        if (!release) return;
+        download.disabled = true;
+        const zh = CURRENT_LANG.startsWith('zh');
+        download.textContent = zh ? '下载并校验中…' : 'Downloading and verifying…';
+        try {{
+          const result = await api('notices/download-update', {{
+            version: release.version, sha256: release.sha256
+          }});
+          const info = stack.querySelector('.p-update-banner .p-notice-body');
+          if (info) info.textContent = (zh ? '已校验并保存到 ' : 'Verified and saved to ') + result.path;
+          download.textContent = zh ? '已下载' : 'Downloaded';
+        }} catch (e) {{
+          download.disabled = false;
+          download.textContent = zh ? '重试' : 'Retry';
+          toast(e.message, true);
+        }}
       }});
       stack.querySelectorAll('[data-skip-ver]').forEach((btn) => {{
         btn.addEventListener('click', async () => {{

@@ -8,6 +8,7 @@ pub mod cli;
 pub mod clipboard;
 pub mod companion;
 pub mod device_access;
+pub mod discovery;
 pub mod files;
 pub mod gamestream;
 pub mod gtk_webview;
@@ -107,6 +108,119 @@ impl ClientPaths {
     pub fn ssh_known_hosts_file(&self) -> PathBuf {
         self.data_dir.join("ssh_known_hosts")
     }
+
+    pub fn host_invites_file(&self) -> PathBuf {
+        self.data_dir.join("host-invites.json")
+    }
+}
+
+pub fn load_host_invites(paths: &ClientPaths) -> invite::HostInviteStore {
+    invite::HostInviteStore::load(&paths.host_invites_file())
+}
+
+static HOST_INVITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn save_host_invite_url(paths: &ClientPaths, host_uuid: &str, invite_url: &str) -> Result<()> {
+    fs::create_dir_all(&paths.data_dir)?;
+    let _guard = HOST_INVITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = load_host_invites(paths);
+    store.put(host_uuid, invite_url);
+    store.save(&paths.host_invites_file())
+}
+
+pub fn remove_host_invite_url(paths: &ClientPaths, host_uuid: &str) {
+    let file = paths.host_invites_file();
+    if !file.exists() {
+        return;
+    }
+    let _guard = HOST_INVITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = load_host_invites(paths);
+    if store.remove(host_uuid) {
+        let _ = store.save(&file);
+    }
+}
+
+/// Resolves a saved host record by exact UUID, address (`host[:port]` or `[ipv6]:port`), or name.
+/// When `prefer_paired` is `true` and multiple records share the same IP/address, prefers records
+/// that are `PairState::Paired` with a valid pinned TLS certificate over unpaired duplicate entries.
+pub fn find_host_record<'a>(
+    reg: &'a ComputerRegistry,
+    query: &str,
+    prefer_paired: bool,
+) -> Option<&'a ComputerRecord> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(exact) = reg.get_by_uuid(trimmed) {
+        return Some(exact);
+    }
+
+    let (bare_host, opt_port) = companion::parse_host_and_optional_port(trimmed)
+        .unwrap_or_else(|_| (trimmed.to_string(), None));
+
+    let rank = |rec: &ComputerRecord, idx: usize| -> (u8, bool, u64, std::cmp::Reverse<usize>) {
+        let pair_tier = if prefer_paired {
+            let has_pin = require_pinned_host_fp(rec).is_ok();
+            match (rec.pair_state, has_pin) {
+                (PairState::Paired, true) => 3,
+                (_, true) => 2,
+                (PairState::Paired, false) => 1,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let port_match = opt_port.is_some_and(|p| {
+            rec.http_port == p || rec.https_port == p || rec.companion_port == Some(p)
+        });
+        (pair_tier, port_match, rec.last_seen_epoch_ms, std::cmp::Reverse(idx))
+    };
+
+    let by_addr = reg
+        .list()
+        .iter()
+        .enumerate()
+        .filter(|(_, rec)| rec.matches_address(trimmed) || rec.matches_address(&bare_host))
+        .max_by_key(|(idx, rec)| rank(rec, *idx))
+        .map(|(_, rec)| rec);
+    if by_addr.is_some() {
+        return by_addr;
+    }
+
+    reg.list()
+        .iter()
+        .enumerate()
+        .filter(|(_, rec)| rec.name.trim().eq_ignore_ascii_case(trimmed))
+        .max_by_key(|(idx, rec)| rank(rec, *idx))
+        .map(|(_, rec)| rec)
+}
+
+/// Rewrites an RTSP session URL (e.g. `rtsp://10.88.77.66:49010/stream`) to route through a P2P
+/// tunnel's local loopback forwarder address and mapped local TCP port.
+pub fn rewrite_rtsp_url_for_tunnel(
+    rtsp_url: &str,
+    tunnel_host: &str,
+    map_tcp_port: impl Fn(u16) -> u16,
+) -> String {
+    let trimmed = rtsp_url.trim();
+    let Some(after_scheme) = trimmed.strip_prefix("rtsp://") else {
+        let mapped = map_tcp_port(49010);
+        return format!("rtsp://{}", companion::format_host_port(tunnel_host, mapped));
+    };
+    let (authority, path_suffix) = match after_scheme.find(['/', '?']) {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, ""),
+    };
+    let orig_port = companion::parse_host_and_optional_port(authority)
+        .ok()
+        .and_then(|(_, p)| p)
+        .unwrap_or(48010);
+    let mapped_port = map_tcp_port(orig_port);
+    format!(
+        "rtsp://{}{path_suffix}",
+        companion::format_host_port(tunnel_host, mapped_port)
+    )
 }
 
 /// Extracts the locally persisted SHA-256 certificate fingerprint pin for a paired host.
@@ -288,6 +402,8 @@ pub struct UiPrefs {
     pub lock_on_disconnect: bool,
     #[serde(default = "default_true")]
     pub capture_system_keys: bool,
+    #[serde(default)]
+    pub sync_clipboard: bool,
     #[serde(default = "default_cursor_scale_percent")]
     pub cursor_scale_percent: u16,
     #[serde(default)]
@@ -308,6 +424,7 @@ impl Default for UiPrefs {
             privacy_screen: false,
             lock_on_disconnect: false,
             capture_system_keys: true,
+            sync_clipboard: false,
             cursor_scale_percent: default_cursor_scale_percent(),
             key_map_preset: KeyMapPreset::None,
             key_mappings: Vec::new(),
@@ -494,6 +611,27 @@ pub fn save_host_record(
     port: Option<u16>,
     mac: Option<String>,
 ) -> Result<ComputerRecord> {
+    let address = address.trim();
+    let (host, inline_port) = if address.is_empty()
+        || (address.starts_with("https://") && !address.contains(['#', '?', '@']))
+    {
+        // Legacy registry entries can contain a rendezvous service URL.
+        (address.to_owned(), None)
+    } else {
+        companion::parse_host_and_optional_port(address)?
+    };
+    merge_host_record(paths, uuid, name, &host, port.or(inline_port), mac, true)
+}
+
+fn merge_host_record(
+    paths: &ClientPaths,
+    uuid: &str,
+    name: &str,
+    address: &str,
+    port: Option<u16>,
+    mac: Option<String>,
+    manual: bool,
+) -> Result<ComputerRecord> {
     let mut reg = load_registry(paths)?;
     let uuid_trimmed = uuid.trim();
     let addr_trimmed = address.trim();
@@ -501,7 +639,7 @@ pub fn save_host_record(
         if addr_trimmed.is_empty() {
             return None;
         }
-        reg.get_by_address(addr_trimmed).cloned().filter(|prev| {
+        find_host_record(&reg, addr_trimmed, true).cloned().filter(|prev| {
             let prev_uuid = prev.uuid.trim();
             prev_uuid.is_empty()
                 || uuid_trimmed.is_empty()
@@ -526,6 +664,9 @@ pub fn save_host_record(
                 prev.local_address = Some(addr_trimmed.to_string());
             } else if !prev.matches_address(addr_trimmed) {
                 prev.remote_address = Some(addr_trimmed.to_string());
+            }
+            if manual && prev.preferred_address() != Some(addr_trimmed) {
+                prev.manual_address = Some(addr_trimmed.to_string());
             }
         }
         if let Some(p) = port {
@@ -603,7 +744,7 @@ pub struct AuthorizeConnectResult {
     pub action: HostPrimaryAction,
     #[serde(default)]
     pub status: String,
-    #[serde(default)]
+    #[serde(skip)]
     pub launch_permit: Option<String>,
 }
 
@@ -638,15 +779,41 @@ pub fn authorize_and_connect_host_with_options(
     request_approval: bool,
     timeout: Duration,
 ) -> Result<AuthorizeConnectResult> {
+    authorize_and_connect_host_at_endpoint(
+        paths,
+        uuid,
+        None,
+        companion_port,
+        None,
+        password,
+        invitation,
+        request_approval,
+        timeout,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn authorize_and_connect_host_at_endpoint(
+    paths: &ClientPaths,
+    uuid: &str,
+    connect_host_override: Option<&str>,
+    companion_port: u16,
+    expected_invite_host_key: Option<&str>,
+    password: Option<&str>,
+    invitation: Option<&str>,
+    request_approval: bool,
+    timeout: Duration,
+) -> Result<AuthorizeConnectResult> {
     let mut reg = load_registry(paths)?;
-    let mut record = reg
-        .get_by_uuid(uuid)
+    let mut record = find_host_record(&reg, uuid, true)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' not found"))?;
-    let host = record
-        .preferred_address()
+    let host = connect_host_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .ok_or_else(|| anyhow::anyhow!("saved host '{uuid}' has no reachable address"))?;
+        .or_else(|| record.preferred_address().map(str::to_owned))
+        .ok_or_else(|| anyhow::anyhow!("saved host '{}' has no reachable address", record.uuid))?;
     if local_host::is_self_host_address(&host) {
         anyhow::bail!("不能连接本机作为远程主机。");
     }
@@ -667,6 +834,17 @@ pub fn authorize_and_connect_host_with_options(
         }
     } else {
         let probe = probe_companion_fingerprint(&host, companion_port, probe_timeout)?;
+        if let Some(expected_hk) = expected_invite_host_key
+            .map(str::trim)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            if !probe.fingerprint.eq_ignore_ascii_case(expected_hk) {
+                anyhow::bail!(
+                    "host Companion fingerprint mismatch against invite hostKey (expected {expected_hk}, got {})",
+                    probe.fingerprint
+                );
+            }
+        }
         (probe.fingerprint, false)
     };
     if is_existing_pin {
@@ -674,6 +852,14 @@ pub fn authorize_and_connect_host_with_options(
             "device-access using persisted TLS pin for host={host}:{companion_port}"
         ));
     }
+
+    let configured_servers = load_rendezvous_servers(paths);
+    let stored_invite = load_host_invites(paths).get_parsed(&record.uuid);
+    let effective_invitation = invite::resolve_invitation_proof_b64(
+        invitation,
+        stored_invite.as_ref(),
+        &configured_servers,
+    );
 
     let identity = gamestream::ClientIdentity::load_or_create(&paths.identity_dir())?;
     let device_key = device_access::DeviceKey::load_or_create(&paths.identity_dir())?;
@@ -685,7 +871,7 @@ pub fn authorize_and_connect_host_with_options(
         &identity,
         &device_key,
         password,
-        invitation,
+        effective_invitation.as_deref(),
         request_approval,
         timeout,
     )?;
@@ -978,6 +1164,17 @@ mod tests {
         assert_eq!(merged.pair_state, PairState::Paired);
         assert_eq!(merged.local_address.as_deref(), Some("192.168.1.20"));
         assert_eq!(merged.remote_address.as_deref(), Some("100.64.0.10"));
+        assert_eq!(merged.preferred_address(), Some("100.64.0.10"));
+        let discovered = merge_host_record(
+            &paths, host_id, "Host-11111111", "192.168.1.21", None, None, false,
+        ).unwrap();
+        assert_eq!(discovered.preferred_address(), Some("100.64.0.10"));
+        let updated = save_host_record(
+            &paths, host_id, "MyLinux", "[::1]:49089", None, None,
+        ).unwrap();
+        assert_eq!(updated.preferred_address(), Some("::1"));
+        assert_eq!((updated.http_port, updated.https_port), (49089, 49084));
+        assert_eq!(updated.pair_state, PairState::Paired);
         assert_eq!(load_registry(&paths).unwrap().len(), 1);
 
         let _ = fs::remove_dir_all(&paths.data_dir);
@@ -1074,6 +1271,46 @@ mod tests {
         let _ = fs::remove_file(paths.shortcuts_file());
         fs::create_dir_all(paths.shortcuts_file()).unwrap();
         assert!(load_custom_shortcuts(&paths).is_err());
+
+        let _ = fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn find_host_record_prefers_paired_pinned_record_over_unpaired_duplicate_address() {
+        let paths = test_paths("prefer-paired");
+        let id = gamestream::ClientIdentity::load_or_create(&paths.identity_dir()).unwrap();
+        let valid_pem = String::from_utf8(id.cert_pem).unwrap();
+
+        let mut unpaired = ComputerRecord::new("test-live", "Test Desktop", "192.168.50.25");
+        unpaired.http_port = 47989;
+        unpaired.pair_state = PairState::NotPaired;
+
+        let mut paired = ComputerRecord::new("test-48989", "Test Desktop", "192.168.50.25");
+        paired.http_port = 48989;
+        paired.pair_state = PairState::Paired;
+        paired.server_cert_pem = Some(valid_pem);
+
+        let mut reg = ComputerRegistry::new();
+        // Insert unpaired record BEFORE paired record (exact LIVE-CROSS-005 order)
+        reg.upsert(unpaired).unwrap();
+        reg.upsert(paired).unwrap();
+
+        let chosen = find_host_record(&reg, "192.168.50.25", true).unwrap();
+        assert_eq!(chosen.uuid, "test-48989");
+        assert!(require_pinned_host_fp(chosen).is_ok());
+
+        // Explicit UUID lookup still returns the exact requested record
+        assert_eq!(
+            find_host_record(&reg, "test-live", true).unwrap().uuid,
+            "test-live"
+        );
+
+        assert_eq!(
+            rewrite_rtsp_url_for_tunnel("rtsp://10.88.77.66:49010/session0", "127.42.18.99", |p| {
+                if p == 49010 { 54321 } else { p }
+            }),
+            "rtsp://127.42.18.99:54321/session0"
+        );
 
         let _ = fs::remove_dir_all(&paths.data_dir);
     }

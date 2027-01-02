@@ -1301,19 +1301,12 @@ export class ComputerManager {
     const flight = (async (): Promise<string | null> => {
       const existing = this.p2pTunnels.get(key);
       if (existing !== undefined && InviteService.isTunnelAlive(existing)) {
-        let peerAddr = '';
-        try {
-          peerAddr = MoonBridge.tunnelPeerAddress(existing) || '';
-        } catch (_e) {
-          peerAddr = '';
+        const listener = InviteService.tunnelListenAddress(existing);
+        if (listener) {
+          return listener;
         }
-        if (peerAddr && isLoopbackAddress(peerAddr)) {
-          return peerAddr;
-        }
-        if (computer.address && isLoopbackAddress(computer.address)) {
-          return computer.address;
-        }
-      } else if (existing !== undefined) {
+      }
+      if (existing !== undefined) {
         this.p2pTunnels.delete(key);
         InviteService.stopP2pTunnel(existing);
       }

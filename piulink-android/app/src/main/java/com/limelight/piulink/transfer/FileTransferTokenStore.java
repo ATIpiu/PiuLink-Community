@@ -34,6 +34,7 @@ final class FileTransferTokenStore {
 
     static boolean hasAnyToken(Context context) {
         if (context == null) return false;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M && SessionTransferTokens.INSTANCE.hasAny()) return true;
         return !context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE).getAll().isEmpty();
     }
 
@@ -42,11 +43,22 @@ final class FileTransferTokenStore {
             return false;
         }
         SharedPreferences prefs = context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        return saveToken(prefs, hostUuid, legacyHostAddress, token, Build.VERSION.SDK_INT < Build.VERSION_CODES.M);
+    }
+
+    static synchronized boolean saveToken(SharedPreferences prefs, String hostUuid, String legacyHostAddress,
+                                          String token, boolean sessionOnly) {
         SharedPreferences.Editor editor = prefs.edit()
                 .remove(legacyKey(hostUuid))
                 .remove(legacyKey(hostUuid.toLowerCase(Locale.ROOT)));
         if (legacyHostAddress != null && !legacyHostAddress.isEmpty()) {
             editor.remove(legacyHostAddress + ":token").remove(legacyHostAddress + ":port");
+        }
+        if (sessionOnly) {
+            // Only delete legacy plaintext for this authorized host. Never downgrade an encrypted entry.
+            if (!editor.commit()) return false;
+            SessionTransferTokens.INSTANCE.put(hostUuid, token);
+            return true;
         }
         try {
             String encrypted = encrypt(hostUuid, token);
@@ -63,9 +75,18 @@ final class FileTransferTokenStore {
             return null;
         }
         SharedPreferences prefs = context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        return loadToken(prefs, hostUuid, Build.VERSION.SDK_INT < Build.VERSION_CODES.M);
+    }
+
+    static synchronized String loadToken(SharedPreferences prefs, String hostUuid, boolean sessionOnly) {
+        if (sessionOnly) {
+            String cached = SessionTransferTokens.INSTANCE.get(hostUuid);
+            if (cached != null) return cached;
+        }
         String encKey = encryptedKey(hostUuid);
         String encoded = prefs.getString(encKey, null);
         if (encoded != null && !encoded.isEmpty()) {
+            if (sessionOnly) return null;
             try {
                 return decrypt(hostUuid, encoded);
             } catch (Exception error) {
@@ -79,6 +100,7 @@ final class FileTransferTokenStore {
             legacy = prefs.getString(legacyKey(hostUuid.toLowerCase(Locale.ROOT)), null);
         }
         if (legacy != null && !legacy.isEmpty()) {
+            if (sessionOnly) return saveToken(prefs, hostUuid, null, legacy, true) ? legacy : null;
             try {
                 String encrypted = encrypt(hostUuid, legacy);
                 boolean committed = prefs.edit()

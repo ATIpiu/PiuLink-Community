@@ -211,6 +211,17 @@ fn archive_faulted_journals_in_dirs(recovery_dir: Option<&Path>, legacy_dir: Opt
     archive_stage_journal_in_dirs(RestoreStage::Topology, recovery_dir, legacy_dir);
 }
 
+fn archive_superseded_waiting_journals() {
+    // Archive stale mode/topology journals when a new session supersedes a waiting_for_display retry,
+    // while leaving valid deferred `hdr.json` records intact so HdrLease::apply preserves and restores
+    // unplugged HDR monitors once they reconnect.
+    let recovery = crate::display_persistence::recovery_dir().ok();
+    let legacy = crate::display_persistence::legacy_recovery_dir().ok();
+    archive_stage_journal_in_dirs(RestoreStage::Mode, recovery.as_deref(), legacy.as_deref());
+    archive_stage_journal_in_dirs(RestoreStage::Topology, recovery.as_deref(), legacy.as_deref());
+}
+
+#[allow(dead_code)]
 fn archive_faulted_journals() {
     let recovery = crate::display_persistence::recovery_dir().ok();
     let legacy = crate::display_persistence::legacy_recovery_dir().ok();
@@ -501,7 +512,7 @@ impl DisplayModes {
             }
             if !self
                 .0
-                .supersede_waiting_retry_with(&target, archive_faulted_journals)
+                .supersede_waiting_retry_with(&target, archive_superseded_waiting_journals)
             {
                 let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.retry.is_some() {
@@ -857,12 +868,34 @@ impl Reversion {
         }
     }
 
+    #[cfg(test)]
     fn run_decoupled_with(
+        self: &Arc<Self>,
+        retry: PendingRetry,
+        start_worker: bool,
+        run_hdr: impl FnOnce(&mut Option<HdrLease>) -> StageOutcome,
+        run_mode: impl FnOnce(&mut Option<ModeLease>, &mut ModeRetry) -> StageOutcome,
+        run_topology: impl FnOnce(&mut Option<TopologyLease>) -> StageOutcome,
+        archive_stage: impl FnMut(RestoreStage),
+    ) {
+        self.run_decoupled_with_hold(
+            retry,
+            start_worker,
+            run_hdr,
+            run_mode,
+            |_, _| false,
+            run_topology,
+            archive_stage,
+        );
+    }
+
+    fn run_decoupled_with_hold(
         self: &Arc<Self>,
         mut retry: PendingRetry,
         start_worker: bool,
         run_hdr: impl FnOnce(&mut Option<HdrLease>) -> StageOutcome,
         run_mode: impl FnOnce(&mut Option<ModeLease>, &mut ModeRetry) -> StageOutcome,
+        hold_topology_for_hdr: impl FnOnce(&Option<HdrLease>, &Option<TopologyLease>) -> bool,
         run_topology: impl FnOnce(&mut Option<TopologyLease>) -> StageOutcome,
         mut archive_stage: impl FnMut(RestoreStage),
     ) {
@@ -888,17 +921,24 @@ impl Reversion {
             },
         );
 
-        // Topology recovery always runs independently of HDR / Mode failures.
-        let topo_outcome = run_topology(&mut retry.topology);
-        let (topo_retry, topo_waiting, topo_err) = evaluate_stage_outcome(
-            RestoreStage::Topology,
-            topo_outcome,
-            &mut retry.stage_attempts,
-            &mut |stage| {
-                retry.topology = None;
-                archive_stage(stage);
-            },
-        );
+        // Hold topology teardown while an active (non-waiting) HDR restore retry is still pending
+        // for a display that TopologyLease would detach; otherwise detaching a virtual or secondary
+        // display first leaves its Windows per-monitor HDR state stuck ON.
+        let (topo_retry, topo_waiting, topo_err) =
+            if hdr_retry && !hdr_waiting && hold_topology_for_hdr(&retry.hdr, &retry.topology) {
+                (true, false, None)
+            } else {
+                let topo_outcome = run_topology(&mut retry.topology);
+                evaluate_stage_outcome(
+                    RestoreStage::Topology,
+                    topo_outcome,
+                    &mut retry.stage_attempts,
+                    &mut |stage| {
+                        retry.topology = None;
+                        archive_stage(stage);
+                    },
+                )
+            };
 
         let any_active_error = (hdr_retry && !hdr_waiting)
             || (mode_retry_needed && !mode_waiting)
@@ -936,19 +976,27 @@ impl Reversion {
     }
 
     fn run_decoupled_recover(self: &Arc<Self>, retry: PendingRetry, start_worker: bool) {
-        self.run_decoupled_with(
+        self.run_decoupled_with_hold(
             retry,
             start_worker,
             |hdr| {
                 let res = if let Some(lease) = hdr.as_ref() {
-                    lease.restore()
+                    lease.restore_status()
                 } else {
-                    HdrLease::recover_pending()
+                    HdrLease::recover_pending_status()
                 };
                 match res {
-                    Ok(()) => {
+                    Ok(true) => {
                         *hdr = None;
                         StageOutcome::Done
+                    }
+                    Ok(false) => {
+                        // Release the exclusive hdr.lock while keeping unresolved entries in hdr.json
+                        // and polling in waiting_for_display until the monitor wakes/returns.
+                        *hdr = None;
+                        StageOutcome::Deferred(Some(anyhow::anyhow!(
+                            "waiting for a recorded HDR display to return"
+                        )))
                     }
                     Err(error) => StageOutcome::Failed(error),
                 }
@@ -957,6 +1005,19 @@ impl Reversion {
                 Ok(true) => StageOutcome::Done,
                 Ok(false) => StageOutcome::Deferred(None),
                 Err(error) => StageOutcome::Failed(error),
+            },
+            |hdr, topology| {
+                let paths = match hdr.as_ref() {
+                    Some(lease) => lease.unresolved_monitor_paths(),
+                    None => HdrLease::pending_monitor_paths(),
+                };
+                if paths.is_empty() {
+                    return false;
+                }
+                match topology.as_ref() {
+                    Some(topo) => topo.detaches_any_monitor(&paths),
+                    None => TopologyLease::pending_detaches_any_monitor(&paths),
+                }
             },
             |topology| {
                 let res = if let Some(lease) = topology.as_mut() {
@@ -979,10 +1040,18 @@ impl Reversion {
     fn attempt(pending: &mut PendingRetry) -> Result<bool> {
         let mut first_err: Option<anyhow::Error> = None;
         let mut deferred = false;
+        let mut unresolved_hdr_paths = Vec::new();
         if let Some(hdr) = pending.hdr.as_ref() {
-            match hdr.restore() {
-                Ok(()) => pending.hdr = None,
-                Err(error) => first_err = Some(error),
+            match hdr.restore_status() {
+                Ok(true) => pending.hdr = None,
+                Ok(false) => {
+                    pending.hdr = None;
+                    deferred = true;
+                }
+                Err(error) => {
+                    unresolved_hdr_paths = hdr.unresolved_monitor_paths();
+                    first_err = Some(error);
+                }
             }
         }
         if pending.mode.is_some() {
@@ -997,11 +1066,15 @@ impl Reversion {
             }
         }
         if let Some(topology) = pending.topology.as_mut() {
-            match topology.restore() {
-                Ok(()) => pending.topology = None,
-                Err(error) => {
-                    if first_err.is_none() {
-                        first_err = Some(error);
+            let hold_for_hdr = !unresolved_hdr_paths.is_empty()
+                && topology.detaches_any_monitor(&unresolved_hdr_paths);
+            if !hold_for_hdr {
+                match topology.restore() {
+                    Ok(()) => pending.topology = None,
+                    Err(error) => {
+                        if first_err.is_none() {
+                            first_err = Some(error);
+                        }
                     }
                 }
             }
@@ -1463,5 +1536,73 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn active_hdr_failure_holds_detaching_topology_until_hdr_restores_and_deferred_hdr_keeps_polling() {
+        let reversion = Arc::new(Reversion::default());
+        let mut topology_runs = 0usize;
+
+        // 1. Pass 1: HDR fails transiently while topology would detach the HDR display -> topology MUST be held!
+        reversion.run_decoupled_with_hold(
+            PendingRetry::from_applied(None),
+            false,
+            |_| StageOutcome::Failed(anyhow::anyhow!("transient SetHdrState failure")),
+            |_, _| StageOutcome::Done,
+            |_, _| true,
+            |_| {
+                topology_runs += 1;
+                StageOutcome::Done
+            },
+            |_| {},
+        );
+        assert_eq!(topology_runs, 0, "topology must not detach target display while HDR retry is active");
+        let retry = reversion
+            .state
+            .lock()
+            .unwrap()
+            .retry
+            .take()
+            .expect("active HDR retry must stay scheduled");
+        assert!(!retry.waiting_for_display);
+        assert_eq!(retry.stage_attempts.get(RestoreStage::Hdr), 1);
+        assert_eq!(retry.stage_attempts.get(RestoreStage::Topology), 0);
+
+        // 2. Pass 2: HDR succeeds -> topology runs immediately in the same pass and clears retry!
+        reversion.run_decoupled_with_hold(
+            retry,
+            false,
+            |_| StageOutcome::Done,
+            |_, _| StageOutcome::Done,
+            |_, _| true,
+            |_| {
+                topology_runs += 1;
+                StageOutcome::Done
+            },
+            |_| {},
+        );
+        assert_eq!(topology_runs, 1);
+        assert!(reversion.state.lock().unwrap().retry.is_none());
+
+        // 3. Deferred missing HDR monitor (Ok(false) -> StageOutcome::Deferred) keeps DisplayModes
+        //    polling in waiting_for_display without consuming MAX_RESTORE_ATTEMPTS.
+        reversion.run_decoupled_with_hold(
+            PendingRetry::from_applied(None),
+            false,
+            |_| StageOutcome::Deferred(Some(anyhow::anyhow!("waiting for a recorded HDR display to return"))),
+            |_, _| StageOutcome::Done,
+            |_, _| false,
+            |_| StageOutcome::Done,
+            |_| {},
+        );
+        let waiting_retry = reversion
+            .state
+            .lock()
+            .unwrap()
+            .retry
+            .take()
+            .expect("deferred missing HDR monitor must remain in waiting_for_display retry");
+        assert!(waiting_retry.waiting_for_display);
+        assert_eq!(waiting_retry.attempts, 0);
     }
 }

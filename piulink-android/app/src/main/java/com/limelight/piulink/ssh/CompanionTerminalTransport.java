@@ -83,7 +83,15 @@ public final class CompanionTerminalTransport implements TerminalTransport {
 
         try {
             JSONObject resp = PiuLinkRustBridge.invoke("companionTermConnect", params);
-            rustConnId = resp.getString("connId");
+            String id = resp.getString("connId");
+            synchronized (this) {
+                if (!cancelled.get()) {
+                    rustConnId = id;
+                    return;
+                }
+            }
+            closeRustConnection(id);
+            throw new IOException("Connection cancelled");
         } catch (IOException err) {
             String msg = err.getMessage();
             if (msg != null && msg.startsWith("HTTP_")) {
@@ -208,8 +216,16 @@ public final class CompanionTerminalTransport implements TerminalTransport {
     @Override
     public void cancel() {
         cancelled.set(true);
-        String id = rustConnId;
-        rustConnId = null;
+        String id;
+        synchronized (this) {
+            id = rustConnId;
+            rustConnId = null;
+        }
+        closeQuietly(outputPipe);
+        closeRustConnection(id);
+    }
+
+    private static void closeRustConnection(String id) {
         if (id != null) {
             try {
                 JSONObject p = new JSONObject();
@@ -217,7 +233,6 @@ public final class CompanionTerminalTransport implements TerminalTransport {
                 PiuLinkRustBridge.invoke("companionTermClose", p);
             } catch (Exception ignored) { }
         }
-        closeQuietly(outputPipe);
     }
 
     @Override

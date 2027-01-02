@@ -43,9 +43,28 @@ struct ActiveAccessSession {
     peer_cert_der: Vec<u8>,
 }
 
-fn sessions() -> &'static Mutex<HashMap<String, ActiveAccessSession>> {
-    static MAP: OnceLock<Mutex<HashMap<String, ActiveAccessSession>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct AccessSessions {
+    pending: HashMap<String, ActiveAccessSession>,
+    approving: HashMap<String, TcpStream>,
+}
+
+// Keep a handle for cancellation while the worker owns TLS and blocks on host approval.
+struct ApprovalGuard<'a>(&'a str);
+
+impl Drop for ApprovalGuard<'_> {
+    fn drop(&mut self) {
+        sessions()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .approving
+            .remove(self.0);
+    }
+}
+
+fn sessions() -> &'static Mutex<AccessSessions> {
+    static MAP: OnceLock<Mutex<AccessSessions>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(AccessSessions::default()))
 }
 
 fn next_session_id() -> String {
@@ -231,6 +250,7 @@ pub fn open_session(
     sessions()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .pending
         .insert(
             session_id.clone(),
             ActiveAccessSession { tls, peer_cert_der },
@@ -258,11 +278,18 @@ pub fn finish_session(
     ask_owner: bool,
     direct_address: bool,
 ) -> Result<DeviceAccessReply> {
-    let mut session = sessions()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(session_id)
-        .ok_or_else(|| anyhow::anyhow!("device access session not found or cancelled"))?;
+    let mut session = {
+        let mut registry = sessions().lock().unwrap_or_else(|e| e.into_inner());
+        let pending = registry
+            .pending
+            .remove(session_id)
+            .ok_or_else(|| anyhow::anyhow!("device access session not found or cancelled"))?;
+        registry
+            .approving
+            .insert(session_id.to_owned(), pending.tls.sock.try_clone()?);
+        pending
+    };
+    let _guard = ApprovalGuard(session_id);
 
     let mut proof = serde_json::json!({
         "key": device_pub_key_b64,
@@ -341,12 +368,16 @@ pub fn finish_session(
 }
 
 pub fn cancel_session(session_id: &str) {
-    if let Some(session) = sessions()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(session_id)
-    {
-        let _ = session.tls.sock.shutdown(std::net::Shutdown::Both);
+    let socket = {
+        let mut registry = sessions().lock().unwrap_or_else(|e| e.into_inner());
+        registry
+            .pending
+            .remove(session_id)
+            .map(|pending| pending.tls.sock)
+            .or_else(|| registry.approving.remove(session_id))
+    };
+    if let Some(socket) = socket {
+        let _ = socket.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -384,4 +415,27 @@ pub fn authorize(
         ask_owner,
         direct_address,
     )
+}
+
+#[test]
+fn cancel_unblocks_pending_approval_read() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let _server = listener.accept().unwrap();
+    let id = next_session_id();
+    let guard = ApprovalGuard(&id);
+    sessions()
+        .lock()
+        .unwrap()
+        .approving
+        .insert(id.clone(), client.try_clone().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let _ = tx.send(read_framed_json(&mut client).is_err());
+    });
+    cancel_session(&id);
+    assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+    reader.join().unwrap();
+    drop(guard);
+    assert!(!sessions().lock().unwrap().approving.contains_key(&id));
 }

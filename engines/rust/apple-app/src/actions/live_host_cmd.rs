@@ -36,7 +36,7 @@ impl AppleAppController {
                 .collect();
         }
         if let Some(status) = val.get("createStatus").and_then(Value::as_str) {
-            self.state.live_stream.can_create_virtual_display = status == "available";
+            self.state.live_stream.can_create_virtual_display = matches!(status, "available" | "ready");
         }
         if let Some(vd) = val.get("virtualDesktop").and_then(Value::as_object) {
             self.state.live_stream.virtual_desktop_resizable = vd
@@ -113,25 +113,28 @@ impl AppleAppController {
         #[cfg(target_os = "macos")]
         if let Some(rt) = self.mac_rt.as_ref() {
             let selected_dev = self.selected_device().cloned();
-            let action_payload = if self.state.live_stream.virtual_desktop_resizable {
-                let mut obj = json!({
-                    "action": "resize-stream",
-                    "width": w,
-                    "height": h,
-                    "fps": target_fps,
-                });
-                if let Some(ref key) = self.state.live_stream.virtual_desktop_key {
-                    obj["key"] = json!(key);
+            let live = &self.state.live_stream;
+            let key = live.virtual_desktop_key.clone().filter(|_| live.virtual_desktop_resizable)
+                .or_else(|| live.outputs.iter().find(|out| out.capture).map(|out| out.key.clone()));
+            let key = match key.filter(|v| !v.is_empty()) {
+                Some(k) => k,
+                None => {
+                    let list = match rt.call_session_display(selected_dev.as_ref(), live.session_id.as_deref(), json!({"action": "list"})) {
+                        Ok(value) => value,
+                        Err(err) => return DispatchResult::err(cmd, err),
+                    };
+                    let Some(key) = list["outputs"].as_array().and_then(|outputs| outputs.iter()
+                        .find(|output| output["capture"] == true))
+                        .and_then(|output| output["key"].as_str()).filter(|k| !k.is_empty()) else {
+                        return DispatchResult::err(cmd, "未找到正在采集的显示器，请刷新显示器列表。");
+                    };
+                    key.to_owned()
                 }
-                obj
-            } else {
-                json!({
-                    "action": "stream-mode",
-                    "width": w,
-                    "height": h,
-                    "fps": target_fps,
-                })
             };
+            let action_payload = json!({
+                "action": if live.virtual_desktop_resizable { "resize-stream" } else { "stream-mode" },
+                "key": key, "width": w, "height": h, "fps": target_fps,
+            });
             let call_res = rt.call_session_display(
                 selected_dev.as_ref(),
                 self.state.live_stream.session_id.as_deref(),
@@ -176,6 +179,19 @@ impl AppleAppController {
         )
     }
 
+    fn send_live_setting(&self, command: &str, value: i32) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if let Some(ref rt) = self.mac_rt {
+            return rt.send_live_ipc_command(json!({
+                "protocolVersion": 1,
+                "command": command,
+                "value": value,
+            }));
+        }
+        let _ = (command, value);
+        Ok(())
+    }
+
     pub(super) fn dispatch_live_or_host_cmd_inner(&mut self, cmd: &str, payload: &Value) -> DispatchResult {
         match cmd {
             "set-auto-bitrate" => {
@@ -217,15 +233,10 @@ impl AppleAppController {
                     .get("flag")
                     .and_then(Value::as_bool)
                     .unwrap_or(!self.state.live_stream.view_only);
-                self.state.live_stream.view_only = next;
-                #[cfg(target_os = "macos")]
-                if let Some(ref rt) = self.mac_rt {
-                    let _ = rt.send_live_ipc_command(json!({
-                        "protocolVersion": 1,
-                        "command": "toggleViewOnly",
-                        "value": if next { 1 } else { 0 },
-                    }));
+                if let Err(err) = self.send_live_setting("setViewOnly", i32::from(next)) {
+                    return DispatchResult::err(cmd, err);
                 }
+                self.state.live_stream.view_only = next;
                 DispatchResult::ok(
                     cmd,
                     if next { "已开启只看模式（锁定输入）。" } else { "已关闭只看模式（恢复控制）。" },
@@ -316,19 +327,11 @@ impl AppleAppController {
                 #[cfg(target_os = "macos")]
                 if let Some(ref rt) = self.mac_rt {
                     let selected_dev = self.selected_device().cloned();
-                    let resp = rt
-                        .call_session_display(
-                            selected_dev.as_ref(),
-                            self.state.live_stream.session_id.as_deref(),
-                            json!({ "action": "status" }),
-                        )
-                        .or_else(|_| {
-                            rt.call_session_display(
-                                selected_dev.as_ref(),
-                                self.state.live_stream.session_id.as_deref(),
-                                json!({ "action": "list" }),
-                            )
-                        });
+                    let resp = rt.call_session_display(
+                        selected_dev.as_ref(),
+                        self.state.live_stream.session_id.as_deref(),
+                        json!({ "action": "list" }),
+                    );
                     match resp {
                         Ok(val) => {
                             self.apply_companion_session_response(&val);
@@ -343,7 +346,12 @@ impl AppleAppController {
                 DispatchResult::ok(cmd, "已刷新会话显示器状态。")
             }
             "toggle-mute" => {
-                self.state.live_stream.muted = !self.state.live_stream.muted;
+                let next = payload.get("flag").and_then(Value::as_bool)
+                    .unwrap_or(!self.state.live_stream.muted);
+                if let Err(err) = self.send_live_setting("setMuted", i32::from(next)) {
+                    return DispatchResult::err(cmd, err);
+                }
+                self.state.live_stream.muted = next;
                 DispatchResult::ok(cmd, "已切换静音状态。")
             }
             "toggle-mic" => {
@@ -383,15 +391,29 @@ impl AppleAppController {
                 )
             }
             "toggle-cursor" => {
-                self.state.live_stream.local_cursor = !self.state.live_stream.local_cursor;
+                let next = payload.get("flag").and_then(Value::as_bool)
+                    .unwrap_or(!self.state.live_stream.local_cursor);
+                if let Err(err) = self.send_live_setting("setLocalCursor", i32::from(next)) {
+                    return DispatchResult::err(cmd, err);
+                }
+                self.state.live_stream.local_cursor = next;
                 DispatchResult::ok(cmd, "已切换本地鼠标显示。")
             }
             "toggle-hud" => {
-                let next = match self.state.live_stream.hud_mode.as_str() {
-                    "simple" => "detailed",
-                    "detailed" => "off",
-                    _ => if self.state.live_stream.hud { "detailed" } else { "simple" },
+                let (next, code) = match payload.get("value").and_then(Value::as_str) {
+                    Some("off") => ("off", 0),
+                    Some("simple") => ("simple", 1),
+                    Some("detailed") => ("detailed", 2),
+                    Some(_) => return DispatchResult::err(cmd, "无法识别的性能浮层模式。"),
+                    None => match self.state.live_stream.hud_mode.as_str() {
+                        "simple" => ("detailed", 2),
+                        "detailed" => ("off", 0),
+                        _ => ("simple", 1),
+                    },
                 };
+                if let Err(err) = self.send_live_setting("setHud", code) {
+                    return DispatchResult::err(cmd, err);
+                }
                 self.state.live_stream.hud_mode = next.to_string();
                 self.state.live_stream.hud = next != "off";
                 let msg = match next {
@@ -402,11 +424,21 @@ impl AppleAppController {
                 DispatchResult::ok(cmd, msg)
             }
             "toggle-compact" => {
-                self.state.live_stream.compact = !self.state.live_stream.compact;
+                let next = payload.get("flag").and_then(Value::as_bool)
+                    .unwrap_or(!self.state.live_stream.compact);
+                if let Err(err) = self.send_live_setting("setCompact", i32::from(next)) {
+                    return DispatchResult::err(cmd, err);
+                }
+                self.state.live_stream.compact = next;
                 DispatchResult::ok(cmd, "已切换小窗模式。")
             }
             "toggle-fullscreen" => {
-                self.state.live_stream.fullscreen = !self.state.live_stream.fullscreen;
+                let next = payload.get("flag").and_then(Value::as_bool)
+                    .unwrap_or(!self.state.live_stream.fullscreen);
+                if let Err(err) = self.send_live_setting("setFullscreen", i32::from(next)) {
+                    return DispatchResult::err(cmd, err);
+                }
+                self.state.live_stream.fullscreen = next;
                 DispatchResult::ok(cmd, "已切换全屏模式。")
             }
             "toggle-super-screen" => {
@@ -441,16 +473,13 @@ impl AppleAppController {
                 DispatchResult::ok(cmd, "已切换超级屏幕状态。")
             }
             "extend-virtual" => {
-                let w = payload.get("width").and_then(Value::as_u64).unwrap_or(1920) as u32;
-                let h = payload.get("height").and_then(Value::as_u64).unwrap_or(1080) as u32;
-                let fps = payload.get("fps").and_then(Value::as_u64).unwrap_or(60) as u32;
                 #[cfg(target_os = "macos")]
                 if let Some(ref rt) = self.mac_rt {
                     let selected_dev = self.selected_device().cloned();
                     match rt.call_session_display(
                         selected_dev.as_ref(),
                         self.state.live_stream.session_id.as_deref(),
-                        json!({ "action": "extend-virtual", "width": w, "height": h, "fps": fps }),
+                        json!({ "action": "extend-virtual" }),
                     ) {
                         Ok(val) => {
                             self.apply_companion_session_response(&val);
@@ -618,12 +647,11 @@ impl AppleAppController {
                         json!({
                             "action": "create",
                             "expectedCount": expected_count,
-                            "fps": fps,
                         }),
                     ) {
                         Ok(val) => {
                             self.apply_companion_session_response(&val);
-                            return DispatchResult::ok(cmd, format!("已在远程主机创建虚拟屏幕 ({fps}Hz)。"));
+                            return DispatchResult::ok(cmd, "已在远程主机创建虚拟屏幕。");
                         }
                         Err(err) => {
                             self.state.form_error = Some(err.clone());
@@ -845,9 +873,9 @@ impl AppleAppController {
                 DispatchResult::ok(cmd, "已切换会话守护。")
             }
             "toggle-openssh" => {
-                self.state.host_settings.open_ssh_running = !self.state.host_settings.open_ssh_running;
-                self.state.host_settings.open_ssh_enabled = self.state.host_settings.open_ssh_running;
-                DispatchResult::ok(cmd, "已切换 OpenSSH 设置。")
+                let mut res = DispatchResult::ok(cmd, "请在 macOS 共享设置中管理远程登录。");
+                res.external_url = Some("x-apple.systempreferences:com.apple.Sharing-Settings.extension".into());
+                res
             }
             "toggle-device" => {
                 let raw = payload
@@ -1254,6 +1282,13 @@ impl AppleAppController {
                 }
                 DispatchResult::ok(cmd, "已刷新主机状态与系统权限。")
             }
+            "poll-missing-permissions" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    rt.poll_missing_permissions(&mut self.state);
+                }
+                DispatchResult::ok(cmd, "已轮询待授权的系统权限。")
+            }
             "open-console" => {
                 let https_port = self.state.host_settings.port.saturating_sub(5);
                 let url = format!("https://127.0.0.1:{https_port}/");
@@ -1304,7 +1339,7 @@ impl AppleAppController {
                 self.state.last_external_url = Some(url.into());
                 let mut res = DispatchResult::ok(
                     cmd,
-                    "已打开「录屏与系统录音」设置与引导窗，请拖入/添加 PiuLink 并开启开关（授权后需重启应用生效）。",
+                    "已将 PiuLink 加入「录屏与系统录音」列表并打开系统设置，请直接开启 PiuLink 右侧开关（授权后点「退出并重新打开」立即生效）。",
                 );
                 res.external_url = Some(url.into());
                 res.permission_guide = Some("screen".into());
@@ -1315,18 +1350,20 @@ impl AppleAppController {
                 if let Some(ref mut rt) = self.mac_rt {
                     let allowed = rt.check_input_access(true, &mut self.state);
                     if allowed {
-                        let mut res = DispatchResult::ok(cmd, "辅助功能权限已授权。");
+                        let mut res = DispatchResult::ok(cmd, "远程键鼠控制权限已授权。");
                         res.permission_guide = Some("close".into());
-                        self.state.toast = Some("辅助功能权限已授权。".into());
+                        self.state.toast = Some("远程键鼠控制权限已授权。".into());
                         return res;
                     }
                 }
                 let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
                 self.state.last_external_url = Some(url.into());
-                let mut res = DispatchResult::ok(
-                    cmd,
-                    "已打开辅助功能 / 系统与 App 保护覆盖设置：添加 PiuLink 后请勾选「控制 Mac、App 和设置」再点允许（注意：macOS 26/27 的系统与 App 保护覆盖仅持久化保留正式 Developer ID 签名的 App，本地 ad-hoc 签名构建无法保存到该列表）。",
-                );
+                let msg = if self.state.host_settings.macos_protection_override_ui {
+                    "已打开「系统与 App 保护覆盖」：点左下角「＋」→「最近请求 → PiuLink」→ 点「覆盖系统保护」→ 逐项点完 5 个「好」后点「允许系统与 App 保护覆盖」。"
+                } else {
+                    "已将 PiuLink 加入「辅助功能」列表并打开系统设置，请直接开启 PiuLink 右侧开关并输入 Mac 密码。"
+                };
+                let mut res = DispatchResult::ok(cmd, msg);
                 res.external_url = Some(url.into());
                 res.permission_guide = Some("accessibility".into());
                 res

@@ -113,18 +113,18 @@ static const int PLMouseButtonRight  = 3;
         p.lookMode = PLCameraLookPadModeFreeLook;
         p.lookSensitivity = 1.1;
         p.buttons = @[
-            [self btn:@"疾跑" vk:0xA0 x:0.07 y:0.44 size:54],
-            [self btn:@"下蹲" vk:0xA2 x:0.07 y:0.29 size:50],
-            [self btn:@"背包" vk:0x09 x:0.17 y:0.15 size:48],
-            [self btn:@"Esc" vk:0x1B x:0.07 y:0.15 size:46],
-            [self btn:@"开火" vk:0x01 x:0.86 y:0.64 size:76],
-            [self btn:@"瞄准" vk:0x02 x:0.74 y:0.74 size:62],
-            [self btn:@"跳跃" vk:0x20 x:0.89 y:0.85 size:64],
-            [self btn:@"换弹" vk:0x52 x:0.66 y:0.60 size:52],
-            [self btn:@"互动" vk:0x45 x:0.76 y:0.46 size:52],
-            [self btn:@"拾取" vk:0x46 x:0.88 y:0.44 size:52],
-            [self btn:@"Q"   vk:0x51 x:0.66 y:0.42 size:50],
-            [self btn:@"投掷" vk:0x47 x:0.62 y:0.82 size:48],
+            [self btn:@"疾跑" vk:0xA0 x:0.12 y:0.44 size:54],
+            [self btn:@"下蹲" vk:0xA2 x:0.12 y:0.29 size:50],
+            [self btn:@"背包" vk:0x09 x:0.20 y:0.15 size:48],
+            [self btn:@"Esc" vk:0x1B x:0.11 y:0.15 size:46],
+            [self btn:@"开火" vk:0x01 x:0.82 y:0.64 size:74],
+            [self btn:@"瞄准" vk:0x02 x:0.71 y:0.74 size:62],
+            [self btn:@"跳跃" vk:0x20 x:0.83 y:0.85 size:62],
+            [self btn:@"换弹" vk:0x52 x:0.64 y:0.60 size:52],
+            [self btn:@"互动" vk:0x45 x:0.73 y:0.46 size:52],
+            [self btn:@"拾取" vk:0x46 x:0.83 y:0.44 size:52],
+            [self btn:@"Q"   vk:0x51 x:0.63 y:0.42 size:50],
+            [self btn:@"投掷" vk:0x47 x:0.60 y:0.82 size:48],
         ];
         [list addObject:p];
     }
@@ -138,20 +138,20 @@ static const int PLMouseButtonRight  = 3;
         p.lookMode = PLCameraLookPadModeFreeLook;
         p.lookSensitivity = 1.05;
         p.buttons = @[
-            [self btn:@"菜单" vk:0x1B x:0.06 y:0.14 size:46],
-            [self btn:@"地图" vk:0x4D x:0.15 y:0.14 size:46],
-            [self btn:@"背包" vk:0x42 x:0.24 y:0.14 size:46],
-            [self btn:@"光标" vk:0xA4 x:0.07 y:0.42 size:50],
-            [self btn:@"1"    vk:0x31 x:0.93 y:0.20 size:44],
-            [self btn:@"2"    vk:0x32 x:0.93 y:0.31 size:44],
-            [self btn:@"3"    vk:0x33 x:0.93 y:0.42 size:44],
-            [self btn:@"4"    vk:0x34 x:0.93 y:0.53 size:44],
-            [self btn:@"普攻" vk:0x01 x:0.85 y:0.74 size:76],
-            [self btn:@"闪避" vk:0x02 x:0.73 y:0.83 size:62],
-            [self btn:@"跳跃" vk:0x20 x:0.87 y:0.89 size:58],
-            [self btn:@"战技E" vk:0x45 x:0.74 y:0.64 size:58],
-            [self btn:@"大招Q" vk:0x51 x:0.64 y:0.75 size:58],
-            [self btn:@"拾取F" vk:0x46 x:0.66 y:0.52 size:52],
+            [self btn:@"菜单" vk:0x1B x:0.11 y:0.14 size:46],
+            [self btn:@"地图" vk:0x4D x:0.19 y:0.14 size:46],
+            [self btn:@"背包" vk:0x42 x:0.27 y:0.14 size:46],
+            [self btn:@"光标" vk:0xA4 x:0.12 y:0.42 size:50],
+            [self btn:@"1"    vk:0x31 x:0.84 y:0.20 size:44],
+            [self btn:@"2"    vk:0x32 x:0.84 y:0.31 size:44],
+            [self btn:@"3"    vk:0x33 x:0.84 y:0.42 size:44],
+            [self btn:@"4"    vk:0x34 x:0.84 y:0.53 size:44],
+            [self btn:@"普攻" vk:0x01 x:0.82 y:0.74 size:74],
+            [self btn:@"闪避" vk:0x02 x:0.71 y:0.83 size:60],
+            [self btn:@"跳跃" vk:0x20 x:0.83 y:0.89 size:56],
+            [self btn:@"战技E" vk:0x45 x:0.72 y:0.64 size:56],
+            [self btn:@"大招Q" vk:0x51 x:0.62 y:0.75 size:56],
+            [self btn:@"拾取F" vk:0x46 x:0.64 y:0.52 size:52],
         ];
         [list addObject:p];
     }
@@ -165,19 +165,19 @@ static const int PLMouseButtonRight  = 3;
         p.lookMode = PLCameraLookPadModeFreeLook;
         p.lookSensitivity = 1.1;
         p.buttons = @[
-            [self btn:@"菜单" vk:0x1B x:0.06 y:0.14 size:46],
-            [self btn:@"行囊" vk:0x42 x:0.16 y:0.14 size:46],
-            [self btn:@"疾奔" vk:0xA0 x:0.07 y:0.44 size:54],
-            [self btn:@"定身1" vk:0x31 x:0.40 y:0.88 size:48],
-            [self btn:@"身法2" vk:0x32 x:0.48 y:0.88 size:48],
-            [self btn:@"毫毛3" vk:0x33 x:0.56 y:0.88 size:48],
-            [self btn:@"变身4" vk:0x34 x:0.64 y:0.88 size:48],
-            [self btn:@"轻击" vk:0x01 x:0.86 y:0.70 size:76],
-            [self btn:@"重击" vk:0x02 x:0.74 y:0.72 size:64],
-            [self btn:@"翻滚" vk:0x20 x:0.88 y:0.88 size:64],
-            [self btn:@"锁定" vk:0x04 x:0.87 y:0.46 size:54],
-            [self btn:@"葫芦R" vk:0x52 x:0.75 y:0.52 size:54],
-            [self btn:@"精魄F" vk:0x46 x:0.64 y:0.62 size:52],
+            [self btn:@"菜单" vk:0x1B x:0.11 y:0.14 size:46],
+            [self btn:@"行囊" vk:0x42 x:0.20 y:0.14 size:46],
+            [self btn:@"疾奔" vk:0xA0 x:0.12 y:0.44 size:54],
+            [self btn:@"定身1" vk:0x31 x:0.39 y:0.88 size:48],
+            [self btn:@"身法2" vk:0x32 x:0.47 y:0.88 size:48],
+            [self btn:@"毫毛3" vk:0x33 x:0.55 y:0.88 size:48],
+            [self btn:@"变身4" vk:0x34 x:0.63 y:0.88 size:48],
+            [self btn:@"轻击" vk:0x01 x:0.82 y:0.70 size:74],
+            [self btn:@"重击" vk:0x02 x:0.71 y:0.72 size:62],
+            [self btn:@"翻滚" vk:0x20 x:0.83 y:0.88 size:62],
+            [self btn:@"锁定" vk:0x04 x:0.83 y:0.46 size:54],
+            [self btn:@"葫芦R" vk:0x52 x:0.73 y:0.52 size:54],
+            [self btn:@"精魄F" vk:0x46 x:0.62 y:0.62 size:52],
         ];
         [list addObject:p];
     }
@@ -191,22 +191,22 @@ static const int PLMouseButtonRight  = 3;
         p.lookMode = PLCameraLookPadModeRightDrag;
         p.lookSensitivity = 1.0;
         p.buttons = @[
-            [self btn:@"Esc"  vk:0x1B x:0.06 y:0.14 size:46],
-            [self btn:@"地图" vk:0x4D x:0.15 y:0.14 size:46],
-            [self btn:@"背包" vk:0x42 x:0.24 y:0.14 size:46],
-            [self btn:@"切目标" vk:0x09 x:0.07 y:0.44 size:54],
-            [self btn:@"1"    vk:0x31 x:0.36 y:0.88 size:48],
-            [self btn:@"2"    vk:0x32 x:0.44 y:0.88 size:48],
-            [self btn:@"3"    vk:0x33 x:0.52 y:0.88 size:48],
-            [self btn:@"4"    vk:0x34 x:0.60 y:0.88 size:48],
-            [self btn:@"5"    vk:0x35 x:0.68 y:0.88 size:48],
-            [self btn:@"6"    vk:0x36 x:0.76 y:0.88 size:48],
-            [self btn:@"Q"    vk:0x51 x:0.67 y:0.68 size:52],
-            [self btn:@"E"    vk:0x45 x:0.77 y:0.68 size:52],
-            [self btn:@"R"    vk:0x52 x:0.77 y:0.52 size:52],
-            [self btn:@"互动F" vk:0x46 x:0.88 y:0.52 size:52],
-            [self btn:@"跳跃" vk:0x20 x:0.88 y:0.86 size:60],
-            [self btn:@"左键" vk:0x01 x:0.88 y:0.69 size:58],
+            [self btn:@"Esc"  vk:0x1B x:0.11 y:0.14 size:46],
+            [self btn:@"地图" vk:0x4D x:0.19 y:0.14 size:46],
+            [self btn:@"背包" vk:0x42 x:0.27 y:0.14 size:46],
+            [self btn:@"切目标" vk:0x09 x:0.12 y:0.44 size:54],
+            [self btn:@"1"    vk:0x31 x:0.35 y:0.88 size:46],
+            [self btn:@"2"    vk:0x32 x:0.43 y:0.88 size:46],
+            [self btn:@"3"    vk:0x33 x:0.51 y:0.88 size:46],
+            [self btn:@"4"    vk:0x34 x:0.59 y:0.88 size:46],
+            [self btn:@"5"    vk:0x35 x:0.67 y:0.88 size:46],
+            [self btn:@"6"    vk:0x36 x:0.75 y:0.88 size:46],
+            [self btn:@"Q"    vk:0x51 x:0.65 y:0.68 size:52],
+            [self btn:@"E"    vk:0x45 x:0.74 y:0.68 size:52],
+            [self btn:@"R"    vk:0x52 x:0.74 y:0.52 size:52],
+            [self btn:@"互动F" vk:0x46 x:0.83 y:0.52 size:52],
+            [self btn:@"跳跃" vk:0x20 x:0.84 y:0.86 size:58],
+            [self btn:@"左键" vk:0x01 x:0.84 y:0.69 size:56],
         ];
         [list addObject:p];
     }
@@ -220,20 +220,20 @@ static const int PLMouseButtonRight  = 3;
         p.lookMode = PLCameraLookPadModeFreeLook;
         p.lookSensitivity = 1.25;
         p.buttons = @[
-            [self btn:@"左开火" vk:0x01 x:0.10 y:0.36 size:66],
-            [self btn:@"冲刺" vk:0xA0 x:0.21 y:0.44 size:48],
+            [self btn:@"左开火" vk:0x01 x:0.13 y:0.36 size:64],
+            [self btn:@"冲刺" vk:0xA0 x:0.23 y:0.44 size:48],
             [self btn:@"背包" vk:0x09 x:0.16 y:0.14 size:46],
             [self btn:@"地图" vk:0x4D x:0.25 y:0.14 size:46],
-            [self btn:@"开火" vk:0x01 x:0.86 y:0.64 size:74],
-            [self btn:@"开镜" vk:0x02 x:0.90 y:0.42 size:62],
-            [self btn:@"左探Q" vk:0x51 x:0.66 y:0.36 size:50],
-            [self btn:@"右探E" vk:0x45 x:0.76 y:0.36 size:50],
-            [self btn:@"换弹R" vk:0x52 x:0.73 y:0.58 size:52],
-            [self btn:@"互动F" vk:0x46 x:0.63 y:0.54 size:50],
-            [self btn:@"跳"   vk:0x20 x:0.90 y:0.85 size:58],
-            [self btn:@"蹲C"  vk:0x43 x:0.79 y:0.86 size:50],
-            [self btn:@"趴Z"  vk:0x5A x:0.69 y:0.86 size:48],
-            [self btn:@"雷G"  vk:0x47 x:0.59 y:0.86 size:46],
+            [self btn:@"开火" vk:0x01 x:0.82 y:0.64 size:72],
+            [self btn:@"开镜" vk:0x02 x:0.83 y:0.42 size:60],
+            [self btn:@"左探Q" vk:0x51 x:0.64 y:0.36 size:50],
+            [self btn:@"右探E" vk:0x45 x:0.74 y:0.36 size:50],
+            [self btn:@"换弹R" vk:0x52 x:0.71 y:0.58 size:52],
+            [self btn:@"互动F" vk:0x46 x:0.61 y:0.54 size:50],
+            [self btn:@"跳"   vk:0x20 x:0.84 y:0.85 size:56],
+            [self btn:@"蹲C"  vk:0x43 x:0.75 y:0.86 size:48],
+            [self btn:@"趴Z"  vk:0x5A x:0.66 y:0.86 size:46],
+            [self btn:@"雷G"  vk:0x47 x:0.57 y:0.86 size:46],
         ];
         [list addObject:p];
     }
@@ -247,15 +247,15 @@ static const int PLMouseButtonRight  = 3;
         p.lookMode = PLCameraLookPadModeFreeLook;
         p.lookSensitivity = 1.05;
         p.buttons = @[
-            [self btn:@"菜单" vk:0x1B x:0.06 y:0.14 size:46],
-            [self btn:@"潜行" vk:0xA0 x:0.07 y:0.44 size:54],
-            [self btn:@"疾跑" vk:0xA2 x:0.17 y:0.44 size:50],
-            [self btn:@"挖掘" vk:0x01 x:0.86 y:0.66 size:74],
-            [self btn:@"放置" vk:0x02 x:0.74 y:0.74 size:64],
-            [self btn:@"跳跃" vk:0x20 x:0.88 y:0.86 size:64],
-            [self btn:@"背包E" vk:0x45 x:0.76 y:0.48 size:54],
-            [self btn:@"丢弃Q" vk:0x51 x:0.65 y:0.48 size:50],
-            [self btn:@"副手F" vk:0x46 x:0.88 y:0.46 size:50],
+            [self btn:@"菜单" vk:0x1B x:0.11 y:0.14 size:46],
+            [self btn:@"潜行" vk:0xA0 x:0.12 y:0.44 size:54],
+            [self btn:@"疾跑" vk:0xA2 x:0.21 y:0.44 size:50],
+            [self btn:@"挖掘" vk:0x01 x:0.82 y:0.66 size:72],
+            [self btn:@"放置" vk:0x02 x:0.71 y:0.74 size:62],
+            [self btn:@"跳跃" vk:0x20 x:0.83 y:0.86 size:62],
+            [self btn:@"背包E" vk:0x45 x:0.73 y:0.48 size:52],
+            [self btn:@"丢弃Q" vk:0x51 x:0.63 y:0.48 size:50],
+            [self btn:@"副手F" vk:0x46 x:0.83 y:0.46 size:50],
         ];
         [list addObject:p];
     }
@@ -652,7 +652,20 @@ static const struct { char mask; short vk; } kPLCBModTable[4] = {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (self) {
         _editingButton = button;
-        _keys = [PLRightDockConfig availableKeys];
+        NSMutableArray *choices = [[PLRightDockConfig availableKeys] mutableCopy];
+        for (NSDictionary *choice in @[
+            @{@"label": @"鼠标左键", @"vk": @0x01}, @{@"label": @"鼠标右键", @"vk": @0x02},
+            @{@"label": @"鼠标中键", @"vk": @0x04}, @{@"label": @"LShift", @"vk": @0xA0},
+            @{@"label": @"LCtrl", @"vk": @0xA2}, @{@"label": @"LAlt", @"vk": @0xA4},
+            @{@"label": @"LWin", @"vk": @0x5B},
+        ]) {
+            if (![[choices valueForKey:@"vk"] containsObject:choice[@"vk"]]) [choices addObject:choice];
+        }
+        if (button && ![[choices valueForKey:@"vk"] containsObject:@(button.keyCode)]) {
+            [choices addObject:@{@"label": [NSString stringWithFormat:@"VK 0x%02lX", (long)button.keyCode],
+                                 @"vk": @(button.keyCode)}];
+        }
+        _keys = [choices copy];
         _selectedModifiers = button ? button.modifiers : 0;
         _selectedKeyIndex = 0;
         if (button) {
@@ -767,6 +780,7 @@ static const struct { char mask; short vk; } kPLCBModTable[4] = {
     NSMutableArray<PLCustomScreenButton *> *_models;
     NSMutableArray<PLCustomButtonPadView *> *_pads;
     NSMutableDictionary<NSString *, NSMutableSet<NSValue *> *> *_activeHoldersByKey;
+    NSMutableDictionary<NSNumber *, NSMutableSet<NSValue *> *> *_mouseHolders;
     NSMutableDictionary<NSNumber *, NSMutableSet<NSValue *> *> *_activeHoldersByVK;
     NSMutableDictionary<NSNumber *, NSMutableSet<NSValue *> *> *_activeHoldersByModBit;
     PLCameraLookPadConfig *_cameraLookConfig;
@@ -796,6 +810,7 @@ static const struct { char mask; short vk; } kPLCBModTable[4] = {
         self.exclusiveTouch = NO;
         _pads = [NSMutableArray array];
         _activeHoldersByKey = [NSMutableDictionary dictionary];
+        _mouseHolders = [NSMutableDictionary dictionary];
         _activeHoldersByVK = [NSMutableDictionary dictionary];
         _activeHoldersByModBit = [NSMutableDictionary dictionary];
         _models = [self loadModels];
@@ -824,7 +839,7 @@ static const struct { char mask; short vk; } kPLCBModTable[4] = {
     };
     _cameraLookPad.onMouseButton = ^(int button, BOOL pressed) {
         typeof(self) strongSelf = weakSelf;
-        if (strongSelf.onMouseButton) strongSelf.onMouseButton(button, pressed);
+        if (strongSelf) [strongSelf setMouseButton:button pressed:pressed holder:strongSelf->_cameraLookPad];
     };
     _cameraLookPad.onConfigChanged = ^{
         typeof(self) strongSelf = weakSelf;
@@ -1005,9 +1020,7 @@ static const struct { char mask; short vk; } kPLCBModTable[4] = {
             short vk = (short)p.model.keyCode;
             if (mods == 0 && (vk == 0x01 || vk == 0x02 || vk == 0x04)) {
                 int mouseBtn = (vk == 0x01) ? PLMouseButtonLeft : (vk == 0x02 ? PLMouseButtonRight : PLMouseButtonMiddle);
-                if (strongSelf.onMouseButton) {
-                    strongSelf.onMouseButton(mouseBtn, pressed);
-                }
+                [strongSelf setMouseButton:mouseBtn pressed:pressed holder:p];
                 return;
             }
             if (mods != 0 && !strongSelf.onKeyEvent) {
@@ -1097,9 +1110,16 @@ static const struct { char mask; short vk; } kPLCBModTable[4] = {
             CGFloat w = CGRectGetWidth(strongSelf.bounds);
             CGFloat h = CGRectGetHeight(strongSelf.bounds);
             if (w <= 0 || h <= 0) return;
+            UIEdgeInsets safe = strongSelf.safeAreaInsets;
             CGFloat r = p.model.size * 0.5;
-            CGFloat cx = MAX(r, MIN(w - r, newCenter.x));
-            CGFloat cy = MAX(r, MIN(h - r, newCenter.y));
+            CGFloat minX = safe.left + r + 4.0;
+            CGFloat maxX = w - safe.right - r - 4.0;
+            CGFloat minY = MAX(safe.top, strongSelf.topReservedHeight) + r + 4.0;
+            CGFloat maxY = h - safe.bottom - MIN(strongSelf.bottomReservedHeight, h * 0.35) - r - 4.0;
+            if (maxX < minX) minX = maxX = w * 0.5;
+            if (maxY < minY) minY = maxY = h * 0.5;
+            CGFloat cx = MAX(minX, MIN(maxX, newCenter.x));
+            CGFloat cy = MAX(minY, MIN(maxY, newCenter.y));
             p.center = CGPointMake(cx, cy);
             p.model.centerX = cx / w;
             p.model.centerY = cy / h;
@@ -1130,6 +1150,30 @@ static const struct { char mask; short vk; } kPLCBModTable[4] = {
     }
 }
 
+- (void)setTopReservedHeight:(CGFloat)topReservedHeight {
+    if (fabs(_topReservedHeight - topReservedHeight) < 0.5) return;
+    _topReservedHeight = MAX(0.0, topReservedHeight);
+    [self setNeedsLayout];
+}
+
+- (void)setBottomReservedHeight:(CGFloat)bottomReservedHeight {
+    if (fabs(_bottomReservedHeight - bottomReservedHeight) < 0.5) return;
+    _bottomReservedHeight = MAX(0.0, bottomReservedHeight);
+    [self setNeedsLayout];
+}
+
+- (void)setLeftObstacleRect:(CGRect)leftObstacleRect {
+    if (CGRectEqualToRect(_leftObstacleRect, leftObstacleRect)) return;
+    _leftObstacleRect = leftObstacleRect;
+    [self setNeedsLayout];
+}
+
+- (void)setRightObstacleRect:(CGRect)rightObstacleRect {
+    if (CGRectEqualToRect(_rightObstacleRect, rightObstacleRect)) return;
+    _rightObstacleRect = rightObstacleRect;
+    [self setNeedsLayout];
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGFloat w = CGRectGetWidth(self.bounds);
@@ -1144,17 +1188,38 @@ static const struct { char mask; short vk; } kPLCBModTable[4] = {
     _cameraLookPad.bounds = CGRectMake(0, 0, camW, camH);
     _cameraLookPad.center = CGPointMake(camCx, camCy);
 
+    CGFloat reservedBottom = MIN(self.bottomReservedHeight, h * 0.35);
     for (PLCustomButtonPadView *pad in _pads) {
         CGFloat s = pad.model.size;
-        CGFloat cx = MAX(s * 0.5, MIN(w - s * 0.5, pad.model.centerX * w));
-        CGFloat cy = MAX(s * 0.5, MIN(h - s * 0.5, pad.model.centerY * h));
+        CGFloat r = s * 0.5;
+        CGFloat minX = safe.left + r + 4.0;
+        CGFloat maxX = w - safe.right - r - 4.0;
+        CGFloat minY = MAX(safe.top, self.topReservedHeight) + r + 4.0;
+        CGFloat maxY = h - safe.bottom - reservedBottom - r - 4.0;
+        if (maxX < minX) minX = maxX = w * 0.5;
+        if (maxY < minY) minY = maxY = h * 0.5;
+        CGFloat cx = MAX(minX, MIN(maxX, pad.model.centerX * w));
+        CGFloat cy = MAX(minY, MIN(maxY, pad.model.centerY * h));
+        if (!_editing) {
+            CGRect padRect = CGRectMake(cx - r, cy - r, s, s);
+            if (!CGRectIsEmpty(self.leftObstacleRect) &&
+                CGRectIntersectsRect(padRect, CGRectInset(self.leftObstacleRect, -4.0, -4.0))) {
+                cx = MAX(minX, MIN(maxX, CGRectGetMaxX(self.leftObstacleRect) + r + 6.0));
+                padRect.origin.x = cx - r;
+            }
+            if (!CGRectIsEmpty(self.rightObstacleRect) &&
+                CGRectIntersectsRect(padRect, CGRectInset(self.rightObstacleRect, -4.0, -4.0))) {
+                cx = MAX(minX, MIN(maxX, CGRectGetMinX(self.rightObstacleRect) - r - 6.0));
+            }
+        }
         pad.bounds = CGRectMake(0, 0, s, s);
         pad.center = CGPointMake(cx, cy);
     }
 
     CGFloat tbW = MIN(w - 24, 460);
-    CGFloat tbH = 82;
-    _editToolbar.frame = CGRectMake((w - tbW) * 0.5, MAX(12, safe.top + 8), tbW, tbH);
+    CGFloat tbH = 80;
+    CGFloat tbTop = MAX(10, MAX(safe.top + 8, self.topReservedHeight + 8));
+    _editToolbar.frame = CGRectMake((w - tbW) * 0.5, tbTop, tbW, tbH);
 }
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
@@ -1224,10 +1289,32 @@ static const struct { char mask; short vk; } kPLCBModTable[4] = {
     return mask;
 }
 
+- (void)setMouseButton:(int)button pressed:(BOOL)pressed holder:(id)holder {
+    NSNumber *key = @(button);
+    NSMutableSet *holders = _mouseHolders[key];
+    NSValue *token = [NSValue valueWithNonretainedObject:holder];
+    if (pressed) {
+        if (!holders) _mouseHolders[key] = holders = [NSMutableSet set];
+        if ([holders containsObject:token]) return;
+        [holders addObject:token];
+        if (holders.count == 1 && self.onMouseButton) self.onMouseButton(button, YES);
+    } else if ([holders containsObject:token]) {
+        [holders removeObject:token];
+        if (!holders.count) {
+            [_mouseHolders removeObjectForKey:key];
+            if (self.onMouseButton) self.onMouseButton(button, NO);
+        }
+    }
+}
+
 - (void)releaseAllKeys {
     [_cameraLookPad forceRelease];
     for (PLCustomButtonPadView *pad in _pads) {
         [pad forceRelease];
+    }
+    for (NSNumber *button in _mouseHolders.allKeys) {
+        [_mouseHolders removeObjectForKey:button];
+        if (self.onMouseButton) self.onMouseButton(button.intValue, NO);
     }
     if (_activeHoldersByKey.count > 0 || _activeHoldersByVK.count > 0 || _activeHoldersByModBit.count > 0) {
         NSArray<NSNumber *> *remainingVKs = [_activeHoldersByVK.allKeys copy];

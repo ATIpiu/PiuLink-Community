@@ -6,6 +6,6 @@ final class PersistentShell {
     static String command(boolean windows) {
         return windows ? "powershell.exe -NoLogo -NoProfile -NoExit"
                 : "if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s piulink 2>&1; "
-                  + "else printf '\\r\\nPiuLink: install tmux on this host to enable persistent sessions.\\r\\n'; exit 127; fi";
+                  + "else exec sh -i; fi";
     }
 }

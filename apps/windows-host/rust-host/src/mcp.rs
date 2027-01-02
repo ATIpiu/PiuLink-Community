@@ -426,6 +426,17 @@ pub fn handle_jsonrpc_message(raw: &str, ctx: &McpContext) -> Option<Value> {
         Ok(v) => v,
         Err(err) => return Some(jsonrpc_error(Value::Null, -32700, format!("Parse error: {err}"))),
     };
+    if let Value::Array(items) = &parsed {
+        if items.is_empty() {
+            return Some(jsonrpc_error(Value::Null, -32600, "Invalid Request: empty batch"));
+        }
+        let replies: Vec<_> = items.iter().filter_map(|item| handle_one(item, ctx)).collect();
+        return (!replies.is_empty()).then_some(Value::Array(replies));
+    }
+    handle_one(&parsed, ctx)
+}
+
+fn handle_one(parsed: &Value, ctx: &McpContext) -> Option<Value> {
     let Some(obj) = parsed.as_object() else {
         return Some(jsonrpc_error(Value::Null, -32600, "Invalid Request: expected JSON object"));
     };
@@ -645,6 +656,24 @@ mod tests {
         assert_eq!(responses[8]["error"]["code"], -32602);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_handles_mixed_batches_and_suppresses_notification_only_frames() {
+        let (dir, ctx) = make_test_ctx();
+        let body = r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"ping"}]"#;
+        let framed = format!("Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let mut out = Vec::new();
+        serve_mcp_stream(Cursor::new(framed.into_bytes()), &mut out, &ctx).unwrap();
+        let mut input = BufReader::new(Cursor::new(out));
+        let (mode, body) = read_next_frame(&mut input).unwrap().unwrap();
+        assert_eq!(mode, FramingMode::ContentLength);
+        let reply: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(reply.as_array().unwrap().len(), 2);
+        assert_eq!(reply[1]["id"], 2);
+        assert!(handle_jsonrpc_message(r#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#, &ctx).is_none());
+        assert_eq!(handle_jsonrpc_message("[]", &ctx).unwrap()["error"]["code"], -32600);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

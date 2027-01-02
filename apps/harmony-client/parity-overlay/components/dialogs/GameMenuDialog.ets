@@ -315,7 +315,7 @@ export interface GameMenuCallbacks {
   onChangeScreenOrientation?: (mode: 'auto' | 'landscape' | 'portrait') => void;
   onEditGamepadPosition?: () => void;
   onResetGamepadPosition?: () => void;
-  onApplyGamepadPreset?: (presetId: string) => void;
+  onApplyGamepadPreset?: (presetId: string, mirrorX: boolean) => void;
   onOpenInStreamTransfer?: () => void;
 }
 
@@ -3621,7 +3621,7 @@ export struct GameMenuDialog {
                       this.callbacks.onControllerScaleChange?.(parsed.scale);
                       this.callbacks.onControllerOpacityChange?.(parsed.opacity);
                       await VirtualControlPresetStore.setActiveId('gamepad', preset.id);
-                      this.callbacks.onApplyGamepadPreset?.(preset.id);
+                      this.callbacks.onApplyGamepadPreset?.(preset.id, parsed.mirrorX);
                     })
                 }, (preset: VirtualControlPresetRecord) => preset.id)
               }

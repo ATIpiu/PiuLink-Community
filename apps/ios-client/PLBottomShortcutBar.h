@@ -10,6 +10,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)reloadShortcuts;
 - (void)clearArmedModifiers;
 - (void)setCollapsed:(BOOL)collapsed animated:(BOOL)animated;
+- (void)clampToSafeArea;
+- (void)resetDragOffset;
 @end
 
 NS_ASSUME_NONNULL_END

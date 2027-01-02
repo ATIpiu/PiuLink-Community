@@ -651,7 +651,7 @@
     <string name="perf_mode_detail">内容调码 %1$s</string>
     <string name="invalid_resolution_error">分辨率无效（宽高须为 320~8192 之间的偶数）</string>
     <string name="invalid_fps_error">帧率无效（须为 24~240 FPS）</string>
-    <string name="custom_port_invalid_toast">端口无效（填 0 恢复默认，或 1024~65535）</string>
+    <string name="custom_port_invalid_toast">端口无效（填 0 恢复默认，或 1024~65514）</string>
     <string name="right_dock_config_corrupt">右侧快捷栏配置异常，已恢复默认并保留损坏备份</string>
     <string name="right_dock_max_items">最多添加 12 个按钮</string>
     <string name="right_dock_restored_left_handle">已自动恢复左侧悬浮球，避免隐藏所有菜单入口</string>
@@ -710,4 +710,26 @@
     <string name="stream_toast_gyro_mouse_on">陀螺仪控鼠 · 已开启</string>
     <string name="stream_toast_gyro_mouse_off">陀螺仪控鼠 · 已关闭</string>
     <string name="stream_toast_gyro_mouse_unavailable">当前设备不支持陀螺仪传感器</string>
+    <string name="title_checkbox_native_multi_touch">原生多点触控</string>
+    <string name="summary_checkbox_native_multi_touch">关闭触控板模式时启用 Windows 原生 10 点触控透传（开启后将交由远端处理双指手势）</string>
+    <string name="title_checkbox_osc_right_stick_mouse_look">虚拟右摇杆控制鼠标视角</string>
+    <string name="summary_checkbox_osc_right_stick_mouse_look">开启屏幕虚拟手柄时，右摇杆改为发送鼠标移动以控制游戏或桌面视角</string>
+    <string name="hero_err_empty_code">请输入 9 位远程代码或地址</string>
+    <string name="hero_err_resolve_failed">无法解析远程代码，请确认对方已开启主机服务</string>
+    <string name="hero_err_incomplete_data">远程代码服务返回数据不完整，请稍后重试</string>
+    <string name="hero_err_invalid_host_key">远程代码缺少有效的主机身份指纹，请升级对方 PiuLink 主机或改用二维码邀请</string>
+    <string name="hero_err_http_code">远程代码服务返回 HTTP %1$d</string>
+    <string name="hero_err_network">网络异常，无法解析远程代码</string>
+    <string name="hero_err_code_not_found">未找到该 9 位远程代码，请核对对方主机是否在线</string>
+    <string name="matte_err_external_url">无法打开外部链接</string>
+    <string name="transfer_permanent_trust_required">请先在电脑端将此设备设为永久信任，再浏览或下载文件。</string>
+    <string name="joint_upload_sent">电脑端已收到联合诊断请求。</string>
+    <string name="joint_upload_offline">没有可用的配对主机地址，已跳过电脑端诊断。</string>
+    <string name="joint_upload_failed">电脑端未确认收到诊断请求，请检查连接。</string>
+    <string name="transfer_session_only">此 Android 版本仅在应用运行期间保留文件传输授权。进程结束后需重新授权。</string>
+    <string name="reconnect_quit_confirm">已停止重连。要结束主机上本次串流的应用吗？未保存的进度可能丢失。</string>
+    <string name="reconnect_quit_host">结束主机会话</string>
+    <string name="reconnect_leave_only">仅返回</string>
+    <string name="file_send_channel">发送文件</string>
+    <string name="file_send_active">正在向电脑发送文件</string>
 </resources>

@@ -12,6 +12,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (instancetype)defaultConfig;
 + (instancetype)loadConfig;
 - (void)save;
+- (void)saveForLandscape:(BOOL)landscape;
 - (void)resetToDefaults;
 @end
 
@@ -23,6 +24,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (nonatomic, strong, readonly) PLVirtualWasdConfig *config;
 @property (nonatomic, assign) BOOL editing;
+@property (nonatomic, assign) CGFloat topReservedHeight;
+@property (nonatomic, assign) CGFloat bottomReservedHeight;
+@property (nonatomic, assign) CGRect leftObstacleRect;
 @property (nonatomic, copy, nullable) void (^onKeyEvent)(short vkCode, BOOL pressed);
 @property (nonatomic, copy, nullable) void (^onEditFinished)(void);
 

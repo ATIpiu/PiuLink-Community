@@ -342,7 +342,7 @@ fn bind_unbound_dns_v4_socket() -> Option<tokio::net::UdpSocket> {
 
 fn bind_direct_dns_v4_socket() -> Option<(tokio::net::UdpSocket, bool)> {
     let phys = enumerate_physical_interfaces();
-    if let Some(iface) = phys.ipv4.first() {
+    for iface in &phys.ipv4 {
         if let Ok(std_sock) = std::net::UdpSocket::bind(SocketAddr::from((iface.ip, 0))) {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             {

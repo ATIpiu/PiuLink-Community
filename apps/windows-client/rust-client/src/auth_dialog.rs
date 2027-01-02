@@ -458,7 +458,7 @@ unsafe fn paint_button(item: &DRAWITEMSTRUCT, dialog_style: &DialogStyle) {
 }
 
 fn status_text(status: &str) -> &'static str {
-    match status {
+    match status.split_once(':').map_or(status, |(kind, _)| kind) {
         "PasswordRejected" => "远控密码不正确，请重试或请求对方批准。",
         "ApprovalTimedOut" => "等待批准超时，可重试或使用远控密码。",
         "ApprovalInterrupted" => "授权连接已中断，可重试或使用远控密码。",
@@ -631,6 +631,7 @@ mod tests {
 
     #[test]
     fn template_password_has_no_value_and_uses_the_native_masked_edit_style() {
+        assert_eq!(status_text("PasswordRejected:2"), status_text("PasswordRejected"));
         let template = authorization_template("Lab host", "test fingerprint", "PasswordRejected");
         let words: Vec<_> = template
             .iter()

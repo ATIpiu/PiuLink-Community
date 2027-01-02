@@ -360,6 +360,10 @@ impl PlayerConfig {
     }
 
     pub fn supported_video_formats(&self) -> u32 {
+        self.decodable_video_formats(true, true, true)
+    }
+
+    pub fn decodable_video_formats(&self, h264: bool, hevc: bool, av1: bool) -> u32 {
         let codec = normalize_codec_name(&self.codec);
         let mut mask = match codec.as_str() {
             "h264" | "avc" => VIDEO_FORMAT_H264,
@@ -385,6 +389,15 @@ impl PlayerConfig {
                 m
             }
         };
+        if !h264 {
+            mask &= !VIDEO_FORMAT_H264;
+        }
+        if !hevc {
+            mask &= !(VIDEO_FORMAT_H265 | VIDEO_FORMAT_H265_MAIN10);
+        }
+        if !av1 {
+            mask &= !(VIDEO_FORMAT_AV1_MAIN8 | VIDEO_FORMAT_AV1_MAIN10);
+        }
         if self.enable_yuv444 {
             if mask & VIDEO_FORMAT_H264 != 0 {
                 mask |= VIDEO_FORMAT_H264_HIGH8_444;
@@ -842,6 +855,15 @@ mod tests {
         }"#;
         let json_cfg = PlayerConfig::from_json_slice(raw).expect("json");
         assert_eq!(json_cfg.key_map.as_deref(), Some("20=162,65=66,66=65"));
+    }
+
+    #[test]
+    fn codec_mask_excludes_unavailable_software_decoders() {
+        let mut cfg = PlayerConfig { codec: "auto".into(), hdr: true, enable_yuv444: true, ..Default::default() };
+        assert_eq!(cfg.decodable_video_formats(true, false, false),
+            VIDEO_FORMAT_H264 | VIDEO_FORMAT_H264_HIGH8_444);
+        cfg.codec = "av1".into();
+        assert_eq!(cfg.decodable_video_formats(true, true, false), 0);
     }
 
     #[test]

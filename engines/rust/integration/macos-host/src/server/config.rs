@@ -66,7 +66,7 @@ impl Options {
         let mut managed_ports = false;
         let mut name = String::from("PiuLink Mac");
         let mut display = None;
-        let mut clipboard = true;
+        let mut clipboard: Option<bool> = None;
         let mut session_guardian_default = false;
         let mut file_inbox = None;
         let mut microphone_device = None;
@@ -115,7 +115,7 @@ impl Options {
                     file_inbox = Some(inbox);
                 }
                 "--clipboard" => {
-                    clipboard = value.parse().context("Clipboard must be true or false")?
+                    clipboard = Some(value.parse().context("Clipboard must be true or false")?)
                 }
                 "--session-guardian-default" => {
                     session_guardian_default =
@@ -130,6 +130,7 @@ impl Options {
             }
         }
         let profile = profile.context(HELP)?;
+        let clipboard = clipboard.unwrap_or(!headless_capture);
         // Explicit standalone ports retain the offsets used by development and loopback clients.
         managed_ports |= explicit_port.is_none();
         let port = explicit_port.unwrap_or_else(|| configured_port(&profile));

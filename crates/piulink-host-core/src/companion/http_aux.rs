@@ -1,5 +1,5 @@
 use super::context::CompanionContext;
-use super::http::write_json_response;
+use super::http::{drain_bounded_body, write_json_response};
 use super::inventory::utc_rfc3339_plus_secs;
 use super::types::*;
 use crate::clipboard::set_clipboard_text;
@@ -553,6 +553,7 @@ pub(super) fn handle_displays_clipboard_route<S: TerminalHttpStream>(
     content_length: usize,
 ) -> std::io::Result<()> {
         if !is_host_clipboard_allowed(ctx) {
+            drain_bounded_body(&mut reader, content_length);
             return write_json_response(
                 reader.into_inner(),
                 403,
@@ -783,13 +784,21 @@ pub(super) fn handle_displays_drag_out_route<S: TerminalHttpStream>(
     peer_fp: Option<&str>,
 ) -> std::io::Result<()> {
     if !paired_tls {
+        drain_bounded_body(&mut reader, content_length);
         return write_json_response(
             reader.into_inner(),
             403,
             &serde_json::json!({"error": "paired_tls_required"}),
         );
     }
+    if !is_host_clipboard_allowed(ctx) {
+        drain_bounded_body(&mut reader, content_length);
+        return write_json_response(
+            reader.into_inner(), 403, &serde_json::json!({"error": "clipboard_disabled"}),
+        );
+    }
     if !super::http_files::is_permanently_trusted_peer(ctx, peer_fp) {
+        drain_bounded_body(&mut reader, content_length);
         return write_json_response(
             reader.into_inner(),
             403,
@@ -1120,6 +1129,7 @@ pub(super) fn handle_ssh_authorize_route<S: TerminalHttpStream>(
         // Never allow unauthenticated loopback access: P2P direct-invite tunnels
         // forward remote TCP 48011 streams to 127.0.0.1:48011.
         if !paired_tls {
+            drain_bounded_body(&mut reader, content_length);
             return write_json_response(
                 reader.into_inner(),
                 403,
@@ -1127,6 +1137,7 @@ pub(super) fn handle_ssh_authorize_route<S: TerminalHttpStream>(
             );
         }
         if !super::http_files::is_permanently_trusted_peer(ctx, peer_fp) {
+            drain_bounded_body(&mut reader, content_length);
             return write_json_response(
                 reader.into_inner(),
                 403,
@@ -1134,6 +1145,7 @@ pub(super) fn handle_ssh_authorize_route<S: TerminalHttpStream>(
             );
         }
         if content_length < 16 || content_length > 4096 {
+            drain_bounded_body(&mut reader, content_length);
             return write_json_response(
                 reader.into_inner(),
                 400,
@@ -1173,7 +1185,16 @@ pub(super) fn handle_ssh_authorize_route<S: TerminalHttpStream>(
                 &serde_json::json!({"error": "authorization_unavailable"}),
             );
         };
-        match ssh_mgr.add_key(&req.public_key) {
+        let fp = peer_fp.unwrap_or_default();
+        let result = ssh_mgr.authorize_device_key(fp, &req.public_key);
+        // Revocation may have raced the request while its body was being read.
+        if result.is_ok() && !super::http_files::is_permanently_trusted_peer(ctx, Some(fp)) {
+            let _ = ssh_mgr.revoke_device_keys(fp);
+            return write_json_response(
+                reader.into_inner(), 403, &serde_json::json!({"error": "permanent_trust_required"}),
+            );
+        }
+        match result {
             Ok(_) => {
                 let username = std::env::var("USERNAME")
                     .or_else(|_| std::env::var("USER"))
@@ -1219,6 +1240,7 @@ pub(super) fn handle_transfer_pair_route<S: TerminalHttpStream>(
     peer_fp: Option<&str>,
 ) -> std::io::Result<()> {
         if !paired_tls {
+            drain_bounded_body(&mut reader, content_length);
             return write_json_response(
                 reader.into_inner(),
                 403,
@@ -1226,6 +1248,7 @@ pub(super) fn handle_transfer_pair_route<S: TerminalHttpStream>(
             );
         }
         if !super::http_files::is_permanently_trusted_peer(ctx, peer_fp) {
+            drain_bounded_body(&mut reader, content_length);
             return write_json_response(
                 reader.into_inner(),
                 403,
@@ -1233,6 +1256,7 @@ pub(super) fn handle_transfer_pair_route<S: TerminalHttpStream>(
             );
         }
         if content_length < 20 || content_length > 4096 {
+            drain_bounded_body(&mut reader, content_length);
             return write_json_response(
                 reader.into_inner(),
                 400,
@@ -1805,6 +1829,12 @@ mod tests {
         let ctx_prefs_off = CompanionContext::new("AA".repeat(32))
             .with_identity_dir(dir.clone())
             .with_os_clipboard(true);
+
+        let mut drag = MockStream::new(&[]);
+        handle_displays_drag_out_route(&ctx_prefs_off, BufReader::new(&mut drag), 0, true, None).unwrap();
+        let (status, payload) = drag.parse_response();
+        assert_eq!(status, 403);
+        assert_eq!(payload["error"], "clipboard_disabled");
 
         let mut get_stream = MockStream::new(&[]);
         handle_displays_clipboard_route(

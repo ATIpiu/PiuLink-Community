@@ -11,7 +11,7 @@ use std::{
     io::{self, ErrorKind},
     net::{SocketAddr, UdpSocket},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
@@ -40,7 +40,7 @@ pub struct Control {
     address: SocketAddr,
     signals: Arc<Signals>,
     target: Arc<Mutex<InputTarget>>,
-    worker: Option<JoinHandle<()>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -55,6 +55,9 @@ struct Signals {
     hdr: AtomicBool,
     connected: AtomicBool,
     keyframe: AtomicBool,
+    encoder_bitrate_kbps: AtomicU32,
+    #[cfg(target_os = "linux")]
+    live_encoder: Mutex<Option<crate::platform::linux_gst::Encoder>>,
     cursor_hidden: AtomicBool,
     cursor_dirty: AtomicBool,
 }
@@ -133,7 +136,11 @@ impl Control {
             peer_limit: 4,
             ..HostSettings::default()
         };
-        let mut host = Host::new(PeerSocket(socket, allowed_remote), settings)
+        let mut host = Host::new(PeerSocket(
+            socket, allowed_remote,
+            #[cfg(target_os = "linux")]
+            AlternatePeers { token, addresses: Default::default() },
+        ), settings)
             .map_err(|error| io::Error::other(format!("ENet control initialization: {error}")))?;
         host.set_maximum_packet_size(RECORD_MAX)
             .map_err(io::Error::other)?;
@@ -146,6 +153,9 @@ impl Control {
             hdr: AtomicBool::new(false),
             connected: AtomicBool::new(false),
             keyframe: AtomicBool::new(false),
+            encoder_bitrate_kbps: AtomicU32::new(0),
+            #[cfg(target_os = "linux")]
+            live_encoder: Mutex::new(None),
             cursor_hidden: AtomicBool::new(false),
             cursor_dirty: AtomicBool::new(false),
         });
@@ -157,8 +167,17 @@ impl Control {
                 #[cfg(target_os = "macos")]
                 crate::promote_realtime_thread();
                 let signals = Finished(worker_signals);
+                // The media watchdog starts at PLAY. Bound the earlier
+                // /launch -> PLAY phase too, otherwise an abandoned launch
+                // can leave the host BUSY forever. Finished releases ownership.
+                #[cfg(target_os = "linux")]
+                let setup_deadline = Instant::now() + Duration::from_secs(90);
                 while !signals.0.active.load(Ordering::Acquire) {
                     if signals.0.stopped.load(Ordering::Acquire) {
+                        return;
+                    }
+                    #[cfg(target_os = "linux")]
+                    if Instant::now() >= setup_deadline {
                         return;
                     }
                     thread::park_timeout(Duration::from_millis(10));
@@ -181,7 +200,7 @@ impl Control {
             address,
             signals,
             target,
-            worker: Some(worker),
+            worker: Mutex::new(Some(worker)),
         })
     }
 
@@ -193,8 +212,19 @@ impl Control {
     pub fn activate(&self, hdr: bool) {
         self.signals.hdr.store(hdr, Ordering::Relaxed);
         self.signals.active.store(true, Ordering::Release);
-        if let Some(worker) = &self.worker {
+        if let Some(worker) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             worker.thread().unpark();
+        }
+    }
+
+    /// Synchronously stops the ENet control worker and closes its bound UDP socket
+    /// so an immediate session replacement on the same base port never hits `EADDRINUSE`.
+    pub fn stop(&self) {
+        self.signals.stopped.store(true, Ordering::Release);
+        let worker = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(worker) = worker {
+            worker.thread().unpark();
+            let _ = worker.join();
         }
     }
 
@@ -210,6 +240,30 @@ impl Control {
 
     pub fn cursor_hidden(&self) -> bool {
         self.signals.cursor_hidden.load(Ordering::Acquire)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn install_live_encoder(&self, encoder: crate::platform::linux_gst::Encoder) {
+        self.set_encoder_bitrate(encoder.rate());
+        *self.signals.live_encoder.lock().unwrap_or_else(|e| e.into_inner()) = Some(encoder);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn video_frame(&self, frame: &[u8], hevc: bool) {
+        let mut slot = self.signals.live_encoder.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(live) = slot.as_mut() {
+            let idr = unsafe { crate::annexb::pl_nal_idr(frame.as_ptr(), frame.len() as u32, hevc, false) };
+            if live.frame(frame.len(), idr, self.take_keyframe_request()).is_err() {
+                *slot = None;
+                eprintln!("GStreamer control channel unavailable; disabling live adjustments");
+            } else {
+                self.set_encoder_bitrate(live.rate());
+            }
+        }
+    }
+
+    pub fn set_encoder_bitrate(&self, kbps: u32) {
+        self.signals.encoder_bitrate_kbps.store(kbps, Ordering::Release);
     }
 
     pub fn take_cursor_change(&self) -> Option<bool> {
@@ -362,11 +416,7 @@ where
 
 impl Drop for Control {
     fn drop(&mut self) {
-        self.signals.stopped.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.take() {
-            worker.thread().unpark();
-            let _ = worker.join();
-        }
+        self.stop();
     }
 }
 
@@ -418,7 +468,39 @@ fn is_transient_udp_error(error: &io::Error) -> bool {
     false
 }
 
-struct PeerSocket(UdpSocket, HostAddress);
+struct PeerSocket(
+    UdpSocket,
+    HostAddress,
+    #[cfg(target_os = "linux")] AlternatePeers,
+);
+
+#[cfg(target_os = "linux")]
+struct AlternatePeers {
+    token: u32,
+    addresses: std::collections::BTreeMap<SocketAddr, Instant>,
+}
+
+#[cfg(target_os = "linux")]
+impl AlternatePeers {
+    // Match the ENet CONNECT wire format used by control_transport. The token
+    // only permits the handshake. Input requires authentication in serve().
+    fn permits(&mut self, peer: SocketAddr, packet: &[u8]) -> bool {
+        let now = Instant::now();
+        self.addresses.retain(|_, seen| now.duration_since(*seen) < Duration::from_secs(60));
+        if let Some(seen) = self.addresses.get_mut(&peer) {
+            *seen = now;
+            return true;
+        }
+        let Some(flags) = packet.first() else { return false };
+        let header = if flags & 0x80 != 0 { 4 } else { 2 };
+        let Some(cmd) = packet.get(header..header + 48) else { return false };
+        if cmd[0] & 0x0f != 2 || cmd[44..48] != self.token.to_be_bytes() || self.addresses.len() >= 8 {
+            return false;
+        }
+        self.addresses.insert(peer, now);
+        true
+    }
+}
 
 impl Socket for PeerSocket {
     type Address = SocketAddr;
@@ -445,7 +527,13 @@ impl Socket for PeerSocket {
         let mut datagram = [0; MTU_MAX + 1];
         for _ in 0..32 {
             match self.0.recv_from(&mut datagram) {
-                Ok((size, peer)) if size <= MTU_MAX && HostAddress::from(peer) == self.1 => {
+                Ok((size, peer)) if size <= MTU_MAX => {
+                    if HostAddress::from(peer) != self.1 {
+                        #[cfg(target_os = "linux")]
+                        if !self.2.permits(peer, &datagram[..size]) { continue; }
+                        #[cfg(not(target_os = "linux"))]
+                        continue;
+                    }
                     buffer[..size].copy_from_slice(&datagram[..size]);
                     return Ok(Some((peer, PacketReceived::Complete(size))));
                 }
@@ -529,15 +617,35 @@ fn piulink_ack_record(
 }
 
 fn handle_piulink_ext(op: u32, val: u32, signals: &Signals) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    if matches!(op, 0 | 1 | 3) {
+        if op == 1 && val > crate::platform::linux::bitrate_limit() {
+            return Some(0);
+        }
+        let mut slot = signals.live_encoder.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(live) = slot.as_mut() {
+            if op == 0 { return Some(5); }
+            match live.change(op, val) {
+                Ok(ack) => {
+                    signals.encoder_bitrate_kbps.store(live.rate(), Ordering::Release);
+                    return Some(ack);
+                }
+                Err(_) => *slot = None,
+            }
+        }
+    }
     match (op, val) {
+        // FFmpeg subprocesses support the cursor capability but not live
+        // bitrate changes. Never acknowledge a rate that was not applied.
         (0, _) => Some(4),
+        (2, 2) => Some(signals.encoder_bitrate_kbps.load(Ordering::Acquire)),
         (2 | 4, 0 | 1) => {
             let hide = val == 1;
             signals.cursor_hidden.store(hide, Ordering::Release);
             signals.cursor_dirty.store(true, Ordering::Release);
             Some(if hide { 1 } else { 2 })
         }
-        (1 | 3, _) | (2, 2) | (6 | 7, 0 | 1) => Some(0),
+        (1 | 3, _) | (6 | 7, 0 | 1) => Some(0),
         _ => None,
     }
 }
@@ -567,10 +675,17 @@ fn serve(
 ) -> io::Result<()> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let mut selected = None;
+    let mut migration = None;
     let mut received = Sequences::default();
     let mut server_sequence = 0u32;
     while !signals.stopped.load(Ordering::Acquire) {
         let connected = signals.connected.load(Ordering::Acquire);
+        if let Some((peer, expires)) = migration {
+            if Instant::now() >= expires {
+                host.peer_mut(peer).disconnect_now(0);
+                migration = None;
+            }
+        }
         if !connected {
             let now = Instant::now();
             if now >= deadline {
@@ -599,6 +714,8 @@ fn serve(
                 if selected.is_none() && data == token {
                     host.peer_mut(peer).set_timeout(32, 15_000, 30_000);
                     selected = Some((peer, Instant::now() + AUTH_TIMEOUT));
+                } else if cfg!(target_os = "linux") && connected && data == token && migration.is_none() {
+                    migration = Some((peer, Instant::now() + AUTH_TIMEOUT));
                 } else {
                     host.peer_mut(peer).disconnect_now(0);
                 }
@@ -611,12 +728,29 @@ fn serve(
                 }
                 selected = None;
             }
-            Some(EventNoRef::Receive { peer, packet, .. })
-                if selected.is_some_and(|(selected, _)| selected == peer) =>
+            Some(EventNoRef::Disconnect { peer, .. })
+                if migration.is_some_and(|(candidate, _)| candidate == peer) =>
             {
+                migration = None;
+            }
+            Some(EventNoRef::Receive { peer, packet, .. })
+                if selected.is_some_and(|(selected, _)| selected == peer)
+                    || migration.is_some_and(|(candidate, _)| candidate == peer) =>
+            {
+                let migrating = migration.is_some_and(|(candidate, _)| candidate == peer);
                 let mut record = packet.data().to_vec();
+                // A token alone or a delayed old record cannot evict the live endpoint.
+                if migrating && record.get(4..8).is_none_or(|bytes|
+                    u32::from_le_bytes(bytes.try_into().unwrap()) <= received.newest
+                ) { continue; }
                 if let Some((sequence, kind, body)) = authenticate(key, &mut record, &mut received)
                 {
+                    if migrating {
+                        if let Some((old, _)) = selected {
+                            host.peer_mut(old).disconnect_now(0);
+                        }
+                        selected = migration.take();
+                    }
                     if !connected && signals.hdr.load(Ordering::Relaxed) {
                         let seq = server_sequence;
                         server_sequence = server_sequence.wrapping_add(1);
@@ -673,6 +807,57 @@ fn serve(
 mod ext_tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_migration_needs_both_session_token_and_fresh_authenticated_record() {
+        let key = [0x24; 16];
+        let token = 0x10203040;
+        let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let control = Control::start_with_input(local, local.into(), token, key, stop.clone(),
+            Default::default(), || Ok(|_: u32, _: &[u8]| Ok(false))).unwrap();
+        control.activate(false);
+        let connect = |ip: &str, data: u32| {
+            let mut client = Host::new(UdpSocket::bind((ip, 0)).unwrap(), HostSettings { peer_limit: 1, ..HostSettings::default() }).unwrap();
+            let peer = client.connect(control.local_addr(), 1, data).unwrap().id();
+            let end = Instant::now() + Duration::from_millis(if data == token { 1500 } else { 80 });
+            while Instant::now() < end {
+                if let Some(rusty_enet::Event::Connect { .. }) = client.service().unwrap() {
+                    return Some((client, peer));
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            None
+        };
+        assert!(connect("127.0.0.2", token + 1).is_none());
+        let mut first = connect("127.0.0.2", token).unwrap();
+        let send = |client: &mut (Host<UdpSocket>, rusty_enet::PeerID), seq, key: &[u8; 16], ok| {
+            let mut data = [0; RECORD_HEADER];
+            data[24..26].copy_from_slice(&REQUEST_IDR.to_le_bytes());
+            assert!(media_crypto::control(key, false, true, seq, &mut data));
+            client.0.peer_mut(client.1).send(0, &Packet::reliable(data.as_slice())).unwrap();
+            let end = Instant::now() + Duration::from_millis(if ok { 800 } else { 50 });
+            let mut got = false;
+            while Instant::now() < end {
+                let _ = client.0.service().unwrap();
+                if control.take_keyframe_request() { got = true; break; }
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(got, ok);
+        };
+        send(&mut first, 1, &[1; 16], false);
+        assert!(!control.connected());
+        send(&mut first, 1, &key, true);
+        let mut second = connect("127.0.0.3", token).unwrap();
+        send(&mut second, 2, &[1; 16], false);
+        send(&mut second, 1, &key, false);
+        send(&mut first, 2, &key, true);
+        send(&mut second, 3, &key, true);
+        send(&mut second, 4, &key, true);
+        assert!(!stop.load(Ordering::Acquire));
+        control.stop();
+    }
+
     #[test]
     fn piulink_ext_replies_zero_ack_for_unsupported_bitrate_and_power_ops() {
         let signals = Signals {
@@ -681,6 +866,9 @@ mod ext_tests {
             hdr: AtomicBool::new(false),
             connected: AtomicBool::new(true),
             keyframe: AtomicBool::new(false),
+            encoder_bitrate_kbps: AtomicU32::new(0),
+            #[cfg(target_os = "linux")]
+            live_encoder: Mutex::new(None),
             cursor_hidden: AtomicBool::new(false),
             cursor_dirty: AtomicBool::new(false),
         };
@@ -688,6 +876,10 @@ mod ext_tests {
         assert_eq!(handle_piulink_ext(1, 20_000, &signals), Some(0));
         assert_eq!(handle_piulink_ext(1, 0, &signals), Some(0));
         assert_eq!(handle_piulink_ext(2, 2, &signals), Some(0));
+        signals.encoder_bitrate_kbps.store(8_000, Ordering::Release);
+        assert_eq!(handle_piulink_ext(2, 2, &signals), Some(8_000));
+        assert_eq!(handle_piulink_ext(1, 12_000, &signals), Some(0));
+        assert_eq!(handle_piulink_ext(2, 2, &signals), Some(8_000));
         assert_eq!(handle_piulink_ext(3, 1, &signals), Some(0));
         assert_eq!(handle_piulink_ext(3, 0, &signals), Some(0));
         assert_eq!(handle_piulink_ext(6, 1, &signals), Some(0));

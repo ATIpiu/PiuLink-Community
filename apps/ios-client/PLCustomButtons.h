@@ -66,6 +66,10 @@ typedef NS_ENUM(NSInteger, PLCameraLookPadMode) {
 @property (nonatomic, weak, nullable) UIViewController *presenter;
 @property (nonatomic, assign) BOOL buttonsVisible;
 @property (nonatomic, assign, readonly) BOOL editing;
+@property (nonatomic, assign) CGFloat topReservedHeight;
+@property (nonatomic, assign) CGFloat bottomReservedHeight;
+@property (nonatomic, assign) CGRect leftObstacleRect;
+@property (nonatomic, assign) CGRect rightObstacleRect;
 @property (nonatomic, assign, readonly) NSUInteger buttonCount;
 @property (nonatomic, strong, readonly) PLCameraLookPadConfig *cameraLookConfig;
 

@@ -47,14 +47,78 @@
             android:textSize="14sp" />
     </LinearLayout>
 
-    <com.journeyapps.barcodescanner.DecoratedBarcodeView
-        android:id="@+id/inviteCamera"
+    <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_weight="1"
-        app:zxing_preview_scaling_strategy="centerCrop" />
+        android:layout_weight="1">
+
+        <com.journeyapps.barcodescanner.DecoratedBarcodeView
+            android:id="@+id/inviteCamera"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            app:zxing_preview_scaling_strategy="centerCrop" />
+
+        <LinearLayout
+            android:id="@+id/scanPermissionPanel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:layout_marginHorizontal="24dp"
+            android:background="@drawable/bg_detail_row_single"
+            android:gravity="center_horizontal"
+            android:orientation="vertical"
+            android:padding="22dp"
+            android:visibility="gone">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:fontFamily="sans-serif-medium"
+                android:gravity="center"
+                android:text="@string/scan_camera_permission_title"
+                android:textColor="@color/piulink_text_primary"
+                android:textSize="18sp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:gravity="center"
+                android:lineSpacingExtra="2dp"
+                android:text="@string/scan_camera_permission_body"
+                android:textColor="@color/piulink_text_secondary"
+                android:textSize="14sp" />
+
+            <Button
+                android:id="@+id/scanPermissionAction"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="18dp"
+                android:background="@drawable/bg_dialog_primary"
+                android:minHeight="46dp"
+                android:stateListAnimator="@null"
+                android:text="@string/scan_camera_permission_grant"
+                android:textAllCaps="false"
+                android:textColor="@color/piulink_on_accent"
+                android:textSize="15sp" />
+
+            <Button
+                android:id="@+id/scanPermissionGallery"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/bg_dialog_secondary"
+                android:minHeight="44dp"
+                android:stateListAnimator="@null"
+                android:text="@string/scan_from_gallery"
+                android:textAllCaps="false"
+                android:textColor="@color/piulink_text_primary"
+                android:textSize="14.5sp" />
+        </LinearLayout>
+    </FrameLayout>
 
     <TextView
+        android:id="@+id/scanInviteHint"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:gravity="center"

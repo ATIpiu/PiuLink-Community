@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub(super) enum SessionKind {
     Microphone,
     FileTransfer,
+    Terminal,
 }
 
 struct RegisteredSession {

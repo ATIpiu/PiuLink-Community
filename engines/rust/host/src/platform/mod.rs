@@ -3,6 +3,8 @@ use std::process::Child;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_gst;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod linux_keysym;
 #[cfg(target_os = "linux")]
@@ -38,6 +40,8 @@ pub trait InputSink: Send {
     fn mouse_move_abs(&mut self, x: i16, y: i16, ref_w: i16, ref_h: i16);
     fn mouse_button(&mut self, down: bool, button: u8);
     fn mouse_scroll(&mut self, clicks: i16);
+    fn mouse_scroll_horizontal(&mut self, _clicks: i16) {}
+    fn input_text(&mut self, _text: &str) -> bool { false }
     fn key_event(&mut self, vk_code: u16, down: bool);
 }
 
@@ -52,6 +56,10 @@ pub trait HostPlatformBackend: Send + Sync {
             .unwrap_or_else(|| "ffmpeg".into())
     }
     fn spawn_ffmpeg_annexb(&self, req: &VideoCaptureRequest) -> Result<Child>;
+    #[cfg(target_os = "linux")]
+    fn spawn_live_video(&self, req: &VideoCaptureRequest, _live: &mut Option<linux_gst::Encoder>) -> Result<Child> {
+        self.spawn_ffmpeg_annexb(req)
+    }
     fn open_input_sink(&self, video: [u32; 2]) -> Box<dyn InputSink>;
     fn is_screen_locked(&self) -> bool {
         false

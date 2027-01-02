@@ -1,13 +1,30 @@
 package com.limelight.piulink.ssh;
 
+import androidx.core.content.ContextCompat;
+
+import com.limelight.utils.ThemedActivity;
 import com.limelight.utils.TouchDialog;
+import com.limelight.utils.UiHelper;
 
 import android.annotation.SuppressLint;
-import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
+import android.content.res.Configuration;
+import android.graphics.Typeface;
 import android.os.Bundle;
+import android.text.InputType;
+import android.text.TextUtils;
 import android.util.Base64;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.ExtractedText;
+import android.view.inputmethod.ExtractedTextRequest;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputConnectionWrapper;
 import android.webkit.*;
 import android.widget.*;
 import com.limelight.R;
@@ -15,7 +32,7 @@ import java.io.*;
 import java.util.*;
 import java.util.concurrent.*;
 
-public final class TerminalActivity extends Activity {
+public final class TerminalActivity extends ThemedActivity {
     public static final String EXTRA_COMPANION_HOST = "companion_host";
     public static final String EXTRA_COMPANION_UNIQUE_ID = "companion_unique_id";
     public static final String EXTRA_COMPANION_SESSION_ID = "companion_session_id";
@@ -25,7 +42,10 @@ public final class TerminalActivity extends Activity {
 
     private final ExecutorService work = Executors.newSingleThreadExecutor();
     private final BoundedTaskQueue writes = new BoundedTaskQueue(32);
+    private final TerminalInputBuffer.ComposingTracker composingTracker = new TerminalInputBuffer.ComposingTracker();
     private WebView web;
+    private LinearLayout toolbar;
+    private LinearLayout keyRail;
     private TextView status;
     private TextView companionBadge;
     private SshProfile profile;
@@ -47,13 +67,22 @@ public final class TerminalActivity extends Activity {
     private int generation;
     private volatile int terminalGeneration;
     private boolean ready, active;
+    private boolean shellReady;
+    private final android.os.Handler lifecycle = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable detachIdleTerminal = () -> {
+        if (!active) disconnect();
+    };
     private boolean authorizationAttempted;
     private int terminalColumns = 80, terminalRows = 24;
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        UiHelper.setLocale(this);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        int surfaceColor = ContextCompat.getColor(this, R.color.piulink_surface);
+        getWindow().setStatusBarColor(surfaceColor);
+        getWindow().setNavigationBarColor(surfaceColor);
         companionSessionId = getIntent().getStringExtra(EXTRA_COMPANION_SESSION_ID);
         companionMode = companionSessionId != null && !companionSessionId.isEmpty();
         if (companionMode) {
@@ -70,27 +99,62 @@ public final class TerminalActivity extends Activity {
         } else {
             profile = new SshProfile(getIntent().getStringExtra("host"), getIntent().getStringExtra("user"), getIntent().getIntExtra("port", 22));
         }
-        LinearLayout root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL); root.setFitsSystemWindows(true);
-        LinearLayout toolbar = new LinearLayout(this);
-        toolbar.setGravity(android.view.Gravity.CENTER_VERTICAL);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setFitsSystemWindows(true);
+        root.setBackgroundColor(0xff101113);
+
+        toolbar = new LinearLayout(this);
+        toolbar.setOrientation(LinearLayout.HORIZONTAL);
+        toolbar.setGravity(Gravity.CENTER_VERTICAL);
+        toolbar.setBackgroundColor(surfaceColor);
+        toolbar.setPadding(dp(8), dp(4), dp(10), dp(4));
+
         button(toolbar, getString(R.string.ssh_leave), this::leaveTerminal);
         button(toolbar, getString(R.string.ssh_reconnect), this::login);
         if (companionMode) {
-            button(toolbar, "远端窗口", this::openCompanionLocalWindow);
+            button(toolbar, getString(R.string.terminal_remote_window), this::openCompanionLocalWindow);
             companionBadge = new TextView(this);
-            companionBadge.setPadding(16, 6, 16, 6);
-            companionBadge.setTextSize(13);
-            companionBadge.setTypeface(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD);
+            companionBadge.setPadding(dp(8), dp(3), dp(8), dp(3));
+            companionBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            companionBadge.setSingleLine(true);
+            companionBadge.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
             updateCompanionBadge();
             toolbar.addView(companionBadge);
         } else {
-            button(toolbar, "修复连接", () -> { authorizationAttempted = false; repairAuthorization(); });
+            button(toolbar, getString(R.string.ssh_repair_connection), () -> {
+                authorizationAttempted = false;
+                repairAuthorization();
+            });
         }
-        root.addView(toolbar);
-        status = new TextView(this); status.setPadding(12, 8, 12, 8);
-        status.setText(companionMode ? companionStatusLabel("正在准备连接…") : profile.label());
-        root.addView(status);
-        web = new WebView(this);
+
+        status = new TextView(this);
+        status.setPadding(dp(8), dp(2), dp(4), dp(2));
+        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        status.setTextColor(ContextCompat.getColor(this, R.color.piulink_text_secondary));
+        status.setSingleLine(true);
+        status.setEllipsize(TextUtils.TruncateAt.END);
+        status.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
+        status.setText(companionMode
+                ? companionStatusLabel(getString(R.string.terminal_preparing))
+                : profile.label());
+        status.setOnClickListener(v -> {
+            CharSequence full = status.getText();
+            if (full != null && full.length() > 0) {
+                Toast.makeText(this, full, Toast.LENGTH_SHORT).show();
+            }
+        });
+        toolbar.addView(status, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(toolbar, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        View topDivider = new View(this);
+        topDivider.setBackgroundColor(ContextCompat.getColor(this, R.color.piulink_divider));
+        root.addView(topDivider, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
+
+        web = new TerminalWebView(this);
         web.setBackgroundColor(0xff101113);
         WebSettings settings = web.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -124,17 +188,225 @@ public final class TerminalActivity extends Activity {
             }
         });
         root.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        View bottomDivider = new View(this);
+        bottomDivider.setBackgroundColor(ContextCompat.getColor(this, R.color.piulink_divider));
+        root.addView(bottomDivider, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
+
         HorizontalScrollView keys = new HorizontalScrollView(this);
-        LinearLayout rail = new LinearLayout(this);
+        keys.setHorizontalScrollBarEnabled(false);
+        keys.setBackgroundColor(surfaceColor);
+        keyRail = new LinearLayout(this);
+        keyRail.setOrientation(LinearLayout.HORIZONTAL);
+        keyRail.setGravity(Gravity.CENTER_VERTICAL);
+        keyRail.setPadding(dp(6), dp(3), dp(6), dp(3));
         String[] labels = {"Esc", "Tab", "Ctrl-C", "Ctrl-D", "Ctrl-B", "↑", "↓", "←", "→"};
         String[] codes = {"\u001b", "\t", "\u0003", "\u0004", "\u0002", "\u001b[A", "\u001b[B", "\u001b[D", "\u001b[C"};
-        for (int i = 0; i < labels.length; i++) { final String code = codes[i]; button(rail, labels[i], () -> send(code)); }
-        keys.addView(rail); root.addView(keys); setContentView(root);
+        for (int i = 0; i < labels.length; i++) {
+            final String code = codes[i];
+            keyButton(keyRail, labels[i], () -> {
+                composingTracker.reset();
+                send(code);
+            });
+        }
+        keys.addView(keyRail);
+        root.addView(keys, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        setContentView(root);
+        applyCompactMetricsForConfig(getResources().getConfiguration());
         web.loadUrl("https://terminal.piulink.invalid/terminal/index.html");
     }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        applyCompactMetricsForConfig(newConfig);
+    }
+
+    private void applyCompactMetricsForConfig(Configuration config) {
+        boolean landscape = config != null && config.orientation == Configuration.ORIENTATION_LANDSCAPE;
+        int vPad = dp(landscape ? 2 : 4);
+        int btnHeight = dp(landscape ? 30 : 36);
+        if (toolbar != null) {
+            toolbar.setPadding(dp(8), vPad, dp(10), vPad);
+            for (int i = 0; i < toolbar.getChildCount(); i++) {
+                View child = toolbar.getChildAt(i);
+                if (child instanceof Button) {
+                    ((Button) child).setMinHeight(btnHeight);
+                    child.setMinimumHeight(btnHeight);
+                }
+            }
+        }
+        if (keyRail != null) {
+            keyRail.setPadding(dp(6), dp(landscape ? 1 : 3), dp(6), dp(landscape ? 1 : 3));
+            int keyHeight = dp(landscape ? 28 : 34);
+            for (int i = 0; i < keyRail.getChildCount(); i++) {
+                View child = keyRail.getChildAt(i);
+                if (child instanceof Button) {
+                    ((Button) child).setMinHeight(keyHeight);
+                    child.setMinimumHeight(keyHeight);
+                }
+            }
+        }
+        if (companionBadge != null) {
+            companionBadge.setVisibility(landscape ? View.GONE : View.VISIBLE);
+        }
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
     private void button(LinearLayout parent, String label, Runnable action) {
-        Button button = new Button(this); button.setText(label); button.setMinWidth(0);
-        button.setOnClickListener(v -> action.run()); parent.addView(button);
+        Button button = new Button(this);
+        button.setText(label);
+        button.setAllCaps(false);
+        button.setSingleLine(true);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        button.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        button.setTextColor(ContextCompat.getColor(this, R.color.piulink_text_primary));
+        button.setBackgroundResource(R.drawable.bg_dialog_choice);
+        button.setMinWidth(0);
+        button.setMinimumWidth(0);
+        button.setMinHeight(dp(34));
+        button.setMinimumHeight(dp(34));
+        button.setPadding(dp(10), dp(2), dp(10), dp(2));
+        button.setStateListAnimator(null);
+        button.setOnClickListener(v -> action.run());
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMarginEnd(dp(4));
+        parent.addView(button, lp);
+    }
+
+    private void keyButton(LinearLayout parent, String label, Runnable action) {
+        Button button = new Button(this);
+        button.setText(label);
+        button.setAllCaps(false);
+        button.setSingleLine(true);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        button.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        button.setTextColor(ContextCompat.getColor(this, R.color.piulink_text_primary));
+        button.setBackgroundResource(R.drawable.bg_dialog_choice);
+        button.setMinWidth(dp(40));
+        button.setMinimumWidth(dp(40));
+        button.setMinHeight(dp(32));
+        button.setMinimumHeight(dp(32));
+        button.setPadding(dp(10), dp(2), dp(10), dp(2));
+        button.setStateListAnimator(null);
+        button.setOnClickListener(v -> action.run());
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMarginEnd(dp(4));
+        parent.addView(button, lp);
+    }
+
+    private final class TerminalWebView extends WebView {
+        TerminalWebView(Context context) {
+            super(context);
+        }
+
+        @Override
+        public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+            InputConnection base = super.onCreateInputConnection(outAttrs);
+            if (outAttrs != null) {
+                outAttrs.inputType = InputType.TYPE_CLASS_TEXT
+                        | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                        | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+                outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN
+                        | EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                        | EditorInfo.IME_ACTION_NONE;
+            }
+            if (base == null) {
+                return null;
+            }
+            return new InputConnectionWrapper(base, false) {
+                @Override
+                public boolean setComposingText(CharSequence text, int newCursorPosition) {
+                    String delta = composingTracker.onComposingText(text);
+                    if (!delta.isEmpty()) {
+                        send(delta);
+                    }
+                    return true;
+                }
+
+                @Override
+                public boolean commitText(CharSequence text, int newCursorPosition) {
+                    String delta = composingTracker.onCommitText(text);
+                    if (!delta.isEmpty()) {
+                        send("\n".equals(delta) ? "\r" : delta);
+                    }
+                    return true;
+                }
+
+                @Override
+                public boolean finishComposingText() {
+                    composingTracker.onFinishComposing();
+                    return true;
+                }
+
+                @Override
+                public boolean setComposingRegion(int start, int end) {
+                    composingTracker.reset();
+                    return true;
+                }
+
+                @Override
+                public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+                    if (beforeLength > 0 && afterLength == 0) {
+                        String delta = composingTracker.onDeleteSurrounding(beforeLength, 0);
+                        if (!delta.isEmpty()) {
+                            send(delta);
+                        }
+                        return true;
+                    }
+                    return super.deleteSurroundingText(beforeLength, afterLength);
+                }
+
+                @Override
+                public CharSequence getTextBeforeCursor(int n, int flags) {
+                    return "";
+                }
+
+                @Override
+                public CharSequence getTextAfterCursor(int n, int flags) {
+                    return "";
+                }
+
+                @Override
+                public ExtractedText getExtractedText(ExtractedTextRequest request, int flags) {
+                    ExtractedText empty = new ExtractedText();
+                    empty.text = "";
+                    empty.startOffset = 0;
+                    empty.selectionStart = 0;
+                    empty.selectionEnd = 0;
+                    return empty;
+                }
+
+                @Override
+                public boolean performEditorAction(int editorAction) {
+                    composingTracker.onFinishComposing();
+                    send("\r");
+                    return true;
+                }
+
+                @Override
+                public boolean sendKeyEvent(KeyEvent event) {
+                    if (event != null && event.getAction() == KeyEvent.ACTION_DOWN) {
+                        if (event.getKeyCode() == KeyEvent.KEYCODE_DEL && composingTracker.hasActiveComposing()) {
+                            String delta = composingTracker.onDeleteSurrounding(1, 0);
+                            if (!delta.isEmpty()) {
+                                send(delta);
+                            }
+                            return true;
+                        }
+                        composingTracker.onFinishComposing();
+                    }
+                    return super.sendKeyEvent(event);
+                }
+            };
+        }
     }
     @Override public void onBackPressed() {
         leaveTerminal();
@@ -150,7 +422,10 @@ public final class TerminalActivity extends Activity {
         return "admin".equalsIgnoreCase(companionModeName);
     }
     private String companionBadgeText() {
-        return "#" + companionShortId + " [" + (isCompanionAdmin() ? "管理员" : "标准") + "]";
+        String modeLabel = getString(isCompanionAdmin()
+                ? R.string.terminal_mode_admin
+                : R.string.terminal_mode_standard);
+        return "#" + companionShortId + " [" + modeLabel + "]";
     }
     private String companionStatusLabel(String stateText) {
         StringBuilder sb = new StringBuilder();
@@ -167,7 +442,7 @@ public final class TerminalActivity extends Activity {
     }
     private void openCompanionLocalWindow() {
         if (!companionMode || isFinishing() || isDestroyed()) return;
-        Toast.makeText(this, "正在打开远端终端窗口…", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, R.string.terminal_opening_remote_window, Toast.LENGTH_SHORT).show();
         final java.lang.ref.WeakReference<TerminalActivity> selfRef = new java.lang.ref.WeakReference<>(this);
         final String host = companionHost;
         final String uid = companionUniqueId;
@@ -181,14 +456,15 @@ public final class TerminalActivity extends Activity {
                 act.runOnUiThread(() -> {
                     TerminalActivity cur = selfRef.get();
                     if (cur != null && !cur.isFinishing() && !cur.isDestroyed()) {
-                        Toast.makeText(cur, "已在远端电脑打开终端窗口 #" + shortId, Toast.LENGTH_SHORT).show();
+                        Toast.makeText(cur, cur.getString(R.string.terminal_opened_remote_window, shortId), Toast.LENGTH_SHORT).show();
                     }
                 });
             } catch (Exception e) {
                 act.runOnUiThread(() -> {
                     TerminalActivity cur = selfRef.get();
                     if (cur != null && !cur.isFinishing() && !cur.isDestroyed()) {
-                        Toast.makeText(cur, "打开远端窗口失败：" + (e.getMessage() != null ? e.getMessage() : "请重试"), Toast.LENGTH_LONG).show();
+                        String detail = e.getMessage() != null ? e.getMessage() : cur.getString(R.string.terminal_please_retry);
+                        Toast.makeText(cur, cur.getString(R.string.terminal_open_remote_window_failed, detail), Toast.LENGTH_LONG).show();
                     }
                 });
             }
@@ -196,12 +472,21 @@ public final class TerminalActivity extends Activity {
     }
     @Override protected void onStart() {
         super.onStart(); active = true;
-        if (ready) web.post(this::login);
+        lifecycle.removeCallbacks(detachIdleTerminal);
+        if (ready && connection == null) web.post(this::login);
     }
     @Override protected void onStop() {
-        active = false; disconnect();
+        active = false;
+        if (shellReady && connection != null && !isFinishing()) {
+            lifecycle.postDelayed(detachIdleTerminal, 30_000L);
+            super.onStop();
+            return;
+        }
+        disconnect();
         if (dialog != null) dialog.dismiss();
-        status.setText(companionMode ? companionStatusLabel("已断开（远端会话保持运行）") : getString(R.string.ssh_detached));
+        status.setText(companionMode
+                ? companionStatusLabel(getString(R.string.terminal_detached_running))
+                : getString(R.string.ssh_detached));
         super.onStop();
     }
     @Override protected void onDestroy() {
@@ -214,6 +499,9 @@ public final class TerminalActivity extends Activity {
     }
 
     private void disconnect() {
+        lifecycle.removeCallbacks(detachIdleTerminal);
+        shellReady = false;
+        composingTracker.reset();
         writes.clearPending();
         generation++; terminalGeneration++;
         outputGate.reset(terminalGeneration);
@@ -236,7 +524,7 @@ public final class TerminalActivity extends Activity {
             connectCompanion(token);
             return;
         }
-        status.setText("正在使用设备密钥连接…");
+        status.setText(R.string.ssh_connecting_key);
         work.execute(() -> {
             try (DeviceSshIdentity identity = DeviceSshIdentity.load(this)) {
                 // Profiles created from the terminal tab predate platform metadata.
@@ -269,7 +557,7 @@ public final class TerminalActivity extends Activity {
         disconnect();
         final int token = generation;
         authorizationAttempted = true;
-        status.setText("正在修复电脑连接，请在电脑上确认此设备…");
+        status.setText(R.string.ssh_repairing_wait_pc);
         work.execute(() -> {
             java.net.HttpURLConnection request = null;
             try (DeviceSshIdentity identity = DeviceSshIdentity.load(this)) {
@@ -278,7 +566,9 @@ public final class TerminalActivity extends Activity {
                 request = ComputerSsh.openCompanionRequest(this, profile.host, "/v1/ssh/authorize", null,
                         "POST", body, 7000, 120000, this::setActiveHttp);
                 int code = request.getResponseCode();
-                if (code != 200) throw new IOException(code == 403 ? "电脑未允许连接，请确认后重试。" : "电脑授权服务暂不可用 (HTTP " + code + ")");
+                if (code != 200) throw new IOException(code == 403
+                        ? getString(R.string.ssh_repair_denied)
+                        : getString(R.string.ssh_repair_http_error, code));
                 String responseText;
                 try (InputStream in = request.getInputStream()) {
                     responseText = ComputerSsh.readBoundedUtf8(in);
@@ -299,7 +589,7 @@ public final class TerminalActivity extends Activity {
                     getSharedPreferences("ssh_platform", 0).edit().putBoolean(profile.host, windows).apply();
                     login();
                 });
-            } catch (Exception error) { later(token, () -> status.setText("连接修复未完成：" + error.getMessage() + "。点击修复连接重试。")); }
+            } catch (Exception error) { later(token, () -> status.setText(getString(R.string.ssh_repair_incomplete, String.valueOf(error.getMessage())))); }
             finally { activeHttp = null; if (request != null) request.disconnect(); }
         });
     }
@@ -323,7 +613,7 @@ public final class TerminalActivity extends Activity {
                     @Override public void onExit(int exitCode) {
                         later(token, () -> {
                             companionSessionExited = true;
-                            status.setText(companionStatusLabel("会话已结束 (退出码 " + exitCode + ")"));
+                            status.setText(companionStatusLabel(getString(R.string.terminal_exited_code, exitCode)));
                         });
                     }
                 });
@@ -347,12 +637,13 @@ public final class TerminalActivity extends Activity {
         String detail = e.getMessage() != null && !e.getMessage().isEmpty()
                 ? e.getMessage()
                 : e.getClass().getSimpleName();
-        status.setText(companionStatusLabel("连接失败：" + detail));
+        status.setText(companionStatusLabel(getString(R.string.terminal_connect_failed, detail)));
     }
     private void connect(byte[] key) {
         final int token = generation;
         TerminalTransport ssh;
-        ssh = new SshConnection();
+        ssh = new SshConnection(getIntent().getBooleanExtra("windows_account",
+                getSharedPreferences("ssh_platform", 0).getBoolean(profile.host, false)));
         connection = ssh;
         // Cache WebView dimensions even when its first resize preceded login.
         ssh.resize(terminalColumns, terminalRows);
@@ -404,6 +695,7 @@ public final class TerminalActivity extends Activity {
         InputStream stream = ssh.openShell(!companionMode && getIntent().getBooleanExtra("windows_account", getSharedPreferences("ssh_platform", 0).getBoolean(profile.host, false)));
         later(token, () -> {
             if (terminalGeneration == streamToken) {
+                shellReady = true;
                 web.evaluateJavascript("resetTerminal()", null);
                 status.setText(companionMode
                         ? companionStatusLabel(getString(R.string.ssh_connected))
@@ -417,8 +709,8 @@ public final class TerminalActivity extends Activity {
                     String encoded = Base64.encodeToString(buffer, 0, count, Base64.NO_WRAP);
                     TerminalOutputGate.Frame frame = outputGate.begin(streamToken);
                     if (frame == null) break;
-                    later(token, () -> {
-                        if (terminalGeneration == streamToken) web.evaluateJavascript("receive('" + encoded + "'," + frame.id + ")", null);
+                    runOnUiThread(() -> {
+                        if (generation == token && terminalGeneration == streamToken && !isFinishing()) web.evaluateJavascript("receive('" + encoded + "'," + frame.id + ")", null);
                         else outputGate.acknowledge(frame.id);
                     });
                     if (!frame.rendered.await(10, TimeUnit.SECONDS)) throw new IOException("Terminal rendering timed out");
@@ -428,11 +720,13 @@ public final class TerminalActivity extends Activity {
                         if (ssh.sessionEnded()) {
                             companionSessionExited = true;
                             Integer code = ssh instanceof CompanionTerminalTransport ? ((CompanionTerminalTransport) ssh).getExitCode() : null;
-                            status.setText(companionStatusLabel(code != null ? "会话已结束 (退出码 " + code + ")" : "会话已结束"));
+                            status.setText(companionStatusLabel(code != null
+                                    ? getString(R.string.terminal_exited_code, code)
+                                    : getString(R.string.terminal_exited)));
                         } else {
-                            status.setText(companionStatusLabel("已断开（远端会话保持运行）"));
+                            status.setText(companionStatusLabel(getString(R.string.terminal_detached_running)));
                         }
-                    } else if (ssh.sessionEnded()) status.setText("PowerShell 会话已结束。点击重连将打开新会话。");
+                    } else if (ssh.sessionEnded()) status.setText(R.string.ssh_powershell_ended);
                     else status.setText(R.string.ssh_detached);
                 }});
             } catch (Exception e) {
@@ -443,7 +737,12 @@ public final class TerminalActivity extends Activity {
             }
             finally {
                 ssh.close();
-                later(token, () -> { if (connection == ssh) connection = null; });
+                runOnUiThread(() -> {
+                    if (generation == token && connection == ssh) {
+                        shellReady = false;
+                        connection = null;
+                    }
+                });
             }
         }, "ssh-output").start();
     }

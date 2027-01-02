@@ -19,10 +19,21 @@ fn microphone_requires_the_windows_upgrade_and_single_exact_session_header() {
             .microphone_session,
         Some(session),
     );
+    assert_eq!(
+        request(
+            "1.1",
+            &headers.replace("UpGrAdE", "keep-alive, Upgrade"),
+            ""
+        )
+        .ok()
+        .unwrap()
+        .microphone_session,
+        Some(session),
+    );
     for (version, headers, body) in [
         ("1.0", headers.clone(), ""),
         ("1.1", headers.replace(MICROPHONE_UPGRADE, "unknown"), ""),
-        ("1.1", headers.replace("UpGrAdE", "keep-alive, Upgrade"), ""),
+        ("1.1", headers.replace("UpGrAdE", "keep-alive"), ""),
         (
             "1.1",
             headers.replace(&session.to_string(), &session.simple().to_string()),
@@ -85,8 +96,7 @@ fn microphone_claim_stays_exclusive_until_its_transport_closes() {
     assert!(device.claim().is_some());
 }
 
-#[test]
-fn microphone_tls_upgrade_accepts_pcm_only_for_the_live_owner_and_closes_after_revocation() {
+fn paired_tls_profiles() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let fixture = tempfile::tempdir().unwrap();
     let certificate_config = fixture.path().join("fixture.cnf");
     fs::write(
@@ -130,6 +140,12 @@ fn microphone_tls_upgrade_accepts_pcm_only_for_the_live_owner_and_closes_after_r
     };
     let host_profile = make_profile("host");
     let client_profile = make_profile("client");
+    (fixture, host_profile, client_profile)
+}
+
+#[test]
+fn microphone_tls_upgrade_accepts_pcm_only_for_the_live_owner_and_closes_after_revocation() {
+    let (fixture, host_profile, client_profile) = paired_tls_profiles();
     let client_pem = fs::read(client_profile.join("host.pem")).unwrap();
     let client_cert = crate::identity::certificate(&client_pem).unwrap();
     let identity = Identity::open(&host_profile).unwrap();
@@ -156,20 +172,28 @@ fn microphone_tls_upgrade_accepts_pcm_only_for_the_live_owner_and_closes_after_r
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
     let mut host = fixture_host(identity, &host_profile);
     let uid = microphone::SUPPORTED_UID;
-    host.microphone = Some(RemoteMicrophone {
-        name: microphone::device(&helper, uid).unwrap().unwrap(),
-        helper,
-        uid: uid.into(),
-        default_input_route: Some(host_profile.join(microphone::ROUTE_JOURNAL)),
-        claimed: AtomicBool::new(false),
-        active: AtomicBool::new(false),
-        use_probe: Mutex::new(None),
-    });
+    let late_helper = fixture.path().join("installed-later");
+    assert!(host.ready_microphone().is_none());
+    host.microphone_auto = Some((late_helper.clone(), Some(host_profile.join(microphone::ROUTE_JOURNAL))));
+    assert!(host.ready_microphone().is_none());
+    fs::rename(&helper, &late_helper).unwrap();
+    assert_eq!(host.ready_microphone().unwrap().uid, uid);
     let host = Arc::new(host);
     let route = host_profile.join(microphone::ROUTE_JOURNAL);
     let address = network::loopback_v4();
     let channel = observed_channel(client_cert.as_ref(), address, address, Protocol::Companion);
     let session = Uuid::new_v4();
+
+    let caps = CompanionRequest {
+        method: "GET".into(), path: "/v1/capabilities".into(),
+        body: Zeroizing::new(Vec::new()), microphone_session: None,
+    };
+    let (status, features) = host.companion_response(&caps, channel, client_cert.as_ref()).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(features["terminal"], false);
+    assert_eq!(features["transferUpload"], host.ready_file_transfers().is_some());
+    assert_eq!(features["fileReceiverPort"], host.files.as_ref().unwrap().port);
+    assert_eq!(host.companion_response(&caps, channel, server_cert.as_ref()).unwrap().0, 403);
 
     let mut roots = rustls::RootCertStore::empty();
     roots.add(server_cert).unwrap();
@@ -707,4 +731,247 @@ fn tunnel_display_lease_accepts_ipv4_and_ipv6_loopback_families_without_403() {
         true,
     );
     assert!(consumed.is_some());
+}
+
+#[test]
+fn transfer_routes_enforce_permanent_trust_authorized_roots_and_joint_diagnostics_upload() {
+    std::env::set_var("PIULINK_DISABLE_JOINT_DIAG_NET", "1");
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("host");
+    let host = fixture_host(prepare_profile(&profile).unwrap(), &profile);
+    host.authority
+        .configure(true, Some("HostPass#2026"))
+        .unwrap();
+
+    let inbox_dir = host.files.as_ref().unwrap().inbox.clone();
+    fs::create_dir_all(&inbox_dir).unwrap();
+    let safe_file = inbox_dir.join("welcome.txt");
+    fs::write(&safe_file, b"safe inbox payload").unwrap();
+    let hidden_ssh = inbox_dir.join(".ssh");
+    fs::create_dir_all(&hidden_ssh).unwrap();
+    let hidden_key = hidden_ssh.join("id_ed25519");
+    fs::write(&hidden_key, b"PRIVATE KEY").unwrap();
+    let outside_secret = directory.path().join("outside-secret.txt");
+    fs::write(&outside_secret, b"OUTSIDE").unwrap();
+    let escape_link = inbox_dir.join("escape.txt");
+    std::os::unix::fs::symlink(&outside_secret, &escape_link).unwrap();
+
+    // 1. Temporary / device-access-only peer (not permanently trusted)
+    let guest_identity = prepare_profile(&directory.path().join("guest-client")).unwrap();
+    host.identity
+        .authorize_device_access(
+            std::str::from_utf8(&guest_identity.public_pem).unwrap(),
+            "Temp Guest",
+        )
+        .unwrap();
+    let guest_cert = crate::identity::certificate(&guest_identity.public_pem).unwrap();
+    let loopback = network::loopback_v4();
+    let guest_channel =
+        observed_channel(guest_cert.as_ref(), loopback, loopback, Protocol::Companion);
+
+    let roots_req = CompanionRequest {
+        method: "GET".into(),
+        path: "/v1/transfer/roots".into(),
+        body: Zeroizing::new(Vec::new()),
+        microphone_session: None,
+    };
+    let (status, guest_roots_body) = host
+        .companion_response(&roots_req, guest_channel, guest_cert.as_ref())
+        .unwrap();
+    assert_eq!(status, 200);
+    let guest_roots = guest_roots_body["roots"].as_array().unwrap();
+    assert!(guest_roots.iter().all(|r| r["kind"] == "inbox"));
+    assert!(guest_roots.iter().all(|r| r["path"] != "/"));
+
+    let list_inbox_req = CompanionRequest {
+        method: "POST".into(),
+        path: "/v1/transfer/list".into(),
+        body: Zeroizing::new(
+            serde_json::to_vec(&json!({ "path": inbox_dir.to_str().unwrap() })).unwrap(),
+        ),
+        microphone_session: None,
+    };
+    assert_eq!(
+        host.companion_response(&list_inbox_req, guest_channel, guest_cert.as_ref())
+            .unwrap(),
+        (403, json!({"error": "permanent_trust_required"}))
+    );
+
+    // 2. Permanently trusted peer
+    let trusted_identity = prepare_profile(&directory.path().join("trusted-client")).unwrap();
+    host.identity
+        .authorize_named(
+            std::str::from_utf8(&trusted_identity.public_pem).unwrap(),
+            "Trusted Mac",
+        )
+        .unwrap();
+    let trusted_cert = crate::identity::certificate(&trusted_identity.public_pem).unwrap();
+    host.authority
+        .grant_trust_for_paired(certificate_owner(trusted_cert.as_ref()), "Trusted Mac")
+        .unwrap();
+    let trusted_channel = observed_channel(
+        trusted_cert.as_ref(),
+        loopback,
+        loopback,
+        Protocol::Companion,
+    );
+
+    assert!(!host.inbox_upload_authorized(guest_channel, guest_cert.as_ref()));
+    assert!(host.inbox_upload_authorized(trusted_channel, trusted_cert.as_ref()));
+    let mut ssh = CompanionRequest {
+        method: "GET".into(),
+        path: "/v1/ssh".into(),
+        body: Zeroizing::new(Vec::new()),
+        microphone_session: None,
+    };
+    let (status, body) = host.companion_response(&ssh, guest_channel, guest_cert.as_ref()).unwrap();
+    assert_eq!(status, 403);
+    assert!(body.get("username").is_none());
+    let (status, body) = host.companion_response(&ssh, trusted_channel, trusted_cert.as_ref()).unwrap();
+    match status {
+        200 => {
+            assert_eq!(body["enabled"], true);
+            assert_eq!(body["port"], 22);
+            assert!(body["username"].as_str().is_some_and(|user| !user.is_empty() && user != "root"));
+        }
+        503 => {
+            assert_eq!(body["enabled"], false);
+            assert!(body.get("username").is_none());
+            assert!(body.get("port").is_none());
+        }
+        _ => panic!("unexpected ssh availability status {status}"),
+    }
+    ssh.path = "/v1/terminal/sessions".into();
+    let (status, body) = host.companion_response(&ssh, trusted_channel, trusted_cert.as_ref()).unwrap();
+    assert_eq!(status, 404);
+    assert_eq!(body["sshProfile"], "/v1/ssh");
+    let (status, trusted_roots_body) = host
+        .companion_response(&roots_req, trusted_channel, trusted_cert.as_ref())
+        .unwrap();
+    assert_eq!(status, 200);
+    let trusted_roots = trusted_roots_body["roots"].as_array().unwrap();
+    let home_str = env::var("HOME").unwrap_or_default();
+    for root in trusted_roots {
+        let p = root["path"].as_str().unwrap();
+        assert_ne!(p, "/", "must never expose system root /");
+        if !home_str.is_empty() {
+            assert_ne!(p, home_str, "must never expose bare $HOME");
+        }
+    }
+
+    let (list_status, list_body) = host
+        .companion_response(&list_inbox_req, trusted_channel, trusted_cert.as_ref())
+        .unwrap();
+    assert_eq!(list_status, 200);
+    let entries = list_body["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["name"], "welcome.txt");
+    assert!(list_body["parent"].is_null());
+
+    for forbidden_path in [
+        "/",
+        outside_secret.to_str().unwrap(),
+        hidden_key.to_str().unwrap(),
+        escape_link.to_str().unwrap(),
+        profile.to_str().unwrap(),
+    ] {
+        let bad_req = CompanionRequest {
+            method: "POST".into(),
+            path: "/v1/transfer/list".into(),
+            body: Zeroizing::new(serde_json::to_vec(&json!({ "path": forbidden_path })).unwrap()),
+            microphone_session: None,
+        };
+        let (st, err_val) = host
+            .companion_response(&bad_req, trusted_channel, trusted_cert.as_ref())
+            .unwrap();
+        assert_eq!((st, &err_val), (403, &json!({"error": "access_denied"})));
+    }
+
+    // 3. Joint diagnostics upload endpoint
+    let diag_req = CompanionRequest {
+        method: "POST".into(),
+        path: "/v1/diagnostics/upload".into(),
+        body: Zeroizing::new(
+            serde_json::to_vec(&json!({
+                "correlationId": "deadbeef001122334455",
+                "clientPlatform": "macos-client",
+                "clientReportId": "deadbeef001122334455"
+            }))
+            .unwrap(),
+        ),
+        microphone_session: None,
+    };
+    let (diag_status, diag_body) = host
+        .companion_response(&diag_req, trusted_channel, trusted_cert.as_ref())
+        .unwrap();
+    assert_eq!(diag_status, 200);
+    assert_eq!(
+        diag_body,
+        json!({
+            "ok": true,
+            "accepted": true,
+            "correlationId": "deadbeef001122334455",
+            "hostPlatform": "macos-host"
+        })
+    );
+}
+
+#[test]
+fn companion_upload_streams_only_to_configured_inbox_with_permanent_trust() {
+    let (_fixture, host_profile, client_profile) = paired_tls_profiles();
+    let client_pem = fs::read(client_profile.join("host.pem")).unwrap();
+    let client_cert = crate::identity::certificate(&client_pem).unwrap();
+    let identity = Identity::open(&host_profile).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(crate::identity::certificate(&identity.public_pem).unwrap()).unwrap();
+    identity.authorize_named(std::str::from_utf8(&client_pem).unwrap(), "Upload fixture").unwrap();
+    let host = Arc::new(fixture_host(identity, &host_profile));
+    let inbox = host.files.as_ref().unwrap().inbox.clone();
+    let pem = fs::read(client_profile.join("host-key.pem")).unwrap();
+    let key = rustls_pemfile::private_key(&mut pem.as_slice()).unwrap().unwrap();
+    let client = Arc::new(rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(vec![client_cert.clone()], key).unwrap());
+    let send = |name: &str, payload: &[u8], expect: bool| {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let socket = TcpStream::connect(addr).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let server_host = host.clone();
+        let server = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            server_host.serve(socket, Protocol::Companion).unwrap();
+        });
+        let mut stream = StreamOwned::new(
+            rustls::ClientConnection::new(client.clone(), "localhost".try_into().unwrap()).unwrap(),
+            socket,
+        );
+        let header = if expect { "Expect: 100-continue\r\n" } else { "" };
+        write!(stream, "POST /v1/transfer/upload HTTP/1.1\r\nX-PiuLink-Filename: {name}\r\nX-PiuLink-Path: /outside/escape.txt\r\n{header}Content-Length: {}\r\n\r\n", payload.len()).unwrap();
+        if expect {
+            stream.flush().unwrap();
+            let mut ack = [0; 25];
+            stream.read_exact(&mut ack).unwrap();
+            assert_eq!(&ack, b"HTTP/1.1 100 Continue\r\n\r\n");
+        }
+        stream.write_all(payload).unwrap();
+        stream.flush().unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        server.join().unwrap();
+        reply
+    };
+    let data = vec![0xa7; 196_613];
+    let filename = "%E6%B5%8B%20a%25.bin";
+    assert!(send(filename, &data, true).starts_with("HTTP/1.1 200"));
+    assert_eq!(fs::read(inbox.join("测 a%.bin")).unwrap(), data);
+    assert!(send(filename, b"other", false).starts_with("HTTP/1.1 200"));
+    assert_eq!(fs::read(inbox.join("测 a% (2).bin")).unwrap(), b"other");
+    for invalid in ["%2E%2E%2Fkey", "%5Cpath", ".hidden", "%FF", "%0D", "broken%"] {
+        assert!(send(invalid, b"", false).starts_with("HTTP/1.1 400"));
+    }
+    assert_eq!(fs::read_dir(&inbox).unwrap().count(), 2);
+    host.files.as_ref().unwrap().ready.store(false, Ordering::Release);
+    assert!(send("refused.bin", b"", false).starts_with("HTTP/1.1 503"));
+    assert!(!inbox.join("refused.bin").exists());
 }

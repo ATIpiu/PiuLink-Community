@@ -765,6 +765,26 @@ pub fn negotiate_stream_launch_with_client_size(
     prepared_request_id: Option<&str>,
     timeout: Duration,
 ) -> Result<PlayerLaunchConfig> {
+    negotiate_stream_launch_with_takeover(host, http_port, https_port, app_id, app_title,
+        prefs, live_client_size, identity, pinned_fp, prepared_request_id, timeout, false)
+}
+
+/// Only callers with explicit consent to replace an active session set this flag.
+#[allow(clippy::too_many_arguments)]
+pub fn negotiate_stream_launch_with_takeover(
+    host: &str,
+    http_port: u16,
+    https_port: u16,
+    app_id: u32,
+    app_title: &str,
+    prefs: &StreamPrefs,
+    live_client_size: Option<(u32, u32)>,
+    identity: &ClientIdentity,
+    pinned_fp: Option<[u8; 32]>,
+    prepared_request_id: Option<&str>,
+    timeout: Duration,
+    replace_session: bool,
+) -> Result<PlayerLaunchConfig> {
     let info = fetch_server_info(host, http_port, timeout).ok();
     let resume = info.as_ref().is_some_and(|s| s.current_game == app_id);
     let verb = if resume { "resume" } else { "launch" };
@@ -786,7 +806,7 @@ pub fn negotiate_stream_launch_with_client_size(
         resolve_effective_stream_resolution(prefs, live_client_size);
     let req_uuid = uuid::Uuid::new_v4().simple().to_string();
 
-    let path = build_launch_request_path_with_options(
+    let mut path = build_launch_request_path_with_options(
         verb,
         &req_uuid,
         app_id,
@@ -802,6 +822,9 @@ pub fn negotiate_stream_launch_with_client_size(
         prepared_request_id,
     );
 
+    if replace_session {
+        path.push_str("&replacesession=1");
+    }
     let body = https_get_mtls(host, https_port, &path, identity, pinned_fp, timeout)?;
 
     let doc = Document::parse(&body)

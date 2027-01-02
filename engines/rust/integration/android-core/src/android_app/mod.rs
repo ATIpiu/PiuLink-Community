@@ -88,7 +88,7 @@ impl AndroidAppEngine {
                     .map(String::from);
                 let cols = params.get("cols").and_then(|v| v.as_u64()).unwrap_or(80) as u32;
                 let rows = params.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u32;
-                let step = ssh::begin_connect_shell(
+                let step = ssh::begin_connect_with_terminal(
                     host,
                     port,
                     user,
@@ -96,6 +96,7 @@ impl AndroidAppEngine {
                     expected_host_key_b64,
                     cols,
                     rows,
+                    params.get("initialCommand").and_then(|v| v.as_str()).map(str::to_owned),
                 )?;
                 Ok(serde_json::to_value(step)?)
             }

@@ -312,6 +312,11 @@ public abstract class VirtualControllerElement extends View {
 
         FrameLayout.LayoutParams layoutParams = (FrameLayout.LayoutParams) getLayoutParams();
 
+        int width = resolveParentWidth(), height = resolveParentHeight();
+        if (width > 0 && height > 0) {
+            configuration.put("BASE_WIDTH", width);
+            configuration.put("BASE_HEIGHT", height);
+        }
         configuration.put("LEFT", layoutParams.leftMargin);
         configuration.put("TOP", layoutParams.topMargin);
         configuration.put("WIDTH", layoutParams.width);
@@ -323,10 +328,12 @@ public abstract class VirtualControllerElement extends View {
     public void loadConfiguration(JSONObject configuration) throws JSONException {
         FrameLayout.LayoutParams layoutParams = (FrameLayout.LayoutParams) getLayoutParams();
 
-        layoutParams.leftMargin = configuration.getInt("LEFT");
-        layoutParams.topMargin = configuration.getInt("TOP");
-        layoutParams.width = configuration.getInt("WIDTH");
-        layoutParams.height = configuration.getInt("HEIGHT");
+        int[] box = VirtualControllerLayoutSnapshot.restoreBox(configuration,
+                resolveParentWidth(), resolveParentHeight());
+        layoutParams.leftMargin = box[0];
+        layoutParams.topMargin = box[1];
+        layoutParams.width = box[2];
+        layoutParams.height = box[3];
         clampLayoutParams(layoutParams);
 
         requestLayout();

@@ -118,11 +118,39 @@ pub fn response(query: &str) -> (u16, Value) {
     )
 }
 
+#[test]
+fn browse_executable_directory_keeps_programs_and_filters_script_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    for name in ["run.ExE", "dos.com", "one.cmd", "two.bat", "three.ps1"] {
+        fs::write(tmp.path().join(name), []).unwrap();
+    }
+    fs::create_dir(tmp.path().join("folder")).unwrap();
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("type", "executable")
+        .append_pair("path", tmp.path().to_str().unwrap())
+        .finish();
+    let (status, body) = response(&query);
+    assert_eq!(status, 200);
+    let names: Vec<_> = body["entries"].as_array().unwrap().iter()
+        .map(|entry| entry["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["folder", "dos.com", "run.ExE"]);
+}
+
+#[test]
+fn executable_filter_lists_only_direct_launch_targets() {
+    for name in ["sample.exe", "SAMPLE.COM"] {
+        assert!(executable(Path::new(name)));
+    }
+    for name in ["sample.PS1", "sample.bat", "sample.cmd", "sample.exe.bat"] {
+        assert!(!executable(Path::new(name)));
+    }
+}
+
 fn executable(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
-            ["exe", "bat", "cmd", "com", "ps1"]
+            ["exe", "com"]
                 .iter()
                 .any(|kind| kind.eq_ignore_ascii_case(ext))
         })

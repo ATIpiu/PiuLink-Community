@@ -226,7 +226,7 @@ if ($UseThisComputersMicrophone) {
     }
     Write-Output 'PASS local upgrade guard, existing microphone binding and transactional engine replacement.'
 }
-$view = $database.OpenView('SELECT `Action`, `Type`, `Target` FROM `CustomAction`')
+$view = $database.OpenView('SELECT `Action`, `Type`, `Target`, `Source` FROM `CustomAction`')
 $view.Execute()
 $actions = @()
 $autoRegisterShare = $PublicPreview -and $packageVersion -ge [version]'0.2.229'
@@ -241,7 +241,14 @@ while ($record = $view.Fetch()) {
     $actions += $action
     if ($displayActions.ContainsKey($action)) {
         $expected = $displayActions[$action]
-        if (!$WithVirtualDisplay -or $record.IntegerData(2) -ne $expected.Type -or
+        # A display can also be installed on demand by a driver-free Host.
+        # Only its narrowly scoped uninstall action is valid without the payload.
+        $cleanup = $action -eq 'RemoveOwnedVirtualDisplay'
+        if ($cleanup -and ($record.StringData(4) -cne 'System64Folder' -or
+            $record.StringData(3) -cne ('"[System64Folder]pnputil.exe" ' + $expected.Command))) {
+            throw 'Unexpected virtual display uninstall executable or device.'
+        }
+        if ((!$WithVirtualDisplay -and !$cleanup) -or $record.IntegerData(2) -ne $expected.Type -or
             !$record.StringData(3).EndsWith($expected.Command, [StringComparison]::Ordinal)) {
             throw "Unexpected virtual display custom action: $action"
         }
@@ -286,7 +293,7 @@ if ($nativeMicrophone) { $requiredActions += @('InstallBundledMicrophone','Rollb
 foreach ($requiredAction in $requiredActions) {
     if ($requiredAction -notin $actions) { throw "Share target custom action is missing: $requiredAction" }
 }
-if ($nativeMicrophone -or $WithVirtualDisplay) {
+if ($nativeMicrophone -or $WithVirtualDisplay -or 'RemoveOwnedVirtualDisplay' -in $actions) {
     $view = $database.OpenView('SELECT `Action`, `Sequence`, `Condition` FROM `InstallExecuteSequence`')
     $view.Execute()
     $order = @{}
@@ -299,10 +306,15 @@ if ($nativeMicrophone -or $WithVirtualDisplay) {
     $sequence = @('InstallFiles')
     if ($nativeMicrophone) { $sequence += 'RollbackBundledMicrophone','InstallBundledMicrophone','CommitBundledMicrophone' }
     if ($WithVirtualDisplay) {
-        $sequence += 'RollbackBundledVirtualDisplay','InstallBundledVirtualDisplay','CommitBundledVirtualDisplay','RemoveOwnedVirtualDisplay'
+        $sequence += 'RollbackBundledVirtualDisplay','InstallBundledVirtualDisplay','CommitBundledVirtualDisplay'
+    }
+    if ('RemoveOwnedVirtualDisplay' -in $actions) {
+        $sequence += 'RemoveOwnedVirtualDisplay'
         if ($conditions['RemoveOwnedVirtualDisplay'] -ne 'Installed AND REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND PIULINK_DISPLAY_DEVICE_NAME="PiuLink Virtual Display"') {
             throw 'The virtual display removal must target the PiuLink-owned device only on complete uninstall.'
         }
+    }
+    if ($WithVirtualDisplay) {
         if ($conditions['InstallBundledVirtualDisplay'] -ne 'NOT (REMOVE~="ALL")' -or
             !$order.ContainsKey('StartServices') -or $order['InstallBundledVirtualDisplay'] -ge $order['StartServices']) {
             throw 'Virtual display provisioning must complete before starting the installed Host service.'

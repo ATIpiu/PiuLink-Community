@@ -28,6 +28,17 @@ fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
+fn is_mime_header_line(line: &str) -> bool {
+    let Some((name, _)) = line.split_once(':') else {
+        return false;
+    };
+    let name = name.trim();
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
@@ -78,9 +89,7 @@ pub(crate) fn read_mcp_message<R: BufRead>(
                 .map_err(|e| format!("Invalid JSON-RPC line: {e}"));
             return Ok(Some((parsed, FramingMode::Newline)));
         }
-        if starts_with_ignore_ascii_case(trimmed, "content-length:")
-            || starts_with_ignore_ascii_case(trimmed, "content-type:")
-        {
+        if is_mime_header_line(trimmed) {
             let mut content_length: Option<usize> = None;
             if starts_with_ignore_ascii_case(trimmed, "content-length:") {
                 let val = trimmed["content-length:".len()..].trim();
@@ -311,6 +320,29 @@ fn tools_catalog() -> Value {
                 "additionalProperties": false
             },
             "annotations": ro
+        },
+        {
+            "name": "piulink_client_discover",
+            "description": "Discover online PiuLink / GameStream Hosts on the local area network (mDNS + ARP + /24 subnet scan).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "port": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 65535,
+                        "description": "Target HTTP GameStream port (default: 48989)."
+                    },
+                    "timeoutMs": {
+                        "type": "integer",
+                        "minimum": 200,
+                        "maximum": 10000,
+                        "description": "Discovery timeout in milliseconds (default: 1500)."
+                    }
+                },
+                "additionalProperties": false
+            },
+            "annotations": ro
         }
     ])
 }
@@ -391,11 +423,14 @@ fn call_tool(name: &str, args: &Value, paths: &ClientPaths) -> Result<Value, (i6
                     true,
                 ));
             };
-            let port = match parse_optional_port_arg(args, DEFAULT_COMPANION_PORT) {
-                Ok(p) => p,
-                Err(msg) => return Ok(tool_result(json!({ "error": msg }), true)),
+            let explicit_port = match args.get("port") {
+                None | Some(Value::Null) => None,
+                Some(_) => match parse_optional_port_arg(args, DEFAULT_COMPANION_PORT) {
+                    Ok(p) => Some(p),
+                    Err(msg) => return Ok(tool_result(json!({ "error": msg }), true)),
+                },
             };
-            match cli::probe_report_json(host, port) {
+            match cli::probe_report_json_with_paths(Some(paths), host, explicit_port) {
                 Ok(report) => Ok(tool_result(report, false)),
                 Err(err) => Ok(tool_result(json!({ "error": err.to_string() }), true)),
             }
@@ -434,6 +469,28 @@ fn call_tool(name: &str, args: &Value, paths: &ClientPaths) -> Result<Value, (i6
                 Err(err) => Ok(tool_result(json!({ "error": err.to_string() }), true)),
             }
         }
+        "piulink_client_discover" => {
+            let port = match parse_optional_port_arg(args, 48989) {
+                Ok(p) => p,
+                Err(msg) => return Ok(tool_result(json!({ "error": msg }), true)),
+            };
+            let timeout_ms = match args.get("timeoutMs") {
+                None | Some(Value::Null) => 1500u64,
+                Some(v) => match v.as_u64() {
+                    Some(ms) if (200..=10_000).contains(&ms) => ms,
+                    _ => {
+                        return Ok(tool_result(
+                            json!({ "error": "Parameter 'timeoutMs' must be an integer between 200 and 10000." }),
+                            true,
+                        ))
+                    }
+                },
+            };
+            match cli::discover_report_json(paths, port, timeout_ms, false) {
+                Ok(report) => Ok(tool_result(report, false)),
+                Err(err) => Ok(tool_result(json!({ "error": err.to_string() }), true)),
+            }
+        }
         other => Err((-32602, format!("Unknown MCP tool: {other}"))),
     }
 }
@@ -447,6 +504,9 @@ pub(crate) fn handle_rpc_request(req: &Value, paths: &ClientPaths) -> Option<Val
         ));
     };
     let id = obj.get("id").cloned();
+    if matches!(id, Some(Value::Bool(_) | Value::Object(_) | Value::Array(_))) {
+        return Some(jsonrpc_err(Value::Null, -32600, "Invalid Request: invalid id"));
+    }
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Some(jsonrpc_err(
             id.unwrap_or(Value::Null),
@@ -455,7 +515,7 @@ pub(crate) fn handle_rpc_request(req: &Value, paths: &ClientPaths) -> Option<Val
         ));
     }
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        return id.map(|req_id| jsonrpc_err(req_id, -32600, "Invalid Request: missing 'method'"));
+        return Some(jsonrpc_err(id.unwrap_or(Value::Null), -32600, "Invalid Request: missing 'method'"));
     };
 
     // JSON-RPC 2.0 notifications omit `id` and must not elicit a response.
@@ -515,6 +575,28 @@ pub(crate) fn handle_rpc_request(req: &Value, paths: &ClientPaths) -> Option<Val
     }
 }
 
+pub(crate) fn handle_rpc_message(req: &Value, paths: &ClientPaths) -> Option<Value> {
+    if let Some(batch) = req.as_array() {
+        if batch.is_empty() {
+            return Some(jsonrpc_err(
+                Value::Null,
+                -32600,
+                "Invalid Request: empty batch array",
+            ));
+        }
+        let responses: Vec<Value> = batch
+            .iter()
+            .filter_map(|item| handle_rpc_request(item, paths))
+            .collect();
+        return if responses.is_empty() {
+            None
+        } else {
+            Some(Value::Array(responses))
+        };
+    }
+    handle_rpc_request(req, paths)
+}
+
 pub(crate) fn serve_stream<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -522,7 +604,7 @@ pub(crate) fn serve_stream<R: BufRead, W: Write>(
 ) -> io::Result<()> {
     while let Some((parsed, mode)) = read_mcp_message(reader)? {
         let response = match parsed {
-            Ok(val) => handle_rpc_request(&val, paths),
+            Ok(val) => handle_rpc_message(&val, paths),
             Err(parse_err) => Some(jsonrpc_err(Value::Null, -32700, parse_err)),
         };
         if let Some(resp) = response {
@@ -594,7 +676,7 @@ mod tests {
 
         assert_eq!(lines[2]["id"], 3);
         let tools = lines[2]["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 9);
         for tool in tools {
             assert_eq!(tool["annotations"]["readOnlyHint"], json!(true));
         }
@@ -720,6 +802,67 @@ mod tests {
         .expect("error response");
         assert_eq!(wrong_ver["id"], 11);
         assert_eq!(wrong_ver["error"]["code"], -32600);
+
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn leading_custom_mime_headers_and_jsonrpc_batch_arrays_keep_framing_intact() {
+        let paths = test_paths();
+        let ping_body = br#"{"jsonrpc":"2.0","id":"x1","method":"ping"}"#;
+        let batch_body = br#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"ping"}]"#;
+
+        let mut input = Vec::new();
+        input.extend_from_slice(
+            format!(
+                "X-Custom: 1\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n",
+                ping_body.len()
+            )
+            .as_bytes(),
+        );
+        input.extend_from_slice(ping_body);
+        input.extend_from_slice(
+            format!("Accept: application/json\r\nContent-Length: {}\r\n\r\n", batch_body.len())
+                .as_bytes(),
+        );
+        input.extend_from_slice(batch_body);
+
+        let mut reader = Cursor::new(input);
+        let mut out = Vec::new();
+        serve_stream(&mut reader, &mut out, &paths).unwrap();
+
+        // Output stream must be 100% pure Content-Length frames with ZERO raw JSONL pollution.
+        assert!(
+            out.starts_with(b"Content-Length: "),
+            "unexpected unframed prefix: {}",
+            String::from_utf8_lossy(&out)
+        );
+        let mut resp_reader = Cursor::new(out);
+        let (first, mode1) = read_mcp_message(&mut resp_reader).unwrap().unwrap();
+        assert_eq!(mode1, FramingMode::ContentLength);
+        let first_val = first.unwrap();
+        assert_eq!(first_val["id"], "x1");
+        assert_eq!(first_val["result"], json!({}));
+
+        let (second, mode2) = read_mcp_message(&mut resp_reader).unwrap().unwrap();
+        assert_eq!(mode2, FramingMode::ContentLength);
+        let second_arr = second.unwrap();
+        let arr = second_arr.as_array().expect("JSON-RPC batch response array");
+        assert_eq!(arr.len(), 2, "notification inside batch must not produce a response entry");
+        assert_eq!(arr[0]["id"], 1);
+        assert_eq!(arr[1]["id"], 2);
+        assert!(read_mcp_message(&mut resp_reader).unwrap().is_none());
+
+        // Empty batch `[]` returns -32600 Invalid Request, and notification-only batch returns None.
+        let empty_resp = handle_rpc_message(&json!([]), &paths).expect("empty batch error");
+        assert_eq!(empty_resp["error"]["code"], -32600);
+        assert!(
+            handle_rpc_message(
+                &json!([{ "jsonrpc": "2.0", "method": "notifications/initialized" }]),
+                &paths
+            )
+            .is_none()
+        );
 
         let _ = std::fs::remove_dir_all(&paths.data_dir);
     }

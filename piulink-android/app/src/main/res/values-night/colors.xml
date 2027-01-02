@@ -18,7 +18,8 @@
     <color name="piulink_danger_fill">#47212C</color>
     <color name="piulink_danger_rim">#55FF949A</color>
     <color name="piulink_divider">#2C374B</color>
-    <color name="piulink_focus">#94B7FF</color>
+    <color name="piulink_focus">#FFFFFF</color>
+    <color name="piulink_focus_on_accent">#FFFFFF</color>
     <color name="piulink_on_accent">#0E1420</color>
     <color name="home_desktop_text">@color/piulink_on_accent</color>
     <color name="piulink_overlay">#B8050913</color>
@@ -65,4 +66,6 @@
     <color name="airbuddy_neutral_badge_rim">#2C374B</color>
     <color name="airbuddy_stream_card">@color/plan_b_stream_l2</color>
     <color name="airbuddy_stream_card_deep">@color/plan_b_stream_l2_end</color>
+    <color name="home_device_warning">@color/piulink_warning</color>
+    <color name="home_device_danger">@color/piulink_danger</color>
 </resources>

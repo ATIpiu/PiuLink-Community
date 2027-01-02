@@ -54,7 +54,8 @@ public final class ConnectionAssistantDialog {
         TextView networkTestButton = content.findViewById(R.id.assistantNetworkTestButton);
         TextView closeButton = content.findViewById(R.id.assistantCloseButton);
 
-        title.setText(activity.getString(R.string.connection_assistant_title, computer.name));
+        title.setText(activity.getString(R.string.connection_assistant_title,
+                DeviceRemarks.displayNameWithRaw(activity, computer)));
 
         final boolean online = computer.state == ComputerDetails.State.ONLINE;
         final boolean refreshing = computer.state == ComputerDetails.State.UNKNOWN;

@@ -1075,7 +1075,7 @@ pub unsafe fn show_stream_panel(
     anchor_client: (i32, i32),
     snap: PanelSnapshot,
 ) -> MenuAction {
-    show_stream_panel_with_view(owner, anchor_client, snap, PanelView::Main)
+    show_stream_panel_with_view(owner, anchor_client, snap, PanelView::Main, &Cell::new(false))
 }
 
 pub unsafe fn show_stream_panel_with_view(
@@ -1083,6 +1083,7 @@ pub unsafe fn show_stream_panel_with_view(
     anchor_client: (i32, i32),
     snap: PanelSnapshot,
     initial_view: PanelView,
+    pending_close: &Cell<bool>,
 ) -> MenuAction {
     let dpi = GetDpiForWindow(owner).max(96) as i32;
     let layout = if initial_view == PanelView::Main {
@@ -1170,7 +1171,7 @@ pub unsafe fn show_stream_panel_with_view(
 
     let mut msg = MSG::default();
     let mut quit_code: Option<i32> = None;
-    while !panel_state.done.get() {
+    while !panel_state.done.get() && !pending_close.get() {
         let ret = GetMessageW(&mut msg, null_mut(), 0, 0);
         if ret == 0 {
             quit_code = Some(msg.wParam as i32);

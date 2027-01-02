@@ -205,8 +205,34 @@ struct Running {
     detached: bool,
 }
 
+fn needs_undo(command: &str, undo: &str, detached: bool) -> bool {
+    // A cold Steam launch remains in our job. Process::close already requests
+    // WM_CLOSE and enforces the timeout; a URI afterwards would relaunch it.
+    // A detached launcher instead handed off to an existing Steam process.
+    !undo.is_empty()
+        && (detached
+            || !command.trim().eq_ignore_ascii_case("steam://open/bigpicture")
+            || !undo.trim().eq_ignore_ascii_case("steam://close/bigpicture"))
+}
+
+#[test]
+fn big_picture_cleanup_never_reopens_a_closed_job() {
+    let open = "steam://open/bigpicture";
+    let close = "steam://close/bigpicture";
+    assert!(!needs_undo(open, close, false));
+    assert!(needs_undo(open, close, true));
+    assert!(needs_undo(open, "custom-cleanup", false));
+    assert!(needs_undo("other-command", close, false));
+}
+
 impl Running {
     fn launch(plan: LaunchPlan, env: BTreeMap<String, String>, stop: &AtomicBool) -> Result<Self> {
+        // Check before creating logs or running preparation commands. All
+        // tracked children must stay in our kill-on-close Windows job.
+        crate::app_process::require_launch_privilege(
+            (plan.elevated && !plan.command.is_empty())
+                || plan.prep.iter().any(|step| step.elevated && (!step.run.is_empty() || !step.undo.is_empty())),
+        )?;
         let output = match plan.output.as_str() {
             "" | "null" => None,
             path => Some(
@@ -318,7 +344,8 @@ impl Running {
         while self.completed > 0 {
             self.completed -= 1;
             let cmd = &self.plan.prep[self.completed].undo;
-            if !cmd.is_empty() && self.run_step(cmd, None, Some(deadline)).is_err() {
+            if needs_undo(&self.plan.command, cmd, self.detached)
+                && self.run_step(cmd, None, Some(deadline)).is_err() {
                 eprintln!("A configured application undo command failed");
             }
         }

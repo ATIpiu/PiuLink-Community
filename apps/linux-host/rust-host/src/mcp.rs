@@ -360,7 +360,7 @@ fn dispatch_tool_call(
             ctx.sunshine,
             ctx.companion_port,
         ))),
-        "piulink_host_displays" => Ok(wrap_tool_payload(crate::build_displays_json())),
+        "piulink_host_displays" => Ok(wrap_tool_payload(crate::build_displays_json(ctx.paths))),
         "piulink_host_port" => Ok(wrap_tool_payload(crate::build_port_json(ctx.store))),
         "piulink_host_apps" => Ok(wrap_tool_payload(crate::build_apps_json(ctx.paths))),
         "piulink_host_peers" => Ok(wrap_tool_payload(crate::build_peers_json(ctx.store))),
@@ -390,6 +390,19 @@ pub fn handle_jsonrpc_message(raw: &str, ctx: &McpContext<'_>) -> Option<Value> 
         Ok(v) => v,
         Err(err) => return Some(jsonrpc_error(Value::Null, -32700, format!("Parse error: {err}"))),
     };
+    if let Some(batch) = parsed.as_array() {
+        if batch.is_empty() {
+            return Some(jsonrpc_error(Value::Null, -32600, "Invalid Request: empty batch array"));
+        }
+        let responses: Vec<_> = batch.iter()
+            .filter_map(|request| handle_jsonrpc_request(request, ctx))
+            .collect();
+        return (!responses.is_empty()).then_some(Value::Array(responses));
+    }
+    handle_jsonrpc_request(&parsed, ctx)
+}
+
+fn handle_jsonrpc_request(parsed: &Value, ctx: &McpContext<'_>) -> Option<Value> {
     let Some(obj) = parsed.as_object() else {
         return Some(jsonrpc_error(
             Value::Null,
@@ -399,27 +412,14 @@ pub fn handle_jsonrpc_message(raw: &str, ctx: &McpContext<'_>) -> Option<Value> 
     };
     let has_id = obj.contains_key("id");
     let id = obj.get("id").cloned().unwrap_or(Value::Null);
+    if !matches!(&id, Value::Null | Value::String(_) | Value::Number(_)) {
+        return Some(jsonrpc_error(Value::Null, -32600, "Invalid Request: invalid id"));
+    }
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return if has_id {
-            Some(jsonrpc_error(
-                id,
-                -32600,
-                "Invalid Request: jsonrpc must be '2.0'",
-            ))
-        } else {
-            None
-        };
+        return Some(jsonrpc_error(id, -32600, "Invalid Request: jsonrpc must be '2.0'"));
     }
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        return if has_id {
-            Some(jsonrpc_error(
-                id,
-                -32600,
-                "Invalid Request: missing 'method'",
-            ))
-        } else {
-            None
-        };
+        return Some(jsonrpc_error(id, -32600, "Invalid Request: missing 'method'"));
     };
     let params = obj.get("params");
 
@@ -537,6 +537,24 @@ mod tests {
             paths.data_dir.join("engine-auth"),
         );
         (dir, paths, store, sunshine)
+    }
+
+    #[test]
+    fn mcp_batches_mix_requests_notifications_and_invalid_entries() {
+        let (dir, paths, store, sunshine) = make_test_env();
+        let ctx = McpContext { paths: &paths, store: &store, sunshine: &sunshine, companion_port: 48011 };
+        let ping = json!({"jsonrpc":"2.0", "method":"ping", "id":7});
+        let notice = json!({"jsonrpc":"2.0", "method":"notifications/initialized"});
+        let raw = json!([ping, notice, 1, [], {}, {"jsonrpc":"2.0","method":"ping","id":"end"}]);
+        let response = handle_jsonrpc_message(&raw.to_string(), &ctx).unwrap();
+        let replies = response.as_array().unwrap();
+        assert_eq!(replies.len(), 5);
+        assert_eq!(replies[0]["id"], 7);
+        assert!(replies[1..4].iter().all(|r| r["error"]["code"] == -32600));
+        assert_eq!(replies[4]["id"], "end");
+        assert!(handle_jsonrpc_message(&json!([notice]).to_string(), &ctx).is_none());
+        assert_eq!(handle_jsonrpc_message("[]", &ctx).unwrap()["error"]["code"], -32600);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

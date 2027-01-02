@@ -28,6 +28,10 @@ struct Event<'a> {
     peer: Option<&'a str>,
     #[serde(skip_serializing_if = "is_zero")]
     file_transfer_port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listen_host: Option<&'a str>,
+    #[serde(skip_serializing_if = "is_zero")]
+    companion_port: u16,
     #[serde(skip_serializing_if = "is_false")]
     reverse_file_transfer: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -72,6 +76,8 @@ fn main() {
             message: Some(&err),
             peer: None,
             file_transfer_port: 0,
+            listen_host: None,
+            companion_port: 0,
             reverse_file_transfer: false,
             stats: None,
         });
@@ -200,6 +206,7 @@ fn run() -> Result<(), String> {
     });
     let _ = sig_ready_rx.recv();
 
+    let source = cfg.role == Role::Source;
     let session = match TunnelSession::start(cfg, Some(&cancelled)) {
         Ok(s) => Arc::new(s),
         Err(_) if cancelled.load(Ordering::Acquire) => return Ok(()),
@@ -219,6 +226,8 @@ fn run() -> Result<(), String> {
         message: None,
         peer: Some(session.peer_address()),
         file_transfer_port: session.file_transfer_local_port(),
+        listen_host: source.then(|| session.listen_host()),
+        companion_port: if source { session.local_tcp_port(48011) } else { 0 },
         reverse_file_transfer: session.supports_reverse_file_transfer(),
         stats: None,
     });
@@ -239,6 +248,8 @@ fn run() -> Result<(), String> {
                 message: None,
                 peer: None,
                 file_transfer_port: 0,
+                listen_host: None,
+                companion_port: 0,
                 reverse_file_transfer: false,
                 stats: Some(session.stats()),
             });
@@ -453,4 +464,31 @@ fn run_qos_probe(sub: &[String]) -> Result<(), String> {
             "usage: piulink-direct qos-probe server [--bind 0.0.0.0:7444] | piulink-direct qos-probe client --target HOST:PORT [--steps 2,5,10,20] [--payload 1000] [--step-ms 2000]".into(),
         ),
     }
+}
+
+#[test]
+fn ready_event_keeps_file_fields_and_reports_actual_source_binding() {
+    let mut event = Event {
+        kind: "ready",
+        reason: None,
+        message: None,
+        peer: None,
+        file_transfer_port: 53001,
+        listen_host: Some("127.7.8.9"),
+        companion_port: 53002,
+        reverse_file_transfer: true,
+        stats: None,
+    };
+    let ready = serde_json::to_value(&event).unwrap();
+    assert_eq!(ready["type"], "ready");
+    assert_eq!(ready["listenHost"], "127.7.8.9");
+    assert_eq!(ready["companionPort"], 53002);
+    assert_eq!(ready["fileTransferPort"], 53001);
+    assert_eq!(ready["reverseFileTransfer"], true);
+    event.listen_host = None;
+    event.companion_port = 0;
+    let host = serde_json::to_value(&event).unwrap();
+    assert!(host.get("listenHost").is_none());
+    assert!(host.get("companionPort").is_none());
+    assert_eq!(host["fileTransferPort"], 53001);
 }

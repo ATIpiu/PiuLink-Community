@@ -95,6 +95,11 @@ impl Profile {
         self.0.get(key).unwrap_or(&Value::Null)
     }
 
+    pub(super) fn reset_stream_settings(&mut self) {
+        self.0.insert("streamSettings".into(), Value::Null);
+        self.set_display(None);
+    }
+
     pub(super) fn configure(&mut self, settings: &StreamSettings) {
         let mut stream = match self.0.remove("streamSettings") {
             Some(Value::Object(stream)) => stream,
@@ -114,6 +119,8 @@ impl Profile {
             "playAudioOnHost": settings.play_audio_on_host,
             "enableVsync": settings.enable_vsync,
             "shareClipboard": settings.share_clipboard,
+            "keyMapPreset": settings.key_map_preset,
+            "keyMappings": settings.key_mappings,
         }) else {
             unreachable!()
         };
@@ -452,6 +459,19 @@ mod tests {
             let _ = fs::remove_file(self.0.join("hosts.json.lock"));
             let _ = fs::remove_dir(&self.0);
         }
+    }
+
+    #[test]
+    fn reset_restores_inheritance_without_snapshotting_global_preferences() {
+        let mut profile = Profile::new("lab", "192.0.2.8", None, None).unwrap();
+        let id = profile.id();
+        profile.configure(&StreamSettings::default());
+        profile.set_display(Some("external".into()));
+        profile.reset_stream_settings();
+        let device = profile.device().unwrap();
+        assert!(device.stream_settings.is_none());
+        assert!(device.display_id.is_none());
+        assert_eq!(profile.id(), id);
     }
 
     #[test]

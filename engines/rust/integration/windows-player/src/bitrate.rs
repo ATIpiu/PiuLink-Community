@@ -9,6 +9,9 @@ const MIN_KBPS: u32 = 500;
 const MAX_LIVE_KBPS: u32 = 150_000;
 const MAX_INITIAL_KBPS: u32 = 500_000;
 const CONFIRMATION_MS: u64 = 8_000;
+const INITIAL_RETRY_BACKOFF_MS: u64 = 2_000;
+const MAX_RETRY_BACKOFF_MS: u64 = 16_000;
+const MAX_UNCONFIRMED_FAILURES: u8 = 4;
 const REPLY: u16 = 0x55a1;
 const SET: u32 = 1;
 const READBACK: u32 = 2;
@@ -59,6 +62,8 @@ pub struct BitrateController {
     unavailable: bool,
     readback: bool,
     pending: Option<(Request, u64)>,
+    consecutive_failures: u8,
+    retry_after_ms: Option<u64>,
     target: Option<u32>,
     confirmed: Option<u32>,
     measured: Option<(u64, BitrateSample)>,
@@ -113,6 +118,8 @@ impl BitrateController {
             unavailable: false,
             readback: true,
             pending: None,
+            consecutive_failures: 0,
+            retry_after_ms: None,
             target: None,
             confirmed: None,
             measured: None,
@@ -130,6 +137,8 @@ impl BitrateController {
         self.automatic = false;
         self.unavailable = false;
         self.readback = false;
+        self.consecutive_failures = 0;
+        self.retry_after_ms = None;
         self.target = Some(kbps);
         if matches!(self.pending, Some((Request::Read, _))) {
             self.pending = None;
@@ -151,6 +160,8 @@ impl BitrateController {
         self.policy = Some(policy);
         self.automatic = true;
         self.unavailable = false;
+        self.consecutive_failures = 0;
+        self.retry_after_ms = None;
         self.target = None;
         self.readback = true;
         true
@@ -163,6 +174,27 @@ impl BitrateController {
                 policy.set_fps(fps);
             }
         }
+    }
+
+    fn record_timeout_backoff(&mut self, now_ms: u64, timed_out_req: Request) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if matches!(timed_out_req, Request::Read) && self.confirmed.is_none() {
+            if self.consecutive_failures >= MAX_UNCONFIRMED_FAILURES {
+                self.unavailable = true;
+                self.retry_after_ms = None;
+                self.target = None;
+                return;
+            }
+            self.readback = true;
+        } else {
+            self.target = None;
+            if let Some(policy) = &mut self.policy {
+                policy.note_command_timeout(now_ms);
+            }
+        }
+        let shift = u32::from(self.consecutive_failures.saturating_sub(1)).min(3);
+        let backoff_ms = (INITIAL_RETRY_BACKOFF_MS << shift).min(MAX_RETRY_BACKOFF_MS);
+        self.retry_after_ms = Some(now_ms.saturating_add(backoff_ms));
     }
 
     pub fn poll(&mut self, now_ms: u64) -> Option<Input> {
@@ -178,13 +210,23 @@ impl BitrateController {
             {
                 // An explicit newer UI choice can still proceed after an older timeout.
                 self.unavailable = false;
-            } else {
+                self.retry_after_ms = None;
+            } else if !self.automatic {
                 self.unavailable = true;
                 self.target = None;
+            } else {
+                self.record_timeout_backoff(now_ms, request);
+                return None;
             }
         }
         if self.unavailable {
             return None;
+        }
+        if let Some(retry_after) = self.retry_after_ms {
+            if now_ms < retry_after {
+                return None;
+            }
+            self.retry_after_ms = None;
         }
         let request = if self.readback {
             self.readback = false;
@@ -245,7 +287,14 @@ impl BitrateController {
             self.unavailable = !self.readback && self.target.is_none();
             return;
         }
+        self.consecutive_failures = 0;
+        self.retry_after_ms = None;
         self.confirmed = Some(kbps);
+        if self.automatic && kbps > self.ceiling && self.target.is_none()
+            && matches!(request, Request::Read)
+        {
+            self.target = Some(self.ceiling);
+        }
     }
 
     pub fn observe(&mut self, now_ms: u64, mut sample: BitrateSample) {
@@ -271,6 +320,12 @@ impl BitrateController {
             || self.target.is_some()
         {
             return;
+        }
+        if let Some(retry_after) = self.retry_after_ms {
+            if now_ms < retry_after {
+                return;
+            }
+            self.retry_after_ms = None;
         }
         let (Some(acknowledged), Some(policy), Some(rendered_fps)) =
             (self.confirmed, &mut self.policy, sample.rendered_fps)
@@ -299,6 +354,7 @@ impl BitrateController {
             auto_selected: self.automatic,
             auto_active: self.automatic
                 && !self.unavailable
+                && self.retry_after_ms.is_none()
                 && self.policy.is_some()
                 && !self.readback
                 && !matches!(self.pending, Some((Request::Read, _)))
@@ -340,6 +396,16 @@ mod tests {
             rtt_ms: Some(25),
             ..BitrateSample::default()
         }
+    }
+
+    #[test]
+    fn high_startup_readback_requests_supported_ceiling() {
+        let mut state = BitrateController::new(true, 150_000, 150_000, 60, false);
+        assert_eq!(command(state.poll(0)), Some((READBACK, READBACK)));
+        acknowledge(&mut state, READBACK, 180_000);
+        assert_eq!(command(state.poll(1)), Some((SET, 150_000)));
+        acknowledge(&mut state, SET, 150_000);
+        assert!(state.telemetry().auto_active);
     }
 
     #[test]
@@ -442,5 +508,57 @@ mod tests {
         // 1.5% loss triggers downgrade under Stable (threshold 1.0%) but not Quality (threshold 3.5%).
         assert!(matches!(command(stable.poll(2_000)), Some((SET, rate)) if rate < 16_000));
         assert!(quality.poll(2_000).is_none());
+    }
+
+    #[test]
+    fn set_confirmation_timeout_backs_off_then_resumes_auto_bitrate_recovery_and_downgrade() {
+        let mut state = BitrateController::new(true, 16_000, 32_000, 60, false);
+        assert_eq!(command(state.poll(0)), Some((READBACK, READBACK)));
+        acknowledge(&mut state, READBACK, 16_000);
+        assert!(state.telemetry().auto_active);
+
+        // Trigger loss downgrade -> sends SET 12_000 at t=2_000.
+        state.observe(1_000, loss_sample());
+        state.observe(2_000, loss_sample());
+        assert_eq!(command(state.poll(2_000)), Some((SET, 12_000)));
+
+        // Simulate transient packet loss dropping the 0x55a1 ACK for 8s (t=10_000).
+        assert!(state.poll(10_000).is_none());
+        // During 2s exponential backoff [10_000, 12_000), controller pauses without permanent disable.
+        assert!(!state.unavailable);
+        state.observe(11_000, loss_sample());
+        assert!(state.poll(11_000).is_none());
+
+        // Once 2s backoff expires and loss persists, controller issues a fresh SET downgrade!
+        state.observe(15_000, loss_sample());
+        state.observe(16_000, loss_sample());
+        assert_eq!(command(state.poll(16_000)), Some((SET, 12_000)));
+        acknowledge(&mut state, SET, 12_000);
+        assert!(state.telemetry().auto_active);
+        assert_eq!(state.telemetry().confirmed_kbps, Some(12_000));
+
+        // Network recovers cleanly -> auto-bitrate probes back upward above 12_000!
+        let clean = BitrateSample {
+            received_kbps: 11_000,
+            received_fps: 60.0,
+            rendered_fps: Some(60.0),
+            network_loss_percent: Some(0.0),
+            decode_ms: Some(1.5),
+            render_ms: Some(1.0),
+            rtt_ms: Some(18),
+            ..BitrateSample::default()
+        };
+        let mut probed_up = None;
+        for sec in 17..45 {
+            state.observe(sec * 1_000, clean);
+            if let Some((SET, rate)) = command(state.poll(sec * 1_000)) {
+                probed_up = Some(rate);
+                break;
+            }
+        }
+        assert!(
+            probed_up.is_some_and(|r| r > 12_000),
+            "expected auto-bitrate to recover upward after transient SET timeout, got {probed_up:?}"
+        );
     }
 }

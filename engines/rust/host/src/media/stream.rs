@@ -656,6 +656,7 @@ pub fn stream(
                     stall_idr_requested = false;
                     stall_restart_requested = false;
                     next.frames.set_wake(Some(loop_wake.clone()));
+                    capture.abort_pending_rate_requests("desktop capture replaced");
                     *capture = next;
                     if !matches!(capture.source, DesktopSource::Gdi { .. }) {
                         gdi_fallback_since = None;
@@ -766,7 +767,7 @@ pub fn stream(
                 // A late driver reply cannot change the live session after failure.
                 let _ = capture.child.kill();
                 let _ = capture.child.wait();
-                capture.rate_request.take();
+                capture.abort_pending_rate_requests("NVENC rate change timed out");
                 capture.first = None;
                 if refresh.can_request_process_restart() {
                     refresh.request(mode, capture);
@@ -776,7 +777,7 @@ pub fn stream(
             capture.sync_cursor();
             refresh.apply_range(mode, capture);
             if capture.native_rate() {
-                if capture.rate_request.is_none() {
+                if !capture.has_pending_rate_request() {
                     let wan_link = is_wan_link(addr.ip(), mode.packet, mode.link_kbps);
                     if let Some(relief_kbps) =
                         refresh.take_idr_storm_relief(mode.bitrate_kbps, wan_link)
@@ -868,8 +869,8 @@ pub fn stream(
                         }
                         if (refresh.pending.is_some() || refresh.spawning.is_some()) && is_key {
                             refresh.clear_pending();
+                            refresh.reset_restart_backoff();
                         }
-                        refresh.reset_restart_backoff();
                         capture_recovery.reset();
                         stall_idr_requested = false;
                         stall_restart_requested = false;

@@ -173,6 +173,28 @@ impl HostEngineConfig {
     }
 }
 
+/// Only the local user may explicitly enable display-lease takeover.
+pub fn allows_session_takeover(profile: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let Ok(file) = fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(profile.join("host.conf")) else { return false };
+        let Ok(meta) = file.metadata() else { return false };
+        if !meta.is_file() || meta.mode() & 0o022 != 0 ||
+            (meta.uid() != unsafe { libc::geteuid() } && meta.uid() != 0) { return false; }
+        let mut raw = String::new();
+        if file.take(1_048_577).read_to_string(&mut raw).is_err() || raw.len() > 1_048_576 {
+            return false;
+        }
+        HostEngineConfig::parse(&raw).get("allow_session_takeover") == Some("on")
+    }
+    #[cfg(not(unix))]
+    { let _ = profile; false }
+}
+
 /// High-level controller for `host.conf` and `piulink-stream-host` lifecycle.
 #[derive(Debug, Clone)]
 pub struct HostController {
@@ -461,7 +483,7 @@ pub fn render_systemd_user_unit(exec_bin: &Path) -> String {
          UMask=0077\n\
          \n\
          [Install]\n\
-         WantedBy=default.target\n"
+         WantedBy=graphical-session.target\n"
     )
 }
 
@@ -483,6 +505,7 @@ mod tests {
     fn render_systemd_user_unit_quotes_exec_start_with_spaces() {
         let unit = render_systemd_user_unit(Path::new("/home/My User/.local/bin/piulink-linux-host"));
         assert!(unit.contains("PartOf=graphical-session.target\n"));
+        assert!(unit.contains("WantedBy=graphical-session.target\n"));
         assert!(unit.contains("ExecStart=\"/home/My User/.local/bin/piulink-linux-host\" run\n"));
     }
 }

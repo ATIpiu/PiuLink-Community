@@ -168,17 +168,12 @@ impl XdgPaths {
             return host_conf;
         }
         let legacy_conf = self.sunshine_dir.join("sunshine.conf");
-        if legacy_conf.exists() {
-            use std::sync::atomic::{AtomicBool, Ordering};
-            static WARNED_LEGACY_CONF: AtomicBool = AtomicBool::new(false);
-            if !WARNED_LEGACY_CONF.swap(true, Ordering::Relaxed) {
-                eprintln!(
-                    "[piulink-linux-host] using legacy config {}; migrate to canonical {}",
-                    legacy_conf.display(),
-                    host_conf.display()
-                );
+        // Publish only a complete regular file. Linking within the same directory
+        // is atomic and cannot replace a concurrently-created canonical config.
+        if fs::symlink_metadata(&legacy_conf).is_ok_and(|m| m.is_file()) {
+            if fs::hard_link(&legacy_conf, &host_conf).is_err() && !host_conf.exists() {
+                return legacy_conf;
             }
-            return legacy_conf;
         }
         host_conf
     }
@@ -869,6 +864,12 @@ pub struct HostStateStore {
     tls_identity: HostTlsIdentity,
 }
 
+pub fn read_active_port(paths: &XdgPaths) -> Option<u16> {
+    fs::read_to_string(paths.config_dir.join("active-port"))
+        .ok()?.trim().parse::<u16>().ok()
+        .filter(|p| is_valid_custom_port(*p))
+}
+
 impl HostStateStore {
     pub fn open(paths: XdgPaths) -> Result<Self> {
         let tls_identity = load_or_create_host_tls_identity(&paths)?;
@@ -1042,6 +1043,10 @@ impl HostStateStore {
             .filter(|d| d.trusted && is_valid_fingerprint(&d.fingerprint))
             .map(|d| d.fingerprint.to_ascii_uppercase())
             .collect()
+    }
+
+    pub fn running_http_port(&self) -> u16 {
+        read_active_port(&self.paths).unwrap_or_else(|| self.data.active_http_port())
     }
 
     pub fn paths(&self) -> &XdgPaths {

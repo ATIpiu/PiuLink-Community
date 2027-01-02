@@ -782,3 +782,17 @@ fn fallback_display_requeries_main_display_after_virtual_display_churn() {
     );
     assert_eq!(resolved, 89);
 }
+
+#[test]
+fn av1_mode_bounds_enforce_svt_av1_4k_and_120fps_limits_and_clamp_aspect_preservingly() {
+    assert!(Mode::parse("3840x2160x120").unwrap().av1_supported());
+    assert!(Mode::parse("2160x3840x120").unwrap().av1_supported());
+    assert!(!Mode::parse("5120x2880x60").unwrap().av1_supported());
+    assert!(!Mode::parse("2880x5120x60").unwrap().av1_supported());
+    assert!(!Mode::parse("1920x1080x144").unwrap().av1_supported());
+
+    assert_eq!(Mode::clamp_for_av1(5120, 2880, 144), (3840, 2160, 120));
+    assert_eq!(Mode::clamp_for_av1(2880, 5120, 144), (2160, 3840, 120));
+    assert_eq!(Mode::clamp_for_av1(5120, 1440, 60), (3840, 1080, 60));
+    assert_eq!(Mode::clamp_for_av1(1920, 1080, 60), (1920, 1080, 60));
+}

@@ -1,5 +1,5 @@
 use super::context::CompanionContext;
-use super::http::write_json_response;
+use super::http::{drain_bounded_body, write_json_response};
 use super::types::{TerminalHttpStream, MAX_HTTP_BODY_BYTES};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -272,6 +272,9 @@ pub(super) fn is_permanently_trusted_peer(ctx: &CompanionContext, peer_fp: Optio
         {
             return existing.trusted;
         }
+        if guard.current_auth_epochs(fingerprint).2 > 0 {
+            return false;
+        }
     }
     ctx.is_paired_in_state_json(fingerprint)
 }
@@ -338,16 +341,28 @@ fn resolve_authorized_path(ctx: &CompanionContext, raw: &str) -> Result<(PathBuf
 
 pub(super) fn handle_transfer_roots_route<S: TerminalHttpStream>(
     ctx: &CompanionContext,
-    reader: BufReader<&mut S>,
+    mut reader: BufReader<&mut S>,
+    content_length: usize,
     paired_tls: bool,
+    peer_fp: Option<&str>,
 ) -> std::io::Result<()> {
     if !paired_tls {
+        drain_bounded_body(&mut reader, content_length);
         return write_json_response(
             reader.into_inner(),
             403,
             &serde_json::json!({"error": "paired_tls_required"}),
         );
     }
+    if !is_permanently_trusted_peer(ctx, peer_fp) {
+        drain_bounded_body(&mut reader, content_length);
+        return write_json_response(
+            reader.into_inner(),
+            403,
+            &serde_json::json!({"error": "permanent_trust_required"}),
+        );
+    }
+    drain_bounded_body(&mut reader, content_length);
     let roots = collect_roots(ctx);
     write_json_response(
         reader.into_inner(),
@@ -364,6 +379,7 @@ pub(super) fn handle_transfer_list_route<S: TerminalHttpStream>(
     peer_fp: Option<&str>,
 ) -> std::io::Result<()> {
     if !paired_tls {
+        drain_bounded_body(&mut reader, content_length);
         return write_json_response(
             reader.into_inner(),
             403,
@@ -371,6 +387,7 @@ pub(super) fn handle_transfer_list_route<S: TerminalHttpStream>(
         );
     }
     if !is_permanently_trusted_peer(ctx, peer_fp) {
+        drain_bounded_body(&mut reader, content_length);
         return write_json_response(
             reader.into_inner(),
             403,
@@ -585,6 +602,7 @@ pub(super) fn handle_transfer_download_route<S: TerminalHttpStream>(
     peer_fp: Option<&str>,
 ) -> std::io::Result<()> {
     if !paired_tls {
+        drain_bounded_body(&mut reader, content_length);
         return write_json_response(
             reader.into_inner(),
             403,
@@ -592,6 +610,7 @@ pub(super) fn handle_transfer_download_route<S: TerminalHttpStream>(
         );
     }
     if !is_permanently_trusted_peer(ctx, peer_fp) {
+        drain_bounded_body(&mut reader, content_length);
         return write_json_response(
             reader.into_inner(),
             403,
@@ -808,6 +827,19 @@ fn resolve_upload_filename(
     headers: &HashMap<String, String>,
     query: Option<&str>,
 ) -> Result<String, &'static str> {
+    // Older Apple clients send a destination path. Accept the basename only.
+    // The configured local inbox always determines the directory.
+    if !headers.contains_key("x-piulink-filename") {
+        if let Some(path) = headers.get("x-piulink-path") {
+            let decoded = percent_decode_utf8(path)?;
+            if decoded.chars().any(char::is_control)
+                || decoded.split(['/', '\\']).any(|part| part == "..")
+            {
+                return Err("invalid_filename");
+            }
+            return validate_upload_filename(decoded.rsplit(['/', '\\']).next().unwrap_or_default());
+        }
+    }
     let raw = headers
         .get("x-piulink-filename")
         .map(String::as_str)
@@ -1065,7 +1097,12 @@ pub(super) fn handle_transfer_upload_route<S: TerminalHttpStream>(
     paired_tls: bool,
     peer_fp: Option<&str>,
 ) -> std::io::Result<()> {
+    let bounded_drain_len = usize::try_from(content_length)
+        .ok()
+        .filter(|&len| len <= MAX_HTTP_BODY_BYTES)
+        .unwrap_or(0);
     if !paired_tls {
+        drain_bounded_body(&mut reader, bounded_drain_len);
         return write_json_response(
             reader.into_inner(),
             403,
@@ -1073,6 +1110,7 @@ pub(super) fn handle_transfer_upload_route<S: TerminalHttpStream>(
         );
     }
     if !is_permanently_trusted_peer(ctx, peer_fp) {
+        drain_bounded_body(&mut reader, bounded_drain_len);
         return write_json_response(
             reader.into_inner(),
             403,
@@ -1083,6 +1121,7 @@ pub(super) fn handle_transfer_upload_route<S: TerminalHttpStream>(
     let file_name = match resolve_upload_filename(headers, query) {
         Ok(name) => name,
         Err(code) => {
+            drain_bounded_body(&mut reader, bounded_drain_len);
             return write_json_response(
                 reader.into_inner(),
                 400,
@@ -1102,7 +1141,18 @@ pub(super) fn handle_transfer_upload_route<S: TerminalHttpStream>(
         );
     }
 
-    let inbox_dir = resolve_upload_inbox_dir();
+    let inbox_dir = match &ctx.file_transfer {
+        Some(manager) => match manager.load_or_create() {
+            Ok(cfg) => PathBuf::from(cfg.inbox_dir),
+            Err(_) => {
+                drain_bounded_body(&mut reader, bounded_drain_len);
+                return write_json_response(
+                    reader.into_inner(), 500, &serde_json::json!({"error": "inbox_unavailable"}),
+                );
+            }
+        },
+        None => resolve_upload_inbox_dir(),
+    };
     match save_upload_to_dir(
         &inbox_dir,
         &file_name,
@@ -1309,6 +1359,11 @@ mod tests {
             resolve_upload_filename(&headers, Some("name=fallback.txt")).unwrap(),
             "文件.bin"
         );
+        headers.clear();
+        headers.insert("x-piulink-path".into(), "D:\\temp\\%E6%96%87%E4%BB%B6.bin".into());
+        assert_eq!(resolve_upload_filename(&headers, None).unwrap(), "文件.bin");
+        headers.insert("x-piulink-path".into(), "/tmp/../escaped.txt".into());
+        assert_eq!(resolve_upload_filename(&headers, None), Err("invalid_filename"));
         headers.clear();
         assert_eq!(
             resolve_upload_filename(&headers, Some("foo=1&name=hello%202.txt")).unwrap(),

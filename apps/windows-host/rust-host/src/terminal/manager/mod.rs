@@ -546,9 +546,20 @@ impl RemoteTerminalManager {
 
     fn on_session_updated(&self, session: &LiveTerminalSession, persist_transcript: bool) {
         let info = session.get_info();
+        // Only the exit handler archives the session. Keep the live buffer
+        // readable until the atomic file replacement finishes outside the lock.
+        if !persist_transcript && info.status == "exited" {
+            return;
+        }
+        if persist_transcript {
+            if !self.state.lock().unwrap_or_else(|e| e.into_inner()).live_sessions.contains_key(&info.id) {
+                return;
+            }
+            self.write_transcript_tail(&info.id, &session.snapshot_transcript_tail());
+        }
         let still_tracked = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.live_sessions.contains_key(&info.id) && !st.history.contains_key(&info.id) {
+            if !st.live_sessions.contains_key(&info.id) {
                 false
             } else {
                 st.history.insert(info.id.clone(), info.clone());
@@ -559,10 +570,11 @@ impl RemoteTerminalManager {
             }
         };
         if !still_tracked {
+            // DELETE with removeHistory may have raced the disk write.
+            if persist_transcript {
+                self.delete_transcript_file(&info.id);
+            }
             return;
-        }
-        if persist_transcript {
-            self.write_transcript_tail(&info.id, &session.snapshot_transcript_tail());
         }
         self.persist_history_index();
     }

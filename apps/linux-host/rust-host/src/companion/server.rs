@@ -4,7 +4,7 @@ use super::device_access::{handle_device_access_v1, PasswordFailureRateLimiter};
 use super::routes::{handle_http_request_io, refresh_displays_if_configured};
 use super::transfer_server::LinuxFileTransferServer;
 use super::transport::{
-    build_tls_server_config, set_remaining_read_timeout, write_http_json, PrefixedStream,
+    build_tls_server_config, set_remaining_read_timeout, PrefixedStream,
 };
 use super::{
     CompanionServerConfig, DisplayRefresherCell, LeaseCell, LockStateProbeCell,
@@ -13,7 +13,7 @@ use super::{
     MAX_CONNECTIONS_PER_PEER, PREAMBLE_DEADLINE, REQUEST_DEADLINE,
 };
 use crate::auto_unlock::AutoUnlockController;
-use crate::display::{build_companion_inventory, LinuxDisplay};
+use crate::display::{wire_inventory, LinuxDisplay};
 use crate::host_state::{generate_host_tls_identity, HostTlsIdentity};
 use anyhow::{Context, Result};
 use rustls::{ServerConfig, ServerConnection};
@@ -659,19 +659,14 @@ fn handle_connection(
         }
         MARKER_DISPLAY_INVENTORY => {
             if !is_paired_or_dev_loopback(peer, false, &snapshot) {
-                let resp = serde_json::json!({ "error": "paired_tls_required" });
-                write_http_json(
-                    &mut stream,
-                    403,
-                    "Forbidden",
-                    &serde_json::to_vec(&resp).unwrap_or_default(),
-                )?;
+                let _ = stream.shutdown(std::net::Shutdown::Both);
                 return Ok(());
             }
-            let displays = refresh_displays_if_configured(state, refresher, &snapshot.displays);
-            let inv = build_companion_inventory(
+            let displays = refresh_displays_if_configured(state, refresher, &snapshot.displays, leases);
+            let inv = wire_inventory(
                 &displays,
                 snapshot.selected_display_id.as_deref(),
+                &snapshot.host_fingerprint,
             );
             let payload = serde_json::to_vec(&inv).unwrap_or_default();
             stream.write_all(&(payload.len() as u32).to_be_bytes())?;
@@ -786,19 +781,15 @@ pub(super) fn handle_tls_connection(
         }
         MARKER_DISPLAY_INVENTORY => {
             if owner.is_none() {
-                let resp = serde_json::json!({ "error": "paired_tls_required" });
-                write_http_json(
-                    &mut tls_stream,
-                    403,
-                    "Forbidden",
-                    &serde_json::to_vec(&resp).unwrap_or_default(),
-                )?;
+                let _ = tls_stream.conn.send_close_notify();
+                let _ = tls_stream.flush();
                 return Ok(());
             }
-            let displays = refresh_displays_if_configured(state, refresher, &snapshot.displays);
-            let inv = build_companion_inventory(
+            let displays = refresh_displays_if_configured(state, refresher, &snapshot.displays, leases);
+            let inv = wire_inventory(
                 &displays,
                 snapshot.selected_display_id.as_deref(),
+                &snapshot.host_fingerprint,
             );
             let payload = serde_json::to_vec(&inv).unwrap_or_default();
             tls_stream.write_all(&(payload.len() as u32).to_be_bytes())?;

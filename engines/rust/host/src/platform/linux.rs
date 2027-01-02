@@ -22,6 +22,17 @@ use super::{DisplayInfo, HostPlatformBackend, InputSink, VideoCaptureRequest, Vi
 #[derive(Default)]
 pub struct LinuxHostBackend;
 
+static ENCODER_SETTINGS: OnceLock<(String, u32)> = OnceLock::new();
+
+pub(crate) fn configure_encoder(name: String, limit_kbps: Option<u32>) {
+    let limit = limit_kbps.filter(|v| (500..=500_000).contains(v)).unwrap_or(500_000);
+    let _ = ENCODER_SETTINGS.set((name, limit));
+}
+
+pub(crate) fn bitrate_limit() -> u32 {
+    ENCODER_SETTINGS.get().map_or(500_000, |(_, limit)| *limit)
+}
+
 const RTLD_LAZY: c_int = 1;
 const RTLD_LOCAL: c_int = 0;
 
@@ -117,6 +128,36 @@ fn libx11_test() -> Option<&'static LibX11Test> {
         Some(loaded)
     })
     .as_ref()
+}
+
+/// The X11 supervisor atomically replaces this six-number record after an
+/// approved display selection. Never interpolate a remote ID into a pipeline.
+pub(super) fn x11_region() -> Option<[u32; 6]> {
+    let path = env::var_os("PIULINK_X11_REGION")?;
+    let mut bytes = [0; 128];
+    let n = fs::File::open(path).ok()?.read(&mut bytes).ok()?;
+    let region @ [x, y, w, h, width, height]: [u32; 6] = serde_json::from_slice(&bytes[..n]).ok()?;
+    (w > 0 && h > 0 && width.max(height) <= 32768
+        && x.checked_add(w)? <= width && y.checked_add(h)? <= height).then_some(region)
+}
+
+fn map_x11_pointer(
+    pos: [i16; 2], reference: [i16; 2], desktop: [u32; 2], video: [u32; 2], region: Option<[u32; 6]>,
+) -> [u32; 2] {
+    let [x, y, w, h, _, _] = region.filter(|r| r[4..] == desktop)
+        .unwrap_or([0, 0, desktop[0], desktop[1], 0, 0]);
+    let scale = (f64::from(video[0]) / f64::from(w)).min(f64::from(video[1]) / f64::from(h));
+    [x + map_abs_axis(pos[0], reference[0], w, video[0], scale),
+     y + map_abs_axis(pos[1], reference[1], h, video[1], scale)]
+}
+
+#[test]
+fn x11_pointer_follows_selected_monitor_and_letterboxing() {
+    let map = |pos| map_x11_pointer(pos, [1920, 1080], [2560, 720], [1920, 1080],
+        Some([1280, 0, 1280, 720, 2560, 720]));
+    assert_eq!(map([960, 540]), [1920, 360]);
+    assert_eq!(map([1920, 1080]), [2559, 719]);
+    assert_eq!(map([0, 0]), [1280, 0]);
 }
 
 fn map_abs_axis(value: i16, extent: i16, source: u32, frame: u32, scale: f64) -> u32 {
@@ -242,6 +283,30 @@ impl Drop for DirectXTestInput {
     }
 }
 
+/// Linux desktop IMs (GTK and IBus) accept Unicode code points via
+/// Ctrl+Shift+U. Send only hexadecimal digits, without touching the user's
+/// clipboard or exposing the payload in process arguments.
+fn type_unicode(sink: &mut dyn InputSink, text: &str) -> bool {
+    if text.is_empty() || text.len() > 1024 || text.contains('\0') {
+        return false;
+    }
+    for ch in text.chars() {
+        sink.key_event(0x11, true);
+        sink.key_event(0x10, true);
+        sink.key_event(0x55, true);
+        sink.key_event(0x55, false);
+        sink.key_event(0x10, false);
+        sink.key_event(0x11, false);
+        for digit in format!("{:X}", ch as u32).bytes() {
+            sink.key_event(u16::from(digit), true);
+            sink.key_event(u16::from(digit), false);
+        }
+        sink.key_event(0x20, true);
+        sink.key_event(0x20, false);
+    }
+    true
+}
+
 impl InputSink for DirectXTestInput {
     fn mouse_move_rel(&mut self, dx: i16, dy: i16) {
         if !self.allow_event() {
@@ -264,10 +329,9 @@ impl InputSink for DirectXTestInput {
         if ref_w <= 0 || ref_h <= 0 || !self.allow_event() {
             return;
         }
-        let scale = (f64::from(self.video[0]) / f64::from(self.desktop[0]))
-            .min(f64::from(self.video[1]) / f64::from(self.desktop[1]));
-        let abs_x = map_abs_axis(x, ref_w, self.desktop[0], self.video[0], scale) as c_int;
-        let abs_y = map_abs_axis(y, ref_h, self.desktop[1], self.video[1], scale) as c_int;
+        let [abs_x, abs_y] = map_x11_pointer(
+            [x, y], [ref_w, ref_h], self.desktop, self.video, x11_region(),
+        ).map(|v| v as c_int);
         let before = X11_ERROR_COUNT.load(Ordering::Relaxed);
         unsafe {
             (self.lib.XTestFakeMotionEvent)(self.display, self.screen, abs_x, abs_y, 0);
@@ -313,6 +377,29 @@ impl InputSink for DirectXTestInput {
             (self.lib.XFlush)(self.display);
         }
         self.finish_call(before);
+    }
+
+    fn mouse_scroll_horizontal(&mut self, clicks: i16) {
+        if clicks == 0 || !self.allow_event() {
+            return;
+        }
+        let clamped = clicks.clamp(-64, 64);
+        let xbtn: c_uint = if clamped > 0 { 7 } else { 6 };
+        let before = X11_ERROR_COUNT.load(Ordering::Relaxed);
+        for _ in 0..clamped.unsigned_abs() {
+            unsafe {
+                (self.lib.XTestFakeButtonEvent)(self.display, xbtn, 1, 0);
+                (self.lib.XTestFakeButtonEvent)(self.display, xbtn, 0, 0);
+            }
+        }
+        unsafe {
+            (self.lib.XFlush)(self.display);
+        }
+        self.finish_call(before);
+    }
+
+    fn input_text(&mut self, text: &str) -> bool {
+        type_unicode(self, text)
     }
 
     fn key_event(&mut self, vk_code: u16, down: bool) {
@@ -512,10 +599,9 @@ impl InputSink for LinuxXdotoolInput {
         if ref_w <= 0 || ref_h <= 0 {
             return;
         }
-        let scale = (f64::from(self.video[0]) / f64::from(desktop[0]))
-            .min(f64::from(self.video[1]) / f64::from(desktop[1]));
-        let xs = map_abs_axis(x, ref_w, desktop[0], self.video[0], scale).to_string();
-        let ys = map_abs_axis(y, ref_h, desktop[1], self.video[1], scale).to_string();
+        let [xs, ys] = map_x11_pointer(
+            [x, y], [ref_w, ref_h], desktop, self.video, x11_region(),
+        ).map(|v| v.to_string());
         self.send_cmd(&format!("mousemove {xs} {ys}"), &["mousemove", &xs, &ys]);
     }
 
@@ -542,6 +628,22 @@ impl InputSink for LinuxXdotoolInput {
             &format!("click --repeat {count} --delay 0 {btn}"),
             &["click", "--repeat", &count, "--delay", "0", btn],
         );
+    }
+
+    fn mouse_scroll_horizontal(&mut self, clicks: i16) {
+        if clicks == 0 {
+            return;
+        }
+        let btn = if clicks > 0 { "7" } else { "6" };
+        let count = clicks.clamp(-64, 64).unsigned_abs().to_string();
+        self.send_cmd(
+            &format!("click --repeat {count} --delay 0 {btn}"),
+            &["click", "--repeat", &count, "--delay", "0", btn],
+        );
+    }
+
+    fn input_text(&mut self, text: &str) -> bool {
+        type_unicode(self, text)
     }
 
     fn key_event(&mut self, vk_code: u16, down: bool) {
@@ -1083,6 +1185,241 @@ fn detect_ffmpeg_hw_encoder(ffmpeg: &Path, codec: VideoCodec) -> String {
     }
 }
 
+const GRAPHICAL_ENV_KEYS: &[&str] = &[
+    "WAYLAND_DISPLAY",
+    "XDG_SESSION_TYPE",
+    "XDG_CURRENT_DESKTOP",
+    "DISPLAY",
+    "XAUTHORITY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR",
+    "NIRI_SOCKET",
+];
+
+fn parse_systemd_environment_lines(raw: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for line in raw.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if !GRAPHICAL_ENV_KEYS.contains(&key) {
+            continue;
+        }
+        let mut val = v.trim();
+        if val.len() >= 2
+            && ((val.starts_with('"') && val.ends_with('"'))
+                || (val.starts_with('\'') && val.ends_with('\'')))
+        {
+            val = &val[1..val.len() - 1];
+        }
+        if !val.is_empty() && !val.contains('\0') {
+            map.insert(key.to_string(), val.to_string());
+        }
+    }
+    map
+}
+
+fn discover_wayland_socket_in_dir(runtime_dir: &Path) -> Option<String> {
+    let preferred = runtime_dir.join("wayland-0");
+    if preferred.exists() {
+        return Some("wayland-0".to_string());
+    }
+    let entries = fs::read_dir(runtime_dir).ok()?;
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            (name.starts_with("wayland-") && !name.ends_with(".lock")).then_some(name)
+        })
+        .collect();
+    names.sort();
+    names.into_iter().next()
+}
+
+fn discover_xauthority_in_dir(runtime_dir: &Path) -> Option<String> {
+    if let Ok(entries) = fs::read_dir(runtime_dir) {
+        let mut candidates: Vec<(Option<std::time::SystemTime>, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with(".mutter-Xwaylandauth.") || name.starts_with("xauth_") {
+                    let p = e.path();
+                    let mtime = fs::metadata(&p).ok().and_then(|m| m.modified().ok());
+                    Some((mtime, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        if let Some((_, best)) = candidates.into_iter().next() {
+            return Some(best.to_string_lossy().into_owned());
+        }
+    }
+    let gdm_auth = runtime_dir.join("gdm/Xauthority");
+    if gdm_auth.is_file() {
+        return Some(gdm_auth.to_string_lossy().into_owned());
+    }
+    if let Ok(home) = env::var("HOME") {
+        let home_auth = PathBuf::from(home).join(".Xauthority");
+        if home_auth.is_file() {
+            return Some(home_auth.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn probe_live_graphical_env() -> std::collections::BTreeMap<String, String> {
+    static CACHE: OnceLock<Mutex<(Option<Instant>, std::collections::BTreeMap<String, String>)>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new((None, std::collections::BTreeMap::new())));
+    if let Ok(guard) = cache.lock() {
+        if let Some(ts) = guard.0 {
+            if ts.elapsed() < Duration::from_secs(2) {
+                return guard.1.clone();
+            }
+        }
+    }
+
+    let mut map = std::collections::BTreeMap::new();
+    for &key in GRAPHICAL_ENV_KEYS {
+        if let Ok(val) = env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                map.insert(key.to_string(), trimmed.to_string());
+            }
+        }
+    }
+
+    let uid = unsafe { libc::getuid() };
+    let default_runtime_dir = PathBuf::from(format!("/run/user/{uid}"));
+    if !map.contains_key("XDG_RUNTIME_DIR") && default_runtime_dir.is_dir() {
+        map.insert(
+            "XDG_RUNTIME_DIR".to_string(),
+            default_runtime_dir.to_string_lossy().into_owned(),
+        );
+    }
+    let runtime_dir = map
+        .get("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or(default_runtime_dir);
+    if !map.contains_key("DBUS_SESSION_BUS_ADDRESS") {
+        let bus = runtime_dir.join("bus");
+        if bus.exists() {
+            map.insert(
+                "DBUS_SESSION_BUS_ADDRESS".to_string(),
+                format!("unix:path={}", bus.display()),
+            );
+        }
+    }
+
+    let needs_probe = !map.contains_key("WAYLAND_DISPLAY")
+        || !map.contains_key("XDG_CURRENT_DESKTOP")
+        || !map.contains_key("DISPLAY")
+        || !map.contains_key("XAUTHORITY");
+    if needs_probe {
+        let mut sys_cmd = Command::new("systemctl");
+        sys_cmd
+            .args(["--user", "show-environment"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(rt) = map.get("XDG_RUNTIME_DIR") {
+            sys_cmd.env("XDG_RUNTIME_DIR", rt);
+        }
+        if let Some(bus) = map.get("DBUS_SESSION_BUS_ADDRESS") {
+            sys_cmd.env("DBUS_SESSION_BUS_ADDRESS", bus);
+        }
+        if let Ok(out) = sys_cmd.output() {
+            if out.status.success() {
+                for (k, v) in parse_systemd_environment_lines(&String::from_utf8_lossy(&out.stdout))
+                {
+                    map.entry(k).or_insert(v);
+                }
+            }
+        }
+    }
+
+    if !map.contains_key("WAYLAND_DISPLAY") && runtime_dir.is_dir() {
+        if let Some(sock) = discover_wayland_socket_in_dir(&runtime_dir) {
+            map.insert("WAYLAND_DISPLAY".to_string(), sock);
+        }
+    }
+    if map.contains_key("WAYLAND_DISPLAY") && !map.contains_key("XDG_SESSION_TYPE") {
+        map.insert("XDG_SESSION_TYPE".to_string(), "wayland".to_string());
+    }
+    if !map.contains_key("XAUTHORITY") && runtime_dir.is_dir() {
+        if let Some(xauth) = discover_xauthority_in_dir(&runtime_dir) {
+            map.insert("XAUTHORITY".to_string(), xauth);
+        }
+    }
+    if !map.contains_key("DISPLAY") && Path::new("/tmp/.X11-unix/X0").exists() {
+        map.insert("DISPLAY".to_string(), ":0".to_string());
+    }
+
+    if !map.contains_key("XDG_CURRENT_DESKTOP") || !map.contains_key("XDG_SESSION_TYPE") {
+        if let Ok(user) = env::var("USER") {
+            if !user.trim().is_empty() {
+                if let Ok(out) = Command::new("loginctl")
+                    .args(["show-user", user.trim(), "-p", "Display", "--value"])
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                {
+                    let sid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if out.status.success() && !sid.is_empty() {
+                        if let Ok(sout) = Command::new("loginctl")
+                            .args(["show-session", &sid, "-p", "Type", "-p", "Desktop"])
+                            .stdin(Stdio::null())
+                            .stderr(Stdio::null())
+                            .output()
+                        {
+                            if sout.status.success() {
+                                for line in String::from_utf8_lossy(&sout.stdout).lines() {
+                                    if let Some(t) = line.strip_prefix("Type=") {
+                                        let t = t.trim();
+                                        if matches!(t, "wayland" | "x11") {
+                                            map.entry("XDG_SESSION_TYPE".to_string())
+                                                .or_insert_with(|| t.to_string());
+                                        }
+                                    } else if let Some(d) = line.strip_prefix("Desktop=") {
+                                        let d = d.trim();
+                                        if !d.is_empty() {
+                                            map.entry("XDG_CURRENT_DESKTOP".to_string())
+                                                .or_insert_with(|| d.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = (Some(Instant::now()), map.clone());
+    }
+    map
+}
+
+/// Populates any missing graphical session environment variables in the current process
+/// (guarded by a mutex so concurrent calls are serialized) and returns the merged map.
+fn sync_graphical_env() -> std::collections::BTreeMap<String, String> {
+    static ENV_WRITE_LOCK: Mutex<()> = Mutex::new(());
+    let map = probe_live_graphical_env();
+    if let Ok(_guard) = ENV_WRITE_LOCK.lock() {
+        for (k, v) in &map {
+            let missing = env::var(k).map(|cur| cur.trim().is_empty()).unwrap_or(true);
+            if missing {
+                env::set_var(k, v);
+            }
+        }
+    }
+    map
+}
+
 fn is_wayland_session() -> bool {
     if env::var("XDG_SESSION_TYPE")
         .map(|v| v.trim().eq_ignore_ascii_case("wayland"))
@@ -1090,9 +1427,16 @@ fn is_wayland_session() -> bool {
     {
         return true;
     }
-    env::var("WAYLAND_DISPLAY")
+    if env::var("WAYLAND_DISPLAY")
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false)
+    {
+        return true;
+    }
+    let live = sync_graphical_env();
+    live.get("XDG_SESSION_TYPE")
+        .is_some_and(|v| v.eq_ignore_ascii_case("wayland"))
+        || live.get("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
 fn piulink_linux_state_dir() -> Option<PathBuf> {
@@ -2763,6 +3107,21 @@ impl InputSink for WaylandPortalInput {
         });
     }
 
+    fn mouse_scroll_horizontal(&mut self, clicks: i16) {
+        if clicks == 0 {
+            return;
+        }
+        let steps = i32::from(clicks.clamp(-64, 64));
+        self.run_portal_op(|s| {
+            s.bus
+                .rd_notify_pointer_axis_discrete(&s.session_handle, 1, steps)
+        });
+    }
+
+    fn input_text(&mut self, text: &str) -> bool {
+        type_unicode(self, text)
+    }
+
     fn key_event(&mut self, vk_code: u16, down: bool) {
         let Some(keycode) = vk_to_evdev_keycode(vk_code) else {
             return;
@@ -2824,6 +3183,157 @@ struct UinputAbsSetup {
     absinfo: InputAbsInfo,
 }
 
+// Share the authenticated controller packet decoder, sequence handling,
+// and slot lifetime with the portable macOS backend.
+#[path = "../../../integration/macos-host/src/gamepad_input.rs"]
+mod gamepad_input;
+
+#[derive(Default)]
+struct LinuxPads([Option<fs::File>; gamepad_input::MAX_GAMEPADS]);
+
+const PAD_BUTTONS: &[(u32, u16)] = &[
+    (0x0010, 0x13b), (0x0020, 0x13a), // Start, Select
+    (0x0040, 0x13d), (0x0080, 0x13e), // Thumb sticks
+    (0x0100, 0x136), (0x0200, 0x137), // Shoulders
+    (0x0400, 0x13c),                 // Guide
+    (0x1000, 0x130), (0x2000, 0x131), (0x4000, 0x133), (0x8000, 0x134),
+];
+const PAD_AXES: &[(u16, i32, i32)] = &[
+    (0, -32768, 32767), (1, -32768, 32767), (2, 0, 255),
+    (3, -32768, 32767), (4, -32768, 32767), (5, 0, 255),
+    (16, -1, 1), (17, -1, 1),
+];
+
+fn pad_axes(report: &gamepad_input::GamepadReport) -> [i32; 8] {
+    let [lx, ly, rx, ry] = report.sticks;
+    let pressed = |bit: u32| i32::from(report.buttons & bit != 0);
+    [
+        i32::from(lx), i32::from(ly.saturating_neg()), i32::from(report.triggers[0]),
+        i32::from(rx), i32::from(ry.saturating_neg()), i32::from(report.triggers[1]),
+        pressed(8) - pressed(4), pressed(2) - pressed(1),
+    ]
+}
+
+impl gamepad_input::GamepadSink for LinuxPads {
+    fn attach(&mut self, slot: usize) -> std::io::Result<()> {
+        use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+        let file = fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK)
+            .open("/dev/uinput")?;
+        let fd = file.as_raw_fd();
+        let check = |rc| if rc < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) };
+        // SAFETY: each ioctl receives the integer or matching repr(C) struct
+        // required by the Linux uinput ABI. The owned descriptor stays open.
+        unsafe {
+            check(libc::ioctl(fd, UI_SET_EVBIT as _, 1 as c_int))?;
+            check(libc::ioctl(fd, UI_SET_EVBIT as _, 3 as c_int))?;
+            for &(_, key) in PAD_BUTTONS {
+                check(libc::ioctl(fd, UI_SET_KEYBIT as _, key as c_int))?;
+            }
+            for &(code, minimum, maximum) in PAD_AXES {
+                let setup = UinputAbsSetup {
+                    code,
+                    absinfo: InputAbsInfo { value: 0, minimum, maximum, fuzz: 0, flat: 0, resolution: 0 },
+                };
+                check(libc::ioctl(fd, UI_SET_ABSBIT as _, code as c_int))?;
+                check(libc::ioctl(fd, UI_ABS_SETUP as _, &setup))?;
+            }
+            let mut setup = UinputSetup {
+                id: UinputInputId { bustype: 0x06, vendor: 0x1234, product: 0x5679, version: 1 },
+                name: [0; 80],
+                ff_effects_max: 0,
+            };
+            for (dst, ch) in setup.name.iter_mut().zip(format!("PiuLink Gamepad {}", slot + 1).bytes()) {
+                *dst = ch as c_char;
+            }
+            check(libc::ioctl(fd, UI_DEV_SETUP as _, &setup))?;
+            check(libc::ioctl(fd, UI_DEV_CREATE as _))?;
+        }
+        self.0[slot] = Some(file);
+        Ok(())
+    }
+
+    fn report(&mut self, slot: usize, report: &gamepad_input::GamepadReport) -> std::io::Result<()> {
+        let file = self.0[slot].as_mut().ok_or_else(|| std::io::Error::other("missing gamepad"))?;
+        let mut events = Vec::with_capacity(20);
+        let mut emit = |type_, code, value| events.push(LinuxInputEvent {
+            tv_sec: 0, tv_usec: 0, type_, code, value,
+        });
+        for &(mask, code) in PAD_BUTTONS {
+            emit(1, code, i32::from(report.buttons & mask != 0));
+        }
+        for (&(code, _, _), value) in PAD_AXES.iter().zip(pad_axes(report)) {
+            emit(3, code, value);
+        }
+        emit(0, 0, 0); // SYN_REPORT
+        // Write the contiguous array directly to the kernel, like UinputSink.
+        use std::os::fd::AsRawFd;
+        let size = std::mem::size_of_val(events.as_slice());
+        let n = unsafe { libc::write(file.as_raw_fd(), events.as_ptr().cast(), size) };
+        if n < 0 { return Err(std::io::Error::last_os_error()); }
+        if n as usize != size { return Err(std::io::Error::other("short gamepad write")); }
+        Ok(())
+    }
+
+    fn detach(&mut self, slot: usize) {
+        // uinput destroys the virtual device when the final fd closes.
+        self.0[slot] = None;
+    }
+}
+
+pub(crate) fn gamepad_handler() -> impl FnMut(u32, &[u8]) -> bool {
+    let enabled = env::var("PIULINK_GAMEPAD").as_deref() != Ok("off");
+    let mut pads = gamepad_input::GamepadInput::new(LinuxPads::default());
+    let mut reported = false;
+    move |sequence, packet| enabled && match pads.handle_packet(sequence, packet) {
+        Ok(handled) => handled,
+        Err(e) => {
+            if !reported {
+                eprintln!("PiuLink virtual gamepad unavailable: {e}");
+                reported = true;
+            }
+            true
+        }
+    }
+}
+
+#[test]
+fn linux_gamepad_writes_complete_events_and_releases_slot_without_uinput() {
+    use gamepad_input::GamepadSink;
+    use std::io::{Read, Seek};
+    let mut file = tempfile::tempfile().unwrap();
+    let mut pads = LinuxPads::default();
+    pads.0[0] = Some(file.try_clone().unwrap());
+    let report = gamepad_input::GamepadReport {
+        buttons: 0x1000, triggers: [37, 202], sticks: [-42, -81, 100, 0],
+    };
+    pads.report(0, &report).unwrap();
+    pads.detach(0);
+    assert!(pads.report(0, &report).is_err());
+    file.rewind().unwrap();
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).unwrap();
+    let stride = std::mem::size_of::<LinuxInputEvent>();
+    assert_eq!(data.len(), (PAD_BUTTONS.len() + PAD_AXES.len() + 1) * stride);
+    let events: Vec<_> = data.chunks_exact(stride).map(|raw| {
+        let tail = &raw[stride-8..];
+        (u16::from_ne_bytes(tail[..2].try_into().unwrap()),
+            u16::from_ne_bytes(tail[2..4].try_into().unwrap()),
+            i32::from_ne_bytes(tail[4..].try_into().unwrap()))
+    }).collect();
+    assert!(events.contains(&(1, 0x130, 1)));
+    assert!(events.contains(&(3, 0, -42)));
+    assert!(events.contains(&(3, 1, 81)));
+    assert_eq!(events.last(), Some(&(0, 0, 0)));
+}
+
+#[test]
+fn xinput_axes_preserve_triggers_and_flip_y_without_overflow() {
+    let report = gamepad_input::GamepadReport {
+        buttons: 9, triggers: [4, 255], sticks: [-17, i16::MIN, 18, 19],
+    };
+    assert_eq!(pad_axes(&report), [-17, 32767, 4, 18, -19, 255, 1, -1]);
+}
+
 struct UinputSink {
     fd: c_int,
 }
@@ -2845,6 +3355,7 @@ impl UinputSink {
                 && libc::ioctl(fd, UI_SET_EVBIT as _, 0x03 as c_int) >= 0 // EV_ABS
                 && libc::ioctl(fd, UI_SET_RELBIT as _, 0x00 as c_int) >= 0 // REL_X
                 && libc::ioctl(fd, UI_SET_RELBIT as _, 0x01 as c_int) >= 0 // REL_Y
+                && libc::ioctl(fd, UI_SET_RELBIT as _, 0x06 as c_int) >= 0 // REL_HWHEEL
                 && libc::ioctl(fd, UI_SET_RELBIT as _, 0x08 as c_int) >= 0 // REL_WHEEL
                 && libc::ioctl(fd, UI_SET_ABSBIT as _, 0x00 as c_int) >= 0 // ABS_X
                 && libc::ioctl(fd, UI_SET_ABSBIT as _, 0x01 as c_int) >= 0; // ABS_Y
@@ -2994,6 +3505,16 @@ impl InputSink for UinputSink {
         }
     }
 
+    fn mouse_scroll_horizontal(&mut self, clicks: i16) {
+        if clicks != 0 {
+            self.emit(0x02, 0x06, i32::from(clicks.clamp(-64, 64)));
+        }
+    }
+
+    fn input_text(&mut self, text: &str) -> bool {
+        type_unicode(self, text)
+    }
+
     fn key_event(&mut self, vk_code: u16, down: bool) {
         if let Some(keycode) = vk_to_evdev_keycode(vk_code) {
             self.emit(0x01, keycode as u16, i32::from(down));
@@ -3112,6 +3633,8 @@ fn build_gstreamer_pipewire_args(
                     "nvh265enc".into(),
                     "preset=low-latency-hq".into(),
                     "zerolatency=true".into(),
+                    "bframes=0".into(),
+                    "aud=true".into(),
                     format!("bitrate={bitrate}"),
                     format!("gop-size={gop}"),
                 ]);
@@ -3120,6 +3643,8 @@ fn build_gstreamer_pipewire_args(
                     "vah265enc".into(),
                     format!("bitrate={bitrate}"),
                     "rate-control=cbr".into(),
+                    "b-frames=0".into(),
+                    "aud=true".into(),
                     format!("key-int-max={gop}"),
                 ]);
             } else {
@@ -3127,6 +3652,7 @@ fn build_gstreamer_pipewire_args(
                     "x265enc".into(),
                     "tune=zerolatency".into(),
                     "speed-preset=ultrafast".into(),
+                    "option-string=aud=1:bframes=0:repeat-headers=1".into(),
                     format!("bitrate={bitrate}"),
                     format!("key-int-max={gop}"),
                 ]);
@@ -3145,6 +3671,8 @@ fn build_gstreamer_pipewire_args(
                     "nvh264enc".into(),
                     "preset=low-latency-hq".into(),
                     "zerolatency=true".into(),
+                    "bframes=0".into(),
+                    "aud=true".into(),
                     format!("bitrate={bitrate}"),
                     format!("gop-size={gop}"),
                 ]);
@@ -3153,6 +3681,8 @@ fn build_gstreamer_pipewire_args(
                     "vah264enc".into(),
                     format!("bitrate={bitrate}"),
                     "rate-control=cbr".into(),
+                    "b-frames=0".into(),
+                    "aud=true".into(),
                     format!("key-int-max={gop}"),
                 ]);
             } else {
@@ -3321,6 +3851,10 @@ fn spawn_diagnostic_slate_annexb(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     cmd.spawn()
         .with_context(|| format!("failed to spawn Wayland diagnostic slate ({ffmpeg})"))
 }
@@ -3354,6 +3888,16 @@ fn build_gstreamer_args(
             format!("use-damage={}", if use_damage { "true" } else { "false" }),
             format!("show-pointer={}", if draw_mouse { "true" } else { "false" }),
         ]);
+        if let Some([x, y, w, h, width, height]) = x11_region() {
+            if let Some(path) = env::var_os("PIULINK_X11_REGION") {
+                let _ = fs::remove_file(PathBuf::from(path).with_extension("ack"));
+            }
+            args.extend([
+                "!".into(), "videocrop".into(), "name=piulink_screen".into(),
+                format!("left={x}"), format!("top={y}"),
+                format!("right={}", width - w - x), format!("bottom={}", height - h - y),
+            ]);
+        }
     }
 
     args.extend([
@@ -3378,6 +3922,8 @@ fn build_gstreamer_args(
                     "nvh265enc".into(),
                     "preset=low-latency-hq".into(),
                     "zerolatency=true".into(),
+                    "bframes=0".into(),
+                    "aud=true".into(),
                     format!("bitrate={bitrate}"),
                     format!("gop-size={gop}"),
                 ]);
@@ -3386,6 +3932,8 @@ fn build_gstreamer_args(
                     "vah265enc".into(),
                     format!("bitrate={bitrate}"),
                     "rate-control=cbr".into(),
+                    "b-frames=0".into(),
+                    "aud=true".into(),
                     format!("key-int-max={gop}"),
                 ]);
             } else {
@@ -3393,6 +3941,7 @@ fn build_gstreamer_args(
                     "x265enc".into(),
                     "tune=zerolatency".into(),
                     "speed-preset=ultrafast".into(),
+                    "option-string=aud=1:bframes=0:repeat-headers=1".into(),
                     format!("bitrate={bitrate}"),
                     format!("key-int-max={gop}"),
                 ]);
@@ -3411,6 +3960,8 @@ fn build_gstreamer_args(
                     "nvh264enc".into(),
                     "preset=low-latency-hq".into(),
                     "zerolatency=true".into(),
+                    "bframes=0".into(),
+                    "aud=true".into(),
                     format!("bitrate={bitrate}"),
                     format!("gop-size={gop}"),
                 ]);
@@ -3419,6 +3970,8 @@ fn build_gstreamer_args(
                     "vah264enc".into(),
                     format!("bitrate={bitrate}"),
                     "rate-control=cbr".into(),
+                    "b-frames=0".into(),
+                    "aud=true".into(),
                     format!("key-int-max={gop}"),
                 ]);
             } else {
@@ -3761,6 +4314,7 @@ fn spawn_kmsgrab_annexb(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
+    cmd.process_group(0);
     #[cfg(target_os = "linux")]
     unsafe {
         cmd.pre_exec(|| {
@@ -3777,74 +4331,34 @@ fn spawn_kmsgrab_annexb(
     }
 }
 
-impl HostPlatformBackend for LinuxHostBackend {
-    fn os_name(&self) -> &'static str {
-        "linux"
-    }
-
-    fn enumerate_displays(&self) -> Vec<DisplayInfo> {
-        let display_env = env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
-        if let Ok(out) = Command::new("xrandr")
-            .env("DISPLAY", &display_env)
-            .arg("--query")
-            .output()
-        {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let mut list = Vec::new();
-                for line in text.lines() {
-                    if let Some((name, rest)) = line.split_once(" connected") {
-                        let mut width = 1920u32;
-                        let mut height = 1080u32;
-                        for tok in rest.split_whitespace() {
-                            if let Some((wh, _)) = tok.split_once('+') {
-                                if let Some((w, h)) = wh.split_once('x') {
-                                    if let (Ok(pw), Ok(ph)) = (w.parse(), h.parse()) {
-                                        width = pw;
-                                        height = ph;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        list.push(DisplayInfo {
-                            id: name.trim().to_owned(),
-                            name: name.trim().to_owned(),
-                            width,
-                            height,
-                            refresh_hz: 60,
-                        });
-                    }
-                }
-                if !list.is_empty() {
-                    return list;
-                }
-            }
-        }
-        let drm = enumerate_drm_displays();
-        if !drm.is_empty() {
-            return drm;
-        }
-        vec![DisplayInfo {
-            id: display_env,
-            name: "Linux X11/Wayland Display".into(),
-            width: 1920,
-            height: 1080,
-            refresh_hz: 60,
-        }]
-    }
-
-    fn media_helper(&self) -> String {
-        resolve_media_helper()
-    }
-
-    fn spawn_ffmpeg_annexb(&self, req: &VideoCaptureRequest) -> Result<Child> {
+impl LinuxHostBackend {
+    fn spawn_video_process(&self, req: &VideoCaptureRequest, mut control: Option<&mut Option<super::linux_gst::Encoder>>) -> Result<Child> {
+        use std::os::unix::process::CommandExt;
+        let live_env = sync_graphical_env();
         let explicit_ffmpeg = env::var("PIULINK_FFMPEG")
             .ok()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        let display = env::var("DISPLAY").unwrap_or_else(|_| ":0.0".into());
-        let preferred_enc = env::var("PIULINK_ENCODER").unwrap_or_default();
+        let has_display_env = env::var("DISPLAY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_some()
+            || live_env.contains_key("DISPLAY");
+        let display = env::var("DISPLAY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| live_env.get("DISPLAY").cloned())
+            .unwrap_or_else(|| ":0.0".into());
+        let preferred_enc = env::var("PIULINK_ENCODER").unwrap_or_else(|_| {
+            let name = ENCODER_SETTINGS.get().map_or("", |(name, _)| name.as_str());
+            match (name, req.codec) {
+                ("vaapi", VideoCodec::H264) => "h264_vaapi",
+                ("vaapi", VideoCodec::Hevc) => "hevc_vaapi",
+                ("nvenc", VideoCodec::H264) => "h264_nvenc",
+                ("nvenc", VideoCodec::Hevc) => "hevc_nvenc",
+                _ => name,
+            }.to_owned()
+        });
         let capture_source = env::var("PIULINK_CAPTURE_SOURCE").unwrap_or_default();
         let force_kmsgrab = capture_source.eq_ignore_ascii_case("kmsgrab");
         let force_x11grab = capture_source.eq_ignore_ascii_case("x11grab");
@@ -3860,18 +4374,19 @@ impl HostPlatformBackend for LinuxHostBackend {
                 eprintln!("[piulink-linux] 拒绝启用 kmsgrab：未找到受 root 保护的系统 /usr/bin/ffmpeg");
             }
         }
+        let wayland_active = is_wayland_session();
         let use_testsrc = capture_source.eq_ignore_ascii_case("testsrc")
             || (!use_pipewire
                 && !force_x11grab
-                && !is_wayland_session()
-                && env::var("DISPLAY").is_err()
+                && !wayland_active
+                && !has_display_env
                 && !can_open_x11_display(&display));
         let draw_mouse_bool = matches!(env::var("PIULINK_DRAW_MOUSE").as_deref(), Ok("1"));
 
         // On Wayland (e.g. Ubuntu 26.10 / GNOME 51 where Xorg is removed and DISPLAY=:0 is
         // rootless Xwayland), x11grab returns 100% black frames. Prefer xdg-desktop-portal
         // (RemoteDesktop + ScreenCast with persist_mode=2) -> PipeWire -> GStreamer.
-        if !use_testsrc && !force_x11grab && (is_wayland_session() || use_pipewire) {
+        if !use_testsrc && !force_x11grab && (wayland_active || use_pipewire) {
             if let Some(gst) = find_in_path("gst-launch-1.0") {
                 if find_in_path("gst-inspect-1.0").is_some()
                     && !gst_element_available("pipewiresrc")
@@ -3912,8 +4427,20 @@ impl HostPlatformBackend for LinuxHostBackend {
                                     return Err(err);
                                 }
                             };
+                            if let Some(live) = control.as_deref_mut() {
+                                match super::linux_gst::spawn(&args, req.fps, &live_env) {
+                                    Ok((child, encoder)) => {
+                                        unsafe { libc::close(inherited_fd); }
+                                        *live = Some(encoder);
+                                        return Ok(child);
+                                    }
+                                    Err(err) => eprintln!("GStreamer live control unavailable: {err}"),
+                                }
+                            }
                             let mut cmd = Command::new(&gst);
-                            cmd.args(&args)
+                            cmd.process_group(0)
+                                .envs(&live_env)
+                                .args(&args)
                                 .stdin(Stdio::null())
                                 .stdout(Stdio::piped())
                                 .stderr(Stdio::inherit());
@@ -4021,13 +4548,32 @@ impl HostPlatformBackend for LinuxHostBackend {
             }
         }
 
+        // Prefer live control where GStreamer can provide the requested source and codec.
+        // Respect explicit FFmpeg selection, KMS capture and the original CLI fallbacks.
+        if !force_kmsgrab && explicit_ffmpeg.is_none() {
+            if let Some(live) = control.as_deref_mut() {
+                if let Ok(selected) = resolve_gstreamer_encoder_preference(req.codec, &preferred_enc) {
+                    let args = build_gstreamer_args(req, use_testsrc, draw_mouse_bool, &selected);
+                    match super::linux_gst::spawn(&args, req.fps, &live_env) {
+                        Ok((child, encoder)) => {
+                            *live = Some(encoder);
+                            return Ok(child);
+                        }
+                        Err(err) => eprintln!("GStreamer live control unavailable: {err}"),
+                    }
+                }
+            }
+        }
+
         if (use_pipewire || (explicit_ffmpeg.is_none() && find_in_path("ffmpeg").is_none()))
             && find_in_path("gst-launch-1.0").is_some()
         {
             if let Some(gst) = find_in_path("gst-launch-1.0") {
                 let args = build_gstreamer_args(req, use_testsrc, draw_mouse_bool, &preferred_enc);
                 let mut cmd = Command::new(&gst);
-                cmd.args(&args)
+                cmd.process_group(0)
+                    .envs(&live_env)
+                    .args(&args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::inherit());
@@ -4056,6 +4602,7 @@ impl HostPlatformBackend for LinuxHostBackend {
 
         let build_cmd = |selected_encoder: &str| {
             let mut cmd = Command::new(&ffmpeg);
+            cmd.process_group(0).envs(&live_env);
             cmd.args(["-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay"]);
 
             if selected_encoder.ends_with("_vaapi") {
@@ -4074,7 +4621,10 @@ impl HostPlatformBackend for LinuxHostBackend {
                 ]);
             } else {
                 let mut input_spec = display.clone();
-                if let Some(disp_id) =
+                if let Some([x, y, w, h, _, _]) = x11_region() {
+                    cmd.args(["-video_size", &format!("{w}x{h}")]);
+                    input_spec = format!("{display}+{x},{y}");
+                } else if let Some(disp_id) =
                     req.display_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 {
                     if let Ok(out) = Command::new("xrandr")
@@ -4174,7 +4724,86 @@ impl HostPlatformBackend for LinuxHostBackend {
         Ok(child)
     }
 
+}
+
+impl HostPlatformBackend for LinuxHostBackend {
+    fn os_name(&self) -> &'static str {
+        "linux"
+    }
+
+    fn enumerate_displays(&self) -> Vec<DisplayInfo> {
+        let live_env = sync_graphical_env();
+        let display_env = env::var("DISPLAY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| live_env.get("DISPLAY").cloned())
+            .unwrap_or_else(|| ":0".into());
+        let mut xr_cmd = Command::new("xrandr");
+        xr_cmd.env("DISPLAY", &display_env).arg("--query");
+        if let Some(xauth) = live_env.get("XAUTHORITY") {
+            xr_cmd.env("XAUTHORITY", xauth);
+        }
+        if let Ok(out) = xr_cmd.output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut list = Vec::new();
+                for line in text.lines() {
+                    if let Some((name, rest)) = line.split_once(" connected") {
+                        let mut width = 1920u32;
+                        let mut height = 1080u32;
+                        for tok in rest.split_whitespace() {
+                            if let Some((wh, _)) = tok.split_once('+') {
+                                if let Some((w, h)) = wh.split_once('x') {
+                                    if let (Ok(pw), Ok(ph)) = (w.parse(), h.parse()) {
+                                        width = pw;
+                                        height = ph;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        list.push(DisplayInfo {
+                            id: name.trim().to_owned(),
+                            name: name.trim().to_owned(),
+                            width,
+                            height,
+                            refresh_hz: 60,
+                        });
+                    }
+                }
+                if !list.is_empty() {
+                    return list;
+                }
+            }
+        }
+        let drm = enumerate_drm_displays();
+        if !drm.is_empty() {
+            return drm;
+        }
+        vec![DisplayInfo {
+            id: display_env,
+            name: "Linux X11/Wayland Display".into(),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+        }]
+    }
+
+    fn media_helper(&self) -> String {
+        resolve_media_helper()
+    }
+
+    fn spawn_ffmpeg_annexb(&self, req: &VideoCaptureRequest) -> Result<Child> {
+        self.spawn_video_process(req, None)
+    }
+
+    fn spawn_live_video(&self, req: &VideoCaptureRequest, live: &mut Option<super::linux_gst::Encoder>) -> Result<Child> {
+        self.spawn_video_process(req, Some(live))
+    }
+
     fn open_input_sink(&self, video: [u32; 2]) -> Box<dyn InputSink> {
+        let live_env = sync_graphical_env();
         let wayland = is_wayland_session();
         if wayland {
             let locked = super::linux_unlock::is_screen_locked();
@@ -4199,18 +4828,27 @@ impl HostPlatformBackend for LinuxHostBackend {
                 return Box::new(uinput);
             }
         }
-        let display = env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
+        let display = env::var("DISPLAY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| live_env.get("DISPLAY").cloned())
+            .unwrap_or_else(|| ":0".into());
         if let Some(direct) = DirectXTestInput::try_open(&display, video, wayland) {
             return Box::new(direct);
+        }
+        if let Some(uinput) = UinputSink::try_open() {
+            return Box::new(uinput);
         }
         Box::new(LinuxXdotoolInput::new(display, video))
     }
 
     fn is_screen_locked(&self) -> bool {
+        let _ = sync_graphical_env();
         super::linux_unlock::is_screen_locked()
     }
 
     fn trigger_auto_unlock(&self, credential: zeroize::Zeroizing<String>) -> &'static str {
+        let _ = sync_graphical_env();
         super::linux_unlock::trigger(credential)
     }
 
@@ -4441,5 +5079,79 @@ mod tests {
         assert!(!is_hw_ffmpeg_encoder("libx265"));
         assert_eq!(software_fallback_encoder(VideoCodec::H264), "libx264");
         assert_eq!(software_fallback_encoder(VideoCodec::Hevc), "libx265");
+    }
+
+    #[test]
+    fn all_gstreamer_encoders_enable_aud_and_zero_bframes() {
+        for (codec, enc, expected_aud_prop) in [
+            (VideoCodec::H264, "x264enc", "aud=true"),
+            (VideoCodec::H264, "vah264enc", "aud=true"),
+            (VideoCodec::H264, "nvh264enc", "aud=true"),
+            (
+                VideoCodec::Hevc,
+                "x265enc",
+                "option-string=aud=1:bframes=0:repeat-headers=1",
+            ),
+            (VideoCodec::Hevc, "vah265enc", "aud=true"),
+            (VideoCodec::Hevc, "nvh265enc", "aud=true"),
+        ] {
+            let req = VideoCaptureRequest {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                bitrate_kbps: 10_000,
+                codec,
+                display_id: None,
+            };
+            let pw_args = build_gstreamer_pipewire_args(&req, 5, 11, enc).unwrap();
+            assert!(
+                pw_args.iter().any(|a| a == expected_aud_prop),
+                "PipeWire args for {enc} missing {expected_aud_prop}: {pw_args:?}"
+            );
+            let x11_args = build_gstreamer_args(&req, true, false, enc);
+            assert!(
+                x11_args.iter().any(|a| a == expected_aud_prop),
+                "GStreamer args for {enc} missing {expected_aud_prop}: {x11_args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_systemd_user_environment_and_discovers_wayland_socket() {
+        let sample = "\
+PATH=/usr/bin:/bin\n\
+WAYLAND_DISPLAY=wayland-0\n\
+XDG_SESSION_TYPE=wayland\n\
+XDG_CURRENT_DESKTOP=\"ubuntu:GNOME\"\n\
+DISPLAY=:0\n\
+XAUTHORITY='/run/user/1000/.mutter-Xwaylandauth.YNL603'\n\
+UNRELATED_KEY=ignored\n";
+        let parsed = parse_systemd_environment_lines(sample);
+        assert_eq!(parsed.get("WAYLAND_DISPLAY").map(String::as_str), Some("wayland-0"));
+        assert_eq!(parsed.get("XDG_SESSION_TYPE").map(String::as_str), Some("wayland"));
+        assert_eq!(
+            parsed.get("XDG_CURRENT_DESKTOP").map(String::as_str),
+            Some("ubuntu:GNOME")
+        );
+        assert_eq!(parsed.get("DISPLAY").map(String::as_str), Some(":0"));
+        assert_eq!(
+            parsed.get("XAUTHORITY").map(String::as_str),
+            Some("/run/user/1000/.mutter-Xwaylandauth.YNL603")
+        );
+        assert!(!parsed.contains_key("UNRELATED_KEY"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("wayland-0.lock"), b"").unwrap();
+        assert!(discover_wayland_socket_in_dir(tmp.path()).is_none());
+        std::fs::write(tmp.path().join("wayland-1"), b"").unwrap();
+        assert_eq!(
+            discover_wayland_socket_in_dir(tmp.path()).as_deref(),
+            Some("wayland-1")
+        );
+        std::fs::write(tmp.path().join("wayland-0"), b"").unwrap();
+        assert_eq!(
+            discover_wayland_socket_in_dir(tmp.path()).as_deref(),
+            Some("wayland-0")
+        );
     }
 }

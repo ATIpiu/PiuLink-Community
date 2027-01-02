@@ -215,15 +215,14 @@ impl VideoReceiver {
         }
         if self.needs_keyframe {
             // While waiting for a recovery IDR, a completed IDR may sit behind
-            // an older incomplete P-frame, or completed P-frames may accumulate
-            // and evict an in-progress IDR. Promote any completed IDR immediately
-            // and discard completed P-frames so they never evict an in-flight IDR.
+            // an older incomplete P-frame. Keep successors of a partial IDR in
+            // the bounded reorder queue, but allow a newer IDR to bypass them.
             if let Some(ready_idx) = self
                 .frames
                 .iter_mut()
                 .enumerate()
                 .skip(1)
-                .find_map(|(i, f)| f.ready(self.shard_size).then_some(i))
+                .find_map(|(i, f)| (f.cached.is_none() && f.ready(self.shard_size)).then_some(i))
             {
                 let frame = self.frames.remove(ready_idx).expect("ready frame");
                 if let Some(unit) = frame.finish(&self.version, self.legacy_codec) {
@@ -236,6 +235,15 @@ impl VideoReceiver {
                         self.needs_keyframe = false;
                         return ReceiveEvent::Frame(unit);
                     }
+                    self.frames.insert(ready_idx, Frame {
+                        number: unit.number,
+                        timestamp: 0,
+                        last: 0,
+                        payload_at: 0,
+                        blocks: array::from_fn(|_| None),
+                        cached: Some(unit),
+                    });
+                    return if loss { ReceiveEvent::NeedKeyframe } else { ReceiveEvent::Pending };
                 }
                 return ReceiveEvent::NeedKeyframe;
             }
@@ -415,6 +423,7 @@ impl Shard {
 }
 
 struct Frame {
+    cached: Option<AccessUnit>,
     number: u32,
     timestamp: u32,
     last: usize,
@@ -425,6 +434,7 @@ struct Frame {
 impl Frame {
     fn new(packet: &Shard) -> Self {
         Self {
+            cached: None,
             number: packet.number,
             timestamp: packet.timestamp,
             last: packet.last,
@@ -434,7 +444,7 @@ impl Frame {
     }
 
     fn insert(&mut self, shard: Shard, packet: &[u8]) -> bool {
-        if shard.last != self.last
+        if self.cached.is_some() || shard.last != self.last
             || shard.timestamp != self.timestamp
             || shard.payload_at != self.payload_at
         {
@@ -454,6 +464,7 @@ impl Frame {
     }
 
     fn ready(&mut self, size: usize) -> bool {
+        if self.cached.is_some() { return true; }
         let wire_size = size.saturating_sub(PREFIX.saturating_sub(self.payload_at));
         self.blocks[..=self.last]
             .iter_mut()
@@ -461,6 +472,7 @@ impl Frame {
     }
 
     fn finish(self, version: &[i32; 4], legacy_codec: Option<Codec>) -> Option<AccessUnit> {
+        if let Some(unit) = self.cached { return Some(unit); }
         let total_sources: usize = self.blocks[..=self.last]
             .iter()
             .flatten()
@@ -658,6 +670,18 @@ mod tests {
         let copy_len = payload.len().min(buf.len() - cursor);
         buf[cursor..cursor + copy_len].copy_from_slice(&payload[..copy_len]);
         buf
+    }
+
+    #[test]
+    fn ready_p_frame_survives_partial_recovery_idr() {
+        let mut rx = VideoReceiver::for_codec(None, 64, [7, 1, 450, -1], Codec::H264).unwrap();
+        let mut head = make_modern_shard(1, 2, 0, 2, 64, &[0, 0, 0, 1, 0x65, 1]);
+        let mut tail = make_modern_shard(1, 2, 1, 2, 64, &[2, 3, 4, 5]);
+        let mut next = make_modern_shard(2, 1, 0, 1, 64, &[0, 0, 0, 1, 0x41, 6]);
+        assert!(matches!(rx.push(&mut head), ReceiveEvent::Pending));
+        assert!(matches!(rx.push(&mut next), ReceiveEvent::Pending));
+        assert!(matches!(rx.push(&mut tail), ReceiveEvent::Frame(u) if u.keyframe));
+        assert!(matches!(rx.pop_ready(), Some(ReceiveEvent::Frame(u)) if u.number == 2 && !u.keyframe));
     }
 
     #[test]

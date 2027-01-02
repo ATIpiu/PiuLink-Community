@@ -106,6 +106,7 @@ public class NvHTTP {
     private X509KeyManager keyManager;
     private X509Certificate serverCert;
     private SSLSocketFactory sslSocketFactory;
+    private SocketFactory boundSocketFactory;
 
     public void configurePairedCompanion(HttpsURLConnection connection) throws IOException {
         if (serverCert == null) throw new IOException("Pair this Host before controlling displays");
@@ -119,10 +120,59 @@ public class NvHTTP {
         });
     }
 
-    /** Deprecated no-op: pure-Rust networking handles direct TCP/mTLS sockets natively. */
+    private android.net.Network boundNetwork;
+
+    /** Binding is scoped to this host client. No process-wide network changes. */
+    public void setDirectNetwork(android.net.Network network) {
+        boundNetwork = network;
+        boundSocketFactory = network == null ? null : network.getSocketFactory();
+    }
+
+    /** For plain LAN probes. TLS requires the actual Network so that DNS and TLS share a route. */
     @Deprecated
     public void setSocketFactory(SocketFactory socketFactory) {
-        // Pure-Rust networking handles direct TCP/mTLS sockets natively.
+        boundNetwork = null;
+        boundSocketFactory = socketFactory;
+    }
+
+    private byte[] boundHttps(SimpleUrl base, String path, int timeout, byte[] post, int limit) throws IOException {
+        if (boundNetwork == null || serverCert == null) throw new IOException("Paired direct network required");
+        String authority = com.limelight.utils.NetHelper.formatAuthorityHost(base.host());
+        java.net.URL url = new java.net.URL("https", authority, base.port(), path);
+        HttpsURLConnection request = (HttpsURLConnection) (android.os.Build.VERSION.SDK_INT >= 23
+                ? boundNetwork.openConnection(url, java.net.Proxy.NO_PROXY)
+                : boundNetwork.openConnection(url));
+        try {
+            configurePairedCompanion(request);
+            request.setUseCaches(false);
+            request.setInstanceFollowRedirects(false);
+            request.setConnectTimeout(Math.max(1000, timeout));
+            request.setReadTimeout(Math.max(READ_TIMEOUT, timeout));
+            request.setRequestProperty("Connection", "close");
+            if (post != null) {
+                request.setDoOutput(true);
+                request.setRequestMethod("POST");
+                request.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                request.setFixedLengthStreamingMode(post.length);
+                try (java.io.OutputStream out = request.getOutputStream()) { out.write(post); }
+            }
+            int status = request.getResponseCode();
+            if (status == 404) throw new FileNotFoundException("Host endpoint not found");
+            if (status < 200 || status >= 300) throw new HostHttpResponseException(status, "HTTP " + status);
+            if (request.getContentLength() > limit) throw new IOException("Host response exceeds size limit");
+            try (InputStream in = request.getInputStream()) {
+                java.io.ByteArrayOutputStream body = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) >= 0) {
+                    if (n > limit - body.size()) throw new IOException("Host response exceeds size limit");
+                    body.write(buf, 0, n);
+                }
+                return body.toByteArray();
+            }
+        } finally {
+            request.disconnect();
+        }
     }
 
     private static X509TrustManager getDefaultTrustManager() {
@@ -331,8 +381,12 @@ public class NvHTTP {
 
         details.macAddress = getXmlString(serverInfo, "mac", false);
 
-        // FIXME: Do we want to use the current port?
-        details.localAddress = makeTuple(getXmlString(serverInfo, "LocalIP", false), baseUrlHttp.port());
+        // A forwarded port belongs to the requested endpoint, not the advertised LAN IP.
+        // Leave the saved LAN route untouched unless we know its actual port.
+        String localIp = getXmlString(serverInfo, "LocalIP", false);
+        if (baseUrlHttp.host().equalsIgnoreCase(localIp) || baseUrlHttp.port() == DEFAULT_HTTP_PORT) {
+            details.localAddress = makeTuple(localIp, baseUrlHttp.port());
+        }
 
         // This is missing on on recent GFE versions, but it's present on Sunshine
         details.externalPort = getExternalPort(serverInfo);
@@ -375,14 +429,168 @@ public class NvHTTP {
         return openHttpConnectionToString(timeoutMs, baseUrl, path, null);
     }
 
+    private static boolean looksLikeCompleteXml(String body) {
+        if (body == null) return false;
+        String trimmed = body.trim();
+        return !trimmed.isEmpty() && (trimmed.contains("</root>") || trimmed.endsWith("/>"));
+    }
+
+    private String fetchPlainHttpViaSocket(int timeoutMs, SimpleUrl baseUrl, String fullPath, String path) throws IOException {
+        String rawHost = baseUrl.host();
+        String connectHost = com.limelight.utils.NetHelper.stripIpv6Zone(rawHost);
+        String hostHeader = (connectHost.indexOf(':') >= 0 && !connectHost.startsWith("["))
+                ? ("[" + connectHost + "]:" + baseUrl.port())
+                : (connectHost + ":" + baseUrl.port());
+        int connectTimeout = Math.max(1000, timeoutMs);
+        int readTimeout = Math.max(connectTimeout, READ_TIMEOUT);
+        long deadline = System.currentTimeMillis() + connectTimeout + readTimeout;
+        try (Socket socket = boundSocketFactory != null ? boundSocketFactory.createSocket() : new Socket()) {
+            java.net.InetAddress destination = boundNetwork == null
+                    ? java.net.InetAddress.getByName(connectHost) : boundNetwork.getByName(connectHost);
+            socket.connect(new java.net.InetSocketAddress(destination, baseUrl.port()), connectTimeout);
+            socket.setSoTimeout(readTimeout);
+            java.io.OutputStream out = socket.getOutputStream();
+            String req = "GET " + fullPath + " HTTP/1.1\r\n"
+                    + "Host: " + hostHeader + "\r\n"
+                    + "Accept: */*\r\n"
+                    + "Connection: close\r\n\r\n";
+            out.write(req.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            out.flush();
+
+            InputStream in = socket.getInputStream();
+            java.io.ByteArrayOutputStream rawBuf = new java.io.ByteArrayOutputStream(2048);
+            byte[] chunk = new byte[4096];
+            int headerEnd = -1;
+            int contentLength = -1;
+            final int maxBytes = 4 * 1024 * 1024;
+            while (rawBuf.size() < maxBytes) {
+                if (headerEnd >= 0 && contentLength >= 0 && (rawBuf.size() - headerEnd) >= contentLength) {
+                    break;
+                }
+                int read;
+                try {
+                    read = in.read(chunk);
+                } catch (java.io.InterruptedIOException interrupted) {
+                    if (interrupted.bytesTransferred > 0) {
+                        rawBuf.write(chunk, 0, interrupted.bytesTransferred);
+                    }
+                    if (System.currentTimeMillis() < deadline && !Thread.currentThread().isInterrupted()) {
+                        continue;
+                    }
+                    throw interrupted;
+                }
+                if (read < 0) break;
+                if (read == 0) continue;
+                rawBuf.write(chunk, 0, read);
+                if (headerEnd < 0) {
+                    byte[] current = rawBuf.toByteArray();
+                    for (int i = 0; i + 3 < current.length; i++) {
+                        if (current[i] == '\r' && current[i + 1] == '\n'
+                                && current[i + 2] == '\r' && current[i + 3] == '\n') {
+                            headerEnd = i + 4;
+                            String headersStr = new String(current, 0, i, java.nio.charset.StandardCharsets.ISO_8859_1);
+                            for (String line : headersStr.split("\r\n")) {
+                                int colon = line.indexOf(':');
+                                if (colon > 0 && "content-length".equalsIgnoreCase(line.substring(0, colon).trim())) {
+                                    try {
+                                        contentLength = Integer.parseInt(line.substring(colon + 1).trim());
+                                    } catch (NumberFormatException ignored) {
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            byte[] all = rawBuf.toByteArray();
+            if (headerEnd < 0) {
+                throw new IOException("Incomplete HTTP header for " + path);
+            }
+            String headersStr = new String(all, 0, headerEnd - 4, java.nio.charset.StandardCharsets.ISO_8859_1);
+            String[] lines = headersStr.split("\r\n");
+            int status = 0;
+            if (lines.length > 0) {
+                String[] statusParts = lines[0].trim().split("\\s+");
+                if (statusParts.length >= 2) {
+                    try {
+                        status = Integer.parseInt(statusParts[1]);
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+            }
+            boolean isChunked = false;
+            for (String line : lines) {
+                int colon = line.indexOf(':');
+                if (colon > 0 && "transfer-encoding".equalsIgnoreCase(line.substring(0, colon).trim())
+                        && line.substring(colon + 1).toLowerCase(java.util.Locale.ROOT).contains("chunked")) {
+                    isChunked = true;
+                }
+            }
+            int bodyLen = all.length - headerEnd;
+            if (contentLength >= 0 && contentLength < bodyLen) {
+                bodyLen = contentLength;
+            }
+            String body;
+            if (isChunked) {
+                body = decodeChunkedBody(all, headerEnd, all.length);
+            } else {
+                body = new String(all, headerEnd, Math.max(0, bodyLen), java.nio.charset.StandardCharsets.UTF_8);
+            }
+            if (status >= 200 && status < 300) {
+                return body;
+            }
+            if (status == 404) {
+                throw new FileNotFoundException(path);
+            }
+            throw new HostHttpResponseException(status, "HTTP " + status);
+        }
+    }
+
+    private static String decodeChunkedBody(byte[] buf, int offset, int limit) {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(Math.max(0, limit - offset));
+        int pos = offset;
+        while (pos < limit) {
+            int lineEnd = -1;
+            for (int i = pos; i + 1 < limit; i++) {
+                if (buf[i] == '\r' && buf[i + 1] == '\n') {
+                    lineEnd = i;
+                    break;
+                }
+            }
+            if (lineEnd < 0) break;
+            String sizeToken = new String(buf, pos, lineEnd - pos, java.nio.charset.StandardCharsets.ISO_8859_1).trim();
+            int semi = sizeToken.indexOf(';');
+            if (semi >= 0) sizeToken = sizeToken.substring(0, semi).trim();
+            int chunkSize;
+            try {
+                chunkSize = Integer.parseInt(sizeToken, 16);
+            } catch (NumberFormatException e) {
+                break;
+            }
+            pos = lineEnd + 2;
+            if (chunkSize <= 0 || pos + chunkSize > limit) break;
+            out.write(buf, pos, chunkSize);
+            pos += chunkSize + 2;
+        }
+        return new String(out.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+    }
+
     private String openHttpConnectionToString(int timeoutMs, SimpleUrl baseUrl, String path, String query) throws IOException {
         String fullPath = buildFullPath(path, query);
+        boolean isPlainHttp = "http".equalsIgnoreCase(baseUrl.scheme());
+        if (boundSocketFactory != null) {
+            if (isPlainHttp) return fetchPlainHttpViaSocket(timeoutMs, baseUrl, fullPath, path);
+            return new String(boundHttps(baseUrl, fullPath, timeoutMs, null, 4 * 1024 * 1024),
+                    java.nio.charset.StandardCharsets.UTF_8);
+        }
         try {
             org.json.JSONObject rpc = new org.json.JSONObject();
             rpc.put("scheme", baseUrl.scheme());
             rpc.put("host", baseUrl.host());
             rpc.put("port", baseUrl.port());
             rpc.put("path", fullPath);
+            rpc.put("timeoutMs", timeoutMs);
             if ("https".equalsIgnoreCase(baseUrl.scheme()) && serverCert != null) {
                 rpc.put("serverCertDerB64", android.util.Base64.encodeToString(
                         serverCert.getEncoded(), android.util.Base64.NO_WRAP));
@@ -394,7 +602,11 @@ public class NvHTTP {
                 if (data != null) {
                     int status = data.optInt("status", 0);
                     if (status >= 200 && status < 300) {
-                        return data.optString("body", "");
+                        String body = data.optString("body", "");
+                        if (isPlainHttp && !looksLikeCompleteXml(body)) {
+                            return fetchPlainHttpViaSocket(timeoutMs, baseUrl, fullPath, path);
+                        }
+                        return body;
                     }
                     if (status == 404) {
                         throw new FileNotFoundException(path);
@@ -423,7 +635,12 @@ public class NvHTTP {
                     }
                 }
             }
+            if (isPlainHttp) {
+                return fetchPlainHttpViaSocket(timeoutMs, baseUrl, fullPath, path);
+            }
             throw new IOException("Rust rawGameStreamRequest failed for " + path);
+        } catch (HostHttpResponseException | FileNotFoundException | javax.net.ssl.SSLHandshakeException httpEx) {
+            throw httpEx;
         } catch (IOException ioEx) {
             throw ioEx;
         } catch (Exception e) {
@@ -598,6 +815,10 @@ public class NvHTTP {
         SimpleUrl httpsUrl = getHttpsUrl(true);
         String fullPath = buildFullPath("appasset",
                 "appid=" + app.getAppId() + "&AssetType=2&AssetIdx=0");
+        if (boundSocketFactory != null) {
+            return new java.io.ByteArrayInputStream(boundHttps(httpsUrl, fullPath, httpClientLongConnectTimeout,
+                    null, 16 * 1024 * 1024));
+        }
         try {
             org.json.JSONObject rpc = new org.json.JSONObject();
             rpc.put("scheme", httpsUrl.scheme());
@@ -755,7 +976,7 @@ public class NvHTTP {
     }
 
     public boolean quitApp(boolean bounded) throws IOException, XmlPullParserException {
-        if (serverCert != null && baseUrlHttp != null && baseUrlHttp.host() != null) {
+        if (boundSocketFactory == null && serverCert != null && baseUrlHttp != null && baseUrlHttp.host() != null) {
             try {
                 org.json.JSONObject p = new org.json.JSONObject();
                 p.put("host", baseUrlHttp.host());
@@ -800,6 +1021,18 @@ public class NvHTTP {
             org.json.JSONObject json = new org.json.JSONObject();
             json.put("credential", credential);
             SimpleUrl baseHttpsUrl = getHttpsUrl(true);
+            if (boundSocketFactory != null) {
+                byte[] payload = json.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                try {
+                    boundHttps(baseHttpsUrl, "/piulink/auto-unlock", httpClientLongConnectTimeout, payload, 65536);
+                } catch (FileNotFoundException missing) {
+                    if (httpsPort != companionPort && companionPort > 0 && companionPort <= 65535) {
+                        boundHttps(new SimpleUrl("https", baseHttpsUrl.host(), companionPort),
+                                "/piulink/auto-unlock", httpClientLongConnectTimeout, payload, 65536);
+                    }
+                }
+                return;
+            }
             String certB64 = android.util.Base64.encodeToString(
                     serverCert.getEncoded(), android.util.Base64.NO_WRAP);
             org.json.JSONObject rpc = new org.json.JSONObject();
@@ -838,17 +1071,14 @@ public class NvHTTP {
     public static boolean isClientCertRejected(Throwable error) {
         for (Throwable cur = error; cur != null; cur = cur.getCause()) {
             String msg = cur.getMessage();
-            if (msg != null && (msg.contains("TLSV1_ALERT_UNKNOWN_CA")
-                    || msg.contains("TLSV1_ALERT_BAD_CERTIFICATE")
-                    || msg.contains("BAD_CERTIFICATE")
-                    || msg.contains("CERTIFICATE_UNKNOWN")
-                    || msg.contains("certificate_unknown"))) {
-                return true;
-            }
-            if (cur instanceof SSLHandshakeException && msg != null
-                    && (msg.contains("TLSV1_ALERT_UNKNOWN_CA")
-                        || msg.contains("TLSV1_ALERT_BAD_CERTIFICATE")
-                        || msg.contains("certificate_unknown"))) {
+            if (msg == null) continue;
+            // Rustls distinguishes alerts received from the peer from a local pin mismatch.
+            String normalized = msg.toLowerCase(java.util.Locale.ROOT)
+                    .replace("_", "").replace(" ", "");
+            if (msg.contains("BAD_CERTIFICATE") || msg.contains("CERTIFICATE_UNKNOWN")
+                    || msg.contains("certificate_unknown")
+                    || (normalized.contains("alert") && (normalized.contains("unknownca")
+                        || normalized.contains("badcertificate") || normalized.contains("certificateunknown")))) {
                 return true;
             }
         }

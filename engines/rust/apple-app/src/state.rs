@@ -653,6 +653,10 @@ pub struct HostSummaryState {
     pub temp_password_rotation_mode: String,
     #[serde(default)]
     pub temp_password_rotation_minutes: u32,
+    #[serde(default)]
+    pub macos_major_version: u32,
+    #[serde(default)]
+    pub macos_protection_override_ui: bool,
 }
 
 impl Default for HostSummaryState {
@@ -681,6 +685,8 @@ impl Default for HostSummaryState {
             temp_password: String::new(),
             temp_password_rotation_mode: "afterUse".into(),
             temp_password_rotation_minutes: 30,
+            macos_major_version: 0,
+            macos_protection_override_ui: false,
         }
     }
 }
@@ -797,6 +803,10 @@ pub struct HostSettingsState {
     pub temp_password_rotation_mode: String,
     #[serde(default)]
     pub temp_password_rotation_minutes: u32,
+    #[serde(default)]
+    pub macos_major_version: u32,
+    #[serde(default)]
+    pub macos_protection_override_ui: bool,
 }
 
 fn default_true() -> bool {
@@ -824,7 +834,7 @@ impl Default for HostSettingsState {
             virtual_mic_installed: false,
             virtual_speaker_installed: false,
             virtual_speaker_status: "未检测到虚拟音频输出（推荐安装 BlackHole 2ch 或 VB-Cable）".into(),
-            open_ssh_status: "已就绪".into(),
+            open_ssh_status: "等待检查系统远程登录服务".into(),
             auto_start: false,
             silent_start: true,
             allow_public_direct: true,
@@ -867,6 +877,8 @@ impl Default for HostSettingsState {
             temp_password: String::new(),
             temp_password_rotation_mode: "afterUse".into(),
             temp_password_rotation_minutes: 30,
+            macos_major_version: 0,
+            macos_protection_override_ui: false,
         }
     }
 }
@@ -1113,7 +1125,7 @@ impl Default for StreamSettingsState {
             audio_on_host: false,
             mute_on_blur: false,
             multiple_gamepads: false,
-            capture_system_keys: "fullscreen".into(),
+            capture_system_keys: "always".into(),
             key_map_preset: default_key_map_preset(),
             key_mappings: Vec::new(),
             auto_microphone_on_demand: false,

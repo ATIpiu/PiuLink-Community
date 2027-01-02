@@ -247,7 +247,7 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
         bottomShortcutMode = streamBottomBar ? @"bottom_lifted" : @"off";
     }
     NSString *hostGamepadMode = [defaults stringForKey:@"PiuLink.HostGamepadMode"];
-    if (![@[@"host", @"xbox", @"ps"] containsObject:hostGamepadMode]) hostGamepadMode = @"host";
+    if (![@[@"host", @"xbox", @"ps", @"ds4", @"ds5"] containsObject:hostGamepadMode]) hostGamepadMode = @"host";
     NSString *hostMicBackend = [defaults stringForKey:@"PiuLink.HostMicBackend"];
     if (![@[@"host", @"wasapi", @"usbip"] containsObject:hostMicBackend]) hostMicBackend = @"host";
     // "0" disables the app-managed timeout (still subject to iOS background limits).
@@ -456,7 +456,7 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
         } else if ([key isEqualToString:@"checkbox_swap_gamepad_face_buttons"]) {
             hp[@"swapGamepadFaceButtons"] = @(flag);
         } else if ([key isEqualToString:@"host_gamepad_mode"]) {
-            if (![@[@"host", @"xbox", @"ps"] containsObject:stringValue]) return;
+            if (![@[@"host", @"xbox", @"ps", @"ds4", @"ds5"] containsObject:stringValue]) return;
             hp[@"hostGamepadMode"] = stringValue;
         } else if ([key isEqualToString:@"host_microphone_backend"]) {
             if (![@[@"host", @"wasapi", @"usbip"] containsObject:stringValue]) return;
@@ -583,8 +583,10 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
         return;
     }
     if ([key isEqualToString:@"host_gamepad_mode"]) {
-        if (![@[@"host", @"xbox", @"ps"] containsObject:stringValue]) return;
+        if (![@[@"host", @"xbox", @"ps", @"ds4", @"ds5"] containsObject:stringValue]) return;
         [defaults setObject:stringValue forKey:@"PiuLink.HostGamepadMode"];
+        // Remember when the global setting became explicit without deleting saved choices.
+        [defaults setDouble:NSDate.date.timeIntervalSince1970 forKey:@"PiuLink.HostGamepadModeUpdated"];
         [_plMatteWeb updateSettings:[self plWebSettings]];
         return;
     }
@@ -994,14 +996,21 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
         }];
         return;
     }
-    if (host.state == StateOnline) {
+    NSString *savedInvite = [PiuLinkInvite savedLink:host.uuid];
+    NSString *active = host.activeAddress.length ? host.activeAddress : host.address;
+    NSString *route = active.length ? [Utils addressPortStringToAddress:active].lowercaseString : nil;
+    // StateOnline can survive suspension or a network handoff. Rediscovery probes the
+    // borrowed relay with serverinfo, retiring and replacing only the stale generation.
+    BOOL verifyTunnel = savedInvite.length && (![route length] || [route hasPrefix:@"127."] ||
+        [route isEqualToString:@"::1"] || [route isEqualToString:@"localhost"]);
+    if (host.state == StateOnline && !verifyTunnel) {
         [self plWebConnectOnlineHost:host];
         return;
     }
 
-    BOOL canWake = host.mac.length && ![host.mac isEqualToString:@"00:00:00:00:00:00"];
+    BOOL canWake = host.state != StateOnline && host.mac.length && ![host.mac isEqualToString:@"00:00:00:00:00:00"];
     if (canWake) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ [WakeOnLanManager wakeHost:host]; });
-    NSString *address = [PiuLinkInvite savedLink:host.uuid] ?: host.activeAddress ?: host.localAddress ?: host.address;
+    NSString *address = savedInvite.length ? savedInvite : (host.activeAddress ?: host.localAddress ?: host.address);
     if (!address.length) {
         [self plFinishWebConnection];
         [_plMatteWeb toast:canWake ? @"已请求唤醒电脑。设备没有保存的连接路线。" : @"没有可用的连接路线。"];
@@ -1028,7 +1037,18 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
                     [owner->_plMatteWeb toast:found ? @"保存的路线返回了另一台主机。" : error ?: @"未收到有效的主机响应。"];
                     return;
                 }
-                [owner plWebConnectOnlineHost:found];
+                if (found.activeAddress.length) {
+                    host.activeAddress = found.activeAddress;
+                }
+                if (found.localAddress.length) {
+                    host.localAddress = found.localAddress;
+                }
+                if (found.httpsPort) {
+                    host.httpsPort = found.httpsPort;
+                }
+                host.state = StateOnline;
+                [owner updateHosts];
+                [owner plWebConnectOnlineHost:host];
             });
         }];
     });
@@ -1155,8 +1175,23 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
                         }
                     }
                     if (!stored) {
+                        found.state = StateOnline;
                         [hostList addObject:found];
                         stored = found;
+                    } else {
+                        if (found.activeAddress.length) {
+                            stored.activeAddress = found.activeAddress;
+                        }
+                        if (found.localAddress.length) {
+                            stored.localAddress = found.localAddress;
+                        }
+                        if (found.httpsPort) {
+                            stored.httpsPort = found.httpsPort;
+                        }
+                        if (found.requiresDeviceAccess) {
+                            stored.requiresDeviceAccess = YES;
+                        }
+                        stored.state = StateOnline;
                     }
                 }
                 owner->_plHostToReveal = [stored.uuid copy];
@@ -1506,7 +1541,16 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
             [_plMatteWeb toast:@"发送文件前请先配对并连接电脑。"];
             return;
         }
-        PLPresentSendFile([self activeViewController], host, _plMatteWeb, ^uint16_t(NSString *uuid) {
+        UIViewController *presenter = [self activeViewController];
+        if (!host.uuid.length || !host.activeAddress.length) {
+            [_plMatteWeb toast:@"主机地址暂不可用，请刷新设备后重试。"];
+            return;
+        }
+        if (!presenter.viewIfLoaded.window || presenter.presentedViewController || presenter.isBeingDismissed) {
+            [_plMatteWeb toast:@"请先关闭当前弹窗，再选择文件。"];
+            return;
+        }
+        PLPresentSendFile(presenter, host, _plMatteWeb, ^uint16_t(NSString *uuid) {
             return [PiuLinkInvite fileTransferPortForHost:uuid];
         });
     } else if ([command isEqualToString:@"quitRunningApp"]) {
@@ -1528,4 +1572,86 @@ static inline NSString *PLHostStreamPrefsDefaultsKey(NSString *uuid) {
         }
         [_plMatteWeb toast:@"应用已不可用，请刷新应用列表。"];
     }
+}
+
+- (void)plHandleOpenDeepLinkNotification:(NSNotification *)note {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self plHandleOpenDeepLinkNotification:note];
+        });
+        return;
+    }
+    [self plConsumePendingOpenURLIfNeeded];
+}
+
+- (void)plConsumePendingOpenURLIfNeeded {
+    if (self.navigationController.topViewController && self.navigationController.topViewController != self) {
+        return;
+    }
+    NSString *pending = [NSUserDefaults.standardUserDefaults stringForKey:@"PiuLink.PendingOpenURL"];
+    if (!pending.length) return;
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"PiuLink.PendingOpenURL"];
+    [self plRouteIncomingDeepLink:pending];
+}
+
+- (void)plRouteIncomingDeepLink:(NSString *)rawURL {
+    NSString *trimmed = [rawURL stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!trimmed.length || trimmed.length > 2048) return;
+    NSURLComponents *comp = [NSURLComponents componentsWithString:trimmed];
+    if (![comp.scheme.lowercaseString isEqualToString:@"piulink"]) return;
+
+    NSString *code = nil;
+    NSString *password = nil;
+    NSString *inviteTarget = nil;
+    for (NSURLQueryItem *item in comp.queryItems) {
+        NSString *k = item.name.lowercaseString;
+        if ([k isEqualToString:@"code"] && item.value.length > 0) {
+            code = item.value;
+        } else if (([k isEqualToString:@"pwd"] || [k isEqualToString:@"password"]) && item.value.length > 0) {
+            password = item.value;
+        } else if (([k isEqualToString:@"invite"] || [k isEqualToString:@"url"] ||
+                    [k isEqualToString:@"link"] || [k isEqualToString:@"target"] ||
+                    [k isEqualToString:@"host"]) && item.value.length > 0) {
+            inviteTarget = item.value;
+        }
+    }
+    if (code.length > 0) {
+        [self plWebConnectByRemoteCode:code password:password ?: @""];
+        return;
+    }
+    if (inviteTarget.length > 0) {
+        NSString *normTarget = [inviteTarget stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSRange frag = [normTarget rangeOfString:@"#"];
+        if (frag.location != NSNotFound) {
+            NSURLComponents *invUrl = [NSURLComponents componentsWithString:[normTarget substringToIndex:frag.location]];
+            if ([invUrl.scheme.lowercaseString isEqualToString:@"https"] && invUrl.host.length > 0) {
+                NSString *p = invUrl.percentEncodedPath ?: @"";
+                while (p.length > 1 && [p hasSuffix:@"/"]) p = [p substringToIndex:p.length - 1];
+                invUrl.query = nil;
+                invUrl.percentEncodedPath = p;
+                if (invUrl.string.length > 0) {
+                    normTarget = [NSString stringWithFormat:@"%@%@", invUrl.string, [normTarget substringFromIndex:frag.location]];
+                }
+            }
+        }
+        if ([self plIsDirectRoute:normTarget] || [PiuLinkInvite hostID:normTarget].length > 0) {
+            [PLDeviceAccess setPendingPassword:(password.length ? password : nil)
+                                     forHostId:[PiuLinkInvite hostID:normTarget]];
+            [self plWebDiscoverEnteredHost:normTarget autoConnect:YES];
+            return;
+        }
+    }
+    NSString *deepHost = comp.percentEncodedHost ?: comp.host;
+    if (deepHost.length > 0 &&
+        ![deepHost.lowercaseString isEqualToString:@"join"] &&
+        ![deepHost.lowercaseString isEqualToString:@"invite"] &&
+        ![deepHost.lowercaseString isEqualToString:@"connect"]) {
+        NSString *endpoint = comp.port ? [NSString stringWithFormat:@"%@:%@", deepHost, comp.port] : deepHost;
+        if ([self plIsDirectRoute:endpoint] || [endpoint rangeOfString:@"^[0-9]{9}$" options:NSRegularExpressionSearch].location != NSNotFound) {
+            [self plWebConnectByRemoteCode:endpoint password:password ?: @""];
+            return;
+        }
+    }
+    [_plMatteWeb toast:PLClientText(@"Unrecognized PiuLink link. Enter a 9-digit remote code or paste a host invitation link.",
+                                    @"无法识别该链接，请输入 9 位远控码或粘贴完整邀请链接。")];
 }

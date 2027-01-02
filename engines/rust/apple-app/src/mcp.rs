@@ -360,7 +360,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, (i64, String)> {
                 Err(msg) => Ok(wrap_tool_error(msg)),
             }
         }
-        "piulink_mac_skill_status" => match cli::build_skill_status_json() {
+        "piulink_mac_skill_status" => match cli::build_skill_status_json(true) {
             Ok(payload) => Ok(wrap_tool_payload(payload, false)),
             Err(msg) => Ok(wrap_tool_error(msg)),
         },
@@ -379,6 +379,18 @@ pub(crate) fn handle_jsonrpc_message(raw: &str) -> Option<Value> {
             ))
         }
     };
+    if let Some(batch) = parsed.as_array() {
+        if batch.is_empty() {
+            return Some(jsonrpc_error(Value::Null, -32600, "Invalid Request: empty batch"));
+        }
+        let replies: Vec<Value> = batch.iter().filter_map(handle_jsonrpc_item).collect();
+        return (!replies.is_empty()).then_some(Value::Array(replies));
+    }
+    handle_jsonrpc_item(&parsed)
+}
+
+// Only the top-level value may be a batch. A nested array is one invalid item.
+fn handle_jsonrpc_item(parsed: &Value) -> Option<Value> {
     let Some(obj) = parsed.as_object() else {
         return Some(jsonrpc_error(
             Value::Null,
@@ -388,31 +400,18 @@ pub(crate) fn handle_jsonrpc_message(raw: &str) -> Option<Value> {
     };
     let has_id = obj.contains_key("id");
     let id = obj.get("id").cloned().unwrap_or(Value::Null);
+    if !matches!(id, Value::Null | Value::Number(_) | Value::String(_)) {
+        return Some(jsonrpc_error(Value::Null, -32600, "Invalid Request: invalid id"));
+    }
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return if has_id {
-            Some(jsonrpc_error(
-                id,
-                -32600,
-                "Invalid Request: jsonrpc must be '2.0'",
-            ))
-        } else {
-            None
-        };
+        return Some(jsonrpc_error(id, -32600, "Invalid Request: jsonrpc must be '2.0'"));
     }
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        return if has_id {
-            Some(jsonrpc_error(
-                id,
-                -32600,
-                "Invalid Request: missing 'method'",
-            ))
-        } else {
-            None
-        };
+        return Some(jsonrpc_error(id, -32600, "Invalid Request: missing 'method'"));
     };
 
     // JSON-RPC 2.0 notifications omit `id` and must not elicit a response.
-    if !has_id || method.starts_with("notifications/") {
+    if !has_id {
         return None;
     }
 
@@ -493,6 +492,34 @@ pub fn run_mcp_stdio() -> Result<u8, String> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn batch_preserves_framing_and_omits_notifications() {
+        for mode in [FramingMode::Newline, FramingMode::ContentLength] {
+            let mut input = Vec::new();
+            let notice = json!({"jsonrpc":"2.0", "method":"notifications/initialized"});
+            let ping = json!({"jsonrpc":"2.0", "method":"ping", "id":"测试"});
+            write_frame(&mut input, mode, &json!([notice])).unwrap();
+            write_frame(&mut input, mode, &json!([notice, ping, null, {}, [ping]])).unwrap();
+            write_frame(&mut input, mode, &json!([])).unwrap();
+            let mut output = Vec::new();
+            serve_stream(Cursor::new(input), &mut output).unwrap();
+            let mut replies = Cursor::new(output);
+            let (actual, mixed) = read_next_frame(&mut replies).unwrap().unwrap();
+            assert_eq!(mode, actual);
+            let parsed: Value = serde_json::from_str(&mixed).unwrap();
+            assert_eq!(parsed.as_array().unwrap().len(), 4);
+            assert_eq!(parsed[0]["id"], "测试");
+            assert_eq!(parsed[0]["result"], json!({}));
+            for i in 1..4 {
+                assert_eq!(parsed[i]["error"]["code"], -32600);
+                assert_eq!(parsed[i]["id"], Value::Null);
+            }
+            let (_, empty) = read_next_frame(&mut replies).unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&empty).unwrap()["error"]["code"], -32600);
+            assert!(read_next_frame(&mut replies).unwrap().is_none());
+        }
+    }
 
     #[test]
     fn newline_framing_handles_initialize_notification_ping_list_and_calls() {

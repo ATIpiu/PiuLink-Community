@@ -22,6 +22,7 @@ pub fn usage() -> &'static str {
        piulink-suite <COMMAND> [OPTIONS]\n\n\
      COMMANDS:\n\
        status          Check suite components, systemd service, and display/media readiness\n\
+       update          Check or download a verified package via update check|download [seed]\n\
        doctor          Alias for status with full diagnostics\n\
        setup [MODE]    Configure pure-Rust host + client + systemd unit + .desktop entry\n\
                        MODE: desktop (default), niri, or headless\n\
@@ -67,6 +68,15 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         "-V" | "--version" | "version" => {
             println!("{suite_version}");
             Ok(())
+        }
+        "update" => {
+            if !matches!(rest.first().map(String::as_str), Some("check" | "download")) {
+                return Err("usage: piulink-suite update check | download [seed]".into());
+            }
+            let host = std::env::current_exe().map_err(|e| e.to_string())?
+                .with_file_name("piulink-linux-host");
+            let rc = std::process::Command::new(host).args(args).status().map_err(|e| e.to_string())?;
+            if rc.success() { Ok(()) } else { Err(format!("update command exited with {rc}")) }
         }
         "status" | "doctor" => {
             let mut opts = DoctorOptions::default();

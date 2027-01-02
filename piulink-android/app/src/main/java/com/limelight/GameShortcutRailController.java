@@ -105,6 +105,10 @@ final class GameShortcutRailController {
 
     void executeRightDockItem(com.limelight.piulink.StreamRightDockConfig.Item item) {
         if (!game.connected || game.leavingStream || item == null) return;
+        if (game.streamMenuOpen && (item.isShortcut() ||
+                !com.limelight.piulink.StreamRightDockConfig.FN_MENU.equals(item.action))) {
+            game.setStreamMenuOpen(false, false);
+        }
         if (item.isShortcut()) {
             sendRightDockChord(item.keyCode, item.modifiers);
             return;
@@ -190,15 +194,16 @@ final class GameShortcutRailController {
             game.streamView.removeCallbacks(pendingRightDockRelease);
             pendingRightDockRelease = null;
         }
+        byte mergedMods = game.consumeStickyModifiersForChord(modifiers);
         releaseActiveShortcutRailChord();
-        sendShortcutModifiers(Game.RAIL_KEYS, modifiers, true);
+        sendShortcutModifiers(Game.RAIL_KEYS, mergedMods, true);
         if (!sendTranslatedShortcutKey(Game.RAIL_KEYS, keyCode, KeyboardPacket.KEY_DOWN)) {
-            sendShortcutModifiers(Game.RAIL_KEYS, modifiers, false);
+            sendShortcutModifiers(Game.RAIL_KEYS, mergedMods, false);
             return;
         }
         game.activeShortcutRailAction = "__right_dock__";
         game.activeShortcutRailKeyCode = keyCode;
-        game.activeShortcutRailModifiers = modifiers;
+        game.activeShortcutRailModifiers = mergedMods;
         final long seq = ++rightDockChordSeq;
         Runnable releaseTask = () -> {
             pendingRightDockRelease = null;
@@ -223,7 +228,7 @@ final class GameShortcutRailController {
             populateRightDock(dock);
         }
 
-        boolean showRightDock = StreamLayout.rightDockEnabled(game.layoutPrefs);
+        boolean showRightDock = !game.isHidingOverlays && StreamLayout.rightDockEnabled(game.layoutPrefs);
         if (dockContainer != null) {
             dockContainer.setVisibility(showRightDock ? View.VISIBLE : View.GONE);
         }
@@ -389,23 +394,173 @@ final class GameShortcutRailController {
         });
     }
 
+    private static boolean isDescendantOf(View view, View ancestor) {
+        if (view == null || ancestor == null) return false;
+        android.view.ViewParent p = view.getParent();
+        while (p != null) {
+            if (p == ancestor) return true;
+            p = p.getParent();
+        }
+        return false;
+    }
+
+    private static boolean hasFocusableAncestorWithin(View view, View boundary) {
+        if (view == null || boundary == null) return false;
+        android.view.ViewParent p = view.getParent();
+        while (p instanceof View && p != boundary) {
+            View pv = (View) p;
+            if (pv.isFocusable() && pv.isClickable()) {
+                return true;
+            }
+            p = p.getParent();
+        }
+        return false;
+    }
+
+    private void addShownEnabledRow(List<List<View>> rows, View... candidates) {
+        if (candidates == null || candidates.length == 0) return;
+        ArrayList<View> row = new ArrayList<>();
+        for (View v : candidates) {
+            if (v != null && v.isShown() && v.isEnabled()) {
+                row.add(v);
+            }
+        }
+        if (!row.isEmpty()) {
+            rows.add(row);
+        }
+    }
+
+    private void collectContainerRows(List<List<View>> rows, View container) {
+        if (container == null || !container.isShown()) return;
+        ArrayList<View> raw = new ArrayList<>();
+        container.addFocusables(raw, View.FOCUS_DOWN, View.FOCUSABLES_ALL);
+        ArrayList<View> filtered = new ArrayList<>();
+        for (View v : raw) {
+            if (v == null || v == container || !v.isShown() || !v.isEnabled()) continue;
+            if (v instanceof android.widget.ScrollView) continue;
+            if (hasFocusableAncestorWithin(v, container)) continue;
+            filtered.add(v);
+        }
+        if (filtered.isEmpty()) return;
+
+        int sameRowTolerancePx = game.dpToPixels(18);
+        int[] loc = new int[2];
+        List<View> currentRow = null;
+        int currentRowCenterY = Integer.MIN_VALUE;
+        for (View v : filtered) {
+            v.getLocationOnScreen(loc);
+            int centerY = loc[1] + v.getHeight() / 2;
+            if (currentRow == null || Math.abs(centerY - currentRowCenterY) > sameRowTolerancePx) {
+                currentRow = new ArrayList<>();
+                rows.add(currentRow);
+                currentRowCenterY = centerY;
+            }
+            currentRow.add(v);
+        }
+        boolean rtl = game.streamMenuPanel != null
+                && game.streamMenuPanel.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
+        for (List<View> row : rows) {
+            if (row.size() > 1) {
+                row.sort((a, b) -> {
+                    int[] la = new int[2];
+                    int[] lb = new int[2];
+                    a.getLocationOnScreen(la);
+                    b.getLocationOnScreen(lb);
+                    return rtl ? Integer.compare(lb[0], la[0]) : Integer.compare(la[0], lb[0]);
+                });
+            }
+        }
+    }
+
+    private List<List<View>> buildStreamMenuFocusRows() {
+        List<List<View>> rows = new ArrayList<>();
+        addShownEnabledRow(rows, game.streamMenuClose);
+        View compactBar = game.findViewById(R.id.streamMenuCompactBar);
+        if (compactBar != null && compactBar.isShown()) {
+            collectContainerRows(rows, compactBar);
+        }
+        View quickGrid = game.findViewById(R.id.streamMenuQuickGrid);
+        if (quickGrid != null && quickGrid.isShown()) {
+            collectContainerRows(rows, quickGrid);
+        }
+        addShownEnabledRow(rows, game.streamTabButtons);
+        LinearLayout page = game.streamMenuPage(game.selectedStreamTab);
+        if (page != null && page.isShown()) {
+            List<List<View>> pageRows = new ArrayList<>();
+            collectContainerRows(pageRows, page);
+            rows.addAll(pageRows);
+        }
+        View footer = game.findViewById(R.id.streamMenuFooter);
+        if (footer != null && footer.isShown()) {
+            List<List<View>> footerRows = new ArrayList<>();
+            collectContainerRows(footerRows, footer);
+            rows.addAll(footerRows);
+        }
+        return rows;
+    }
+
+    private boolean isTabRow(List<View> row) {
+        if (row == null || row.isEmpty()) return false;
+        View first = row.get(0);
+        for (TextView tab : game.streamTabButtons) {
+            if (first == tab) return true;
+        }
+        return false;
+    }
+
     void moveOverlayFocus(int direction) {
         if (game.streamMenuOpen) {
-            ArrayList<View> order = new ArrayList<>();
-            order.add(game.streamMenuClose);
-            order.add(game.streamTabButtons[game.selectedStreamTab.ordinal()]);
-            game.streamMenuPage(game.selectedStreamTab).addFocusables(order, View.FOCUS_DOWN, View.FOCUSABLES_ALL);
-            order.add(game.streamMenuExit);
-            for (int i = order.size() - 1; i >= 0; i--) {
-                View candidate = order.get(i);
-                if (!candidate.isShown() || !candidate.isEnabled()) order.remove(i);
+            List<List<View>> rows = buildStreamMenuFocusRows();
+            if (rows.isEmpty()) return;
+            View focused = game.getCurrentFocus();
+            int currentRowIdx = -1;
+            int currentColIdx = -1;
+            for (int r = 0; r < rows.size(); r++) {
+                int c = rows.get(r).indexOf(focused);
+                if (c >= 0) {
+                    currentRowIdx = r;
+                    currentColIdx = c;
+                    break;
+                }
             }
-            int current = order.indexOf(game.getCurrentFocus());
-            if (current < 0) {
+            if (currentRowIdx < 0) {
                 game.revealStreamMenuTab(true);
                 return;
             }
-            View next = order.get(Math.max(0, Math.min(order.size() - 1, current + direction)));
+            int nextRowIdx = Math.max(0, Math.min(rows.size() - 1, currentRowIdx + direction));
+            if (nextRowIdx == currentRowIdx) {
+                return;
+            }
+            List<View> targetRow = rows.get(nextRowIdx);
+            if (isTabRow(targetRow)) {
+                TextView selectedTab = game.streamTabButtons[game.selectedStreamTab.ordinal()];
+                if (selectedTab != null && selectedTab.isShown() && selectedTab.isEnabled()) {
+                    focusStreamMenuView(selectedTab);
+                    return;
+                }
+            }
+            View next;
+            if (targetRow.size() == 1 || rows.get(currentRowIdx).size() == 1) {
+                next = targetRow.get(0);
+            } else if (focused != null) {
+                int[] fLoc = new int[2];
+                focused.getLocationOnScreen(fLoc);
+                int fCenterX = fLoc[0] + focused.getWidth() / 2;
+                View best = targetRow.get(Math.min(currentColIdx, targetRow.size() - 1));
+                int bestDist = Integer.MAX_VALUE;
+                int[] cLoc = new int[2];
+                for (View candidate : targetRow) {
+                    candidate.getLocationOnScreen(cLoc);
+                    int dist = Math.abs((cLoc[0] + candidate.getWidth() / 2) - fCenterX);
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        best = candidate;
+                    }
+                }
+                next = best;
+            } else {
+                next = targetRow.get(0);
+            }
             focusStreamMenuView(next);
             return;
         }
@@ -423,26 +578,45 @@ final class GameShortcutRailController {
 
     void moveStreamMenuHorizontal(int direction) {
         View focused = game.getCurrentFocus();
-        TextView selected = game.streamTabButtons[game.selectedStreamTab.ordinal()];
-        if (focused == selected) {
-            int keyOffset = game.streamMenuPanel.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL ? -direction : direction;
-            int next = game.selectedStreamTab.ordinal() + keyOffset;
-            if (next >= 0 && next < game.streamTabButtons.length) {
-                game.selectStreamMenuTab(Game.StreamMenuTab.values()[next], true);
+        if (focused == null || (game.streamMenuPanel != null && !isDescendantOf(focused, game.streamMenuPanel))) {
+            game.revealStreamMenuTab(true);
+            return;
+        }
+
+        for (int i = 0; i < game.streamTabButtons.length; i++) {
+            if (focused == game.streamTabButtons[i]) {
+                int keyOffset = game.streamMenuPanel.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL
+                        ? -direction : direction;
+                int next = i + keyOffset;
+                if (next >= 0 && next < game.streamTabButtons.length) {
+                    game.selectStreamMenuTab(Game.StreamMenuTab.values()[next], true);
+                }
+                return;
+            }
+        }
+
+        if (focused instanceof android.widget.SeekBar) {
+            android.widget.SeekBar bar = (android.widget.SeekBar) focused;
+            int step = Math.max(1, bar.getMax() / 20);
+            int nextProgress = Math.max(0, Math.min(bar.getMax(), bar.getProgress() + direction * step));
+            if (nextProgress != bar.getProgress()) {
+                bar.setProgress(nextProgress);
+                game.onStreamMenuSeekBarKeyAdjusted(bar, nextProgress);
             }
             return;
         }
 
-        LinearLayout page = game.streamMenuPage(game.selectedStreamTab);
-        if (page.hasFocus()) {
-            int focusDirection = direction < 0 ? View.FOCUS_LEFT : View.FOCUS_RIGHT;
-            View sibling = FocusFinder.getInstance().findNextFocus(page, focused, focusDirection);
-            if (sibling != null && sibling.isEnabled()) {
-                focusStreamMenuView(sibling);
+        List<List<View>> rows = buildStreamMenuFocusRows();
+        for (List<View> row : rows) {
+            int col = row.indexOf(focused);
+            if (col >= 0) {
+                int nextCol = col + direction;
+                if (nextCol >= 0 && nextCol < row.size()) {
+                    focusStreamMenuView(row.get(nextCol));
+                }
                 return;
             }
         }
-        game.revealStreamMenuTab(true);
     }
 
     void focusStreamMenuView(View view) {
@@ -812,7 +986,7 @@ final class GameShortcutRailController {
     }
 
     void restoreShortcutRailVisibility() {
-        boolean showRightDock = StreamLayout.rightDockEnabled(game.layoutPrefs);
+        boolean showRightDock = !game.isHidingOverlays && StreamLayout.rightDockEnabled(game.layoutPrefs);
         View dockContainer = game.rightDockContainer();
         if (game.usesBottomShortcuts()) {
             if (dockContainer != null) dockContainer.setVisibility(showRightDock ? View.VISIBLE : View.GONE);

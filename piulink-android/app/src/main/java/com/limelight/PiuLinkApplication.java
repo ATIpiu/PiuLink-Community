@@ -33,6 +33,7 @@ public final class PiuLinkApplication extends Application {
         DiagnosticReport.install(this);
         LimeLog.initialize(this);
         final Application appContext = this;
+        com.limelight.piulink.PiuLinkRustBridge.setAppContext(appContext);
         rustInitExecutor.execute(() -> {
             com.limelight.piulink.PiuLinkRustBridge.initializeAndProbe(appContext);
             if (BuildConfig.DEBUG) {

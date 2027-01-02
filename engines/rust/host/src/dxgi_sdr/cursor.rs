@@ -114,8 +114,8 @@ pub struct Cursor {
 
 const DEFAULT_HDR_CURSOR_WHITE_SCALE: f32 = 300.0 / 80.0;
 
-fn resolve_white_scale(hdr: bool, sdr_white_scale: Option<f32>) -> f32 {
-    if !hdr {
+fn resolve_white_scale(linear: bool, sdr_white_scale: Option<f32>) -> f32 {
+    if !linear {
         return 1.0;
     }
     sdr_white_scale
@@ -127,15 +127,15 @@ impl Cursor {
     pub fn new(
         device: &ID3D11Device,
         rotation: u32,
-        hdr: bool,
+        linear: bool,
         sdr_white_scale: Option<f32>,
     ) -> Result<Self> {
         let mut vertex = None;
         let mut pixel = None;
         let mut constants = None;
         let mut sampler = None;
-        let scale = resolve_white_scale(hdr, sdr_white_scale);
-        let data = [rotation, scale.to_bits(), 0, 0];
+        let scale = resolve_white_scale(linear, sdr_white_scale);
+        let data = [rotation, scale.to_bits(), u32::from(linear), 0];
         unsafe {
             device.CreateVertexShader(
                 bytecode(&compile(s!("pointer_vs"), s!("vs_5_0"))?),
@@ -179,7 +179,7 @@ impl Cursor {
             pixel: pixel.context("missing cursor pixel shader")?,
             constants: constants.context("missing cursor rotation constants")?,
             sampler: sampler.context("missing cursor sampler")?,
-            alpha: blend(device, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA, 15)?,
+            alpha: blend(device, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, 15)?,
             invert: blend(
                 device,
                 D3D11_BLEND_INV_DEST_COLOR,
@@ -343,6 +343,63 @@ fn blend(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a D3D11 hardware adapter"]
+    fn hardware_scrgb_cursor_blends_premultiplied_edges() -> Result<()> {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+        let mut device = None;
+        unsafe {
+            D3D11CreateDevice(
+                None, D3D_DRIVER_TYPE_HARDWARE, Default::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None, D3D11_SDK_VERSION, Some(&mut device), None, None,
+            )?;
+        }
+        let device = device.context("missing hardware device")?;
+        let ctx = unsafe { device.GetImmediateContext()? };
+        let mut cursor = Cursor::new(&device, 0, true, Some(2.5))?;
+        cursor.set_shape(&device, Shape {
+            width: 2,
+            height: 1,
+            alpha: vec![0xffffffff, 0x80404040],
+            invert: vec![],
+        })?;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 2, Height: 1, MipLevels: 1, ArraySize: 1,
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let desktop = texture(&device, &desc)?;
+        let black = [0u16; 8];
+        unsafe { ctx.UpdateSubresource(&desktop, 0, None, black.as_ptr().cast(), 16, 0) };
+        let surface = cursor.composite(&device, &ctx, &desktop, [0, 0], (2, 1), desc.Format)?;
+        let staging = texture(&device, &D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..desc
+        })?;
+        let row = unsafe {
+            let mut mapped = Default::default();
+            ctx.CopyResource(&staging, &surface);
+            ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let row = mapped.pData.cast::<[u16; 8]>().read_unaligned();
+            ctx.Unmap(&staging, 0);
+            row
+        };
+        // FP16: 2.5 for white. sRGB(64 / 128) decoded and scaled by
+        // (128 / 255) * 2.5 is about 0.2686, allowing hardware rounding.
+        eprintln!("D3D11 FP16 synthetic cursor readback: {row:04x?}");
+        assert_eq!(row[..3], [0x4100; 3]);
+        assert!(row[4..7].iter().all(|v| v.abs_diff(0x344c) <= 4));
+        Ok(())
+    }
+
+    #[test]
+    fn pointer_shader_compiles_for_linear_and_encoded_targets() {
+        let shader = compile(s!("pointer_ps"), s!("ps_5_0")).unwrap();
+        assert!(unsafe { shader.GetBufferSize() } > 0);
+    }
 
     #[test]
     fn monochrome_padding_does_not_shift_the_next_row() {

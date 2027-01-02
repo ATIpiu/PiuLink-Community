@@ -54,18 +54,33 @@ pub fn run() {
             return;
         }
         let title = wide("PiuLink");
-        let dpi = GetDpiForSystem().max(96) as i32;
-        let mut desktop = windows_sys::Win32::Foundation::RECT::default();
+        let mut cursor_pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+        let cursor_monitor = if GetCursorPos(&mut cursor_pt) != 0 {
+            MonitorFromPoint(cursor_pt, MONITOR_DEFAULTTONEAREST)
+        } else {
+            null_mut()
+        };
+        let dpi = crate::tray::effective_monitor_dpi(cursor_monitor).max(96) as i32;
         let (mut width, mut height) = (1140 * dpi / 96, 780 * dpi / 96);
-        if SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            (&mut desktop as *mut windows_sys::Win32::Foundation::RECT).cast(),
-            0,
-        ) != 0
-        {
-            width = width.min(desktop.right - desktop.left);
-            height = height.min(desktop.bottom - desktop.top);
+        let mut mon_info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !cursor_monitor.is_null() && GetMonitorInfoW(cursor_monitor, &mut mon_info) != 0 {
+            width = width.min(mon_info.rcWork.right - mon_info.rcWork.left);
+            height = height.min(mon_info.rcWork.bottom - mon_info.rcWork.top);
+        } else {
+            let mut desktop = windows_sys::Win32::Foundation::RECT::default();
+            if SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                (&mut desktop as *mut windows_sys::Win32::Foundation::RECT).cast(),
+                0,
+            ) != 0
+            {
+                width = width.min(desktop.right - desktop.left);
+                height = height.min(desktop.bottom - desktop.top);
+            }
         }
         let root = CreateWindowExW(
             WS_EX_CONTROLPARENT,
@@ -83,6 +98,28 @@ pub fn run() {
         );
         if root.is_null() {
             return;
+        }
+        let actual_dpi = GetDpiForWindow(root).max(96) as i32;
+        if actual_dpi != dpi {
+            let (mut actual_w, mut actual_h) = (1140 * actual_dpi / 96, 780 * actual_dpi / 96);
+            let wnd_mon = MonitorFromWindow(root, MONITOR_DEFAULTTONEAREST);
+            let mut wnd_mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !wnd_mon.is_null() && GetMonitorInfoW(wnd_mon, &mut wnd_mi) != 0 {
+                actual_w = actual_w.min(wnd_mi.rcWork.right - wnd_mi.rcWork.left);
+                actual_h = actual_h.min(wnd_mi.rcWork.bottom - wnd_mi.rcWork.top);
+            }
+            SetWindowPos(
+                root,
+                null_mut(),
+                0,
+                0,
+                actual_w,
+                actual_h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
         let appearance = Appearance::load();
         let dark = appearance.dark();

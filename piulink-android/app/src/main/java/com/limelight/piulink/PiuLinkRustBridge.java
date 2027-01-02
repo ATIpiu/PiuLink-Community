@@ -13,7 +13,10 @@ import java.io.File;
  */
 public final class PiuLinkRustBridge {
     private static final String TAG = "PiuLinkRustBridge";
+    private static final Object appInitLock = new Object();
     private static volatile boolean libraryLoaded = false;
+    private static volatile boolean appInitialized = false;
+    private static volatile Context appContext = null;
     private static volatile String lastProbeJson = null;
     private static volatile String lastSelfTestJson = null;
     private static volatile Runnable ndkFirstFrameListener = null;
@@ -43,17 +46,51 @@ public final class PiuLinkRustBridge {
 
     private PiuLinkRustBridge() { }
 
+    static java.io.File updateCache() throws java.io.IOException {
+        Context context = appContext;
+        if (context == null) throw new java.io.IOException("Android update cache is unavailable");
+        return new java.io.File(context.getCacheDir(), "updates");
+    }
+
+    public static void setAppContext(Context context) {
+        if (context != null) {
+            Context app = context.getApplicationContext();
+            appContext = app != null ? app : context;
+        }
+    }
+
+    public static void ensureAppInitialized(Context context) {
+        setAppContext(context);
+        if (!libraryLoaded || appInitialized) {
+            return;
+        }
+        synchronized (appInitLock) {
+            if (appInitialized) {
+                return;
+            }
+            Context ctx = appContext;
+            File filesDir = ctx != null ? ctx.getFilesDir() : null;
+            String dataDir = filesDir != null ? filesDir.getAbsolutePath() : "";
+            String appInitJson;
+            synchronized (com.limelight.binding.crypto.AndroidCryptoProvider.class) {
+                appInitJson = nativeInitApp(dataDir);
+            }
+            appInitialized = true;
+            Log.i(TAG, "Rust AndroidAppEngine init: " + appInitJson);
+            LimeLog.info("PiuLinkRustBridge appInit: " + appInitJson);
+        }
+    }
+
     public static String initializeAndProbe(Context context) {
         if (!libraryLoaded) {
             Log.w(TAG, "Skipping Rust core probe: moonlight-core library not loaded");
             return null;
         }
         try {
-            File filesDir = context != null ? context.getFilesDir() : null;
+            ensureAppInitialized(context);
+            Context ctx = context != null ? context : appContext;
+            File filesDir = ctx != null ? ctx.getFilesDir() : null;
             String dataDir = filesDir != null ? filesDir.getAbsolutePath() : "";
-            String appInitJson = nativeInitApp(dataDir);
-            Log.i(TAG, "Rust AndroidAppEngine init: " + appInitJson);
-            LimeLog.info("PiuLinkRustBridge appInit: " + appInitJson);
             String probeJson = nativeProbeCapabilities(dataDir);
             lastProbeJson = probeJson;
             Log.i(TAG, "Rust core capability probe: " + probeJson);
@@ -89,6 +126,7 @@ public final class PiuLinkRustBridge {
             return "{\"ok\":false,\"error\":\"moonlight-core not loaded\"}";
         }
         try {
+            ensureAppInitialized(null);
             return nativeInvoke(method, paramsJson != null ? paramsJson : "{}");
         } catch (Throwable t) {
             Log.e(TAG, "Rust invoke failed: " + method, t);
@@ -118,11 +156,17 @@ public final class PiuLinkRustBridge {
 
     public static native String nativeRunSelfTest(String dataDir);
 
+    public static void muteDisconnectedAudio(boolean muted) {
+        if (libraryLoaded) nativeSetAAudioMuted(muted);
+    }
+
+    private static native void nativeSetAAudioMuted(boolean muted);
+
     public static native boolean nativeSetAAudioEnabled(boolean enabled);
 
     public static native boolean nativeIsAAudioEnabled();
 
-    public static native boolean nativeAttachStreamSurface(Object surface);
+    public static native boolean nativeAttachStreamSurface(Object surface, boolean initial);
 
     public static native void nativeDetachStreamSurface();
 
@@ -131,6 +175,7 @@ public final class PiuLinkRustBridge {
     public static native boolean nativeIsNdkVideoActive();
 
     public static native long nativeGetNdkDecodedFrames();
+    public static native long nativeGetNdkFrameAges();
 
     public static native short nativeTranslateKeyCode(int keycode);
 
@@ -188,5 +233,6 @@ public final class PiuLinkRustBridge {
 
     public static native String nativeSaveStreamPrefs(String prefsJson);
 
+    public static native byte[] nativeBuildWolPacket(String mac);
     public static native String nativeSendWol(String mac, String targetHost, int port);
 }

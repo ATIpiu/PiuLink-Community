@@ -160,6 +160,7 @@ pub struct DroppedFilesIpcEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectDisplayIpcEvent {
     pub session_id: String,
+    pub prepared_request_id: Option<String>,
     pub host_uuid: Option<String>,
     pub endpoint: String,
     pub display_index: i32,
@@ -289,6 +290,28 @@ pub fn resolve_linux_player_binary() -> Option<PathBuf> {
     None
 }
 
+/// Attached players should receive their normal shutdown signal even when
+/// the GUI process exits without running destructors.
+pub(crate) fn tie_player_to_parent(cmd: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let parent = std::process::id() as libc::pid_t;
+        // SAFETY: after fork, only perform system calls and return a raw OS error.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
 impl PlayerManager {
     pub fn new() -> Self {
         Self::default()
@@ -306,6 +329,118 @@ impl PlayerManager {
         }
     }
 
+    /// Spawns a detached `piulink-linux-player --stdin-config` window without binding an
+    /// in-process Unix IPC socket (used by `launch --detach` when the CLI exits immediately).
+    pub fn launch_detached(&self, config: &PlayerLaunchConfig) -> Result<ActiveStreamSession> {
+        let Some(player_bin) = resolve_linux_player_binary() else {
+            bail!("piulink-linux-player binary not found (install piulink-suite or set PIULINK_LINUX_PLAYER_BIN)");
+        };
+        let session_id = Uuid::new_v4().to_string();
+        let mut payload_val =
+            serde_json::to_value(config).context("serialize PlayerLaunchConfig")?;
+        if let Some(obj) = payload_val.as_object_mut() {
+            obj.insert(
+                "sessionId".to_string(),
+                serde_json::Value::String(session_id.clone()),
+            );
+        }
+        let payload = serde_json::to_vec(&payload_val).context("encode PlayerLaunchConfig JSON")?;
+        if payload.len() >= 16 * 1024 {
+            bail!("PlayerLaunchConfig exceeds 16 KiB stdin limit");
+        }
+
+        let mut cmd = Command::new(&player_bin);
+        cmd.arg("--stdin-config")
+            .env("PIULINK_SESSION_ID", &session_id);
+        let normalized_range = config.color_range.trim().to_ascii_lowercase();
+        if matches!(normalized_range.as_str(), "auto" | "limited" | "full") {
+            cmd.env("PIULINK_COLOR_RANGE", &normalized_range);
+        }
+        if let Some(spec) = config
+            .key_map
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.arg("--key-map").arg(spec);
+        }
+        cmd.arg("--cursor-scale")
+            .arg(config.cursor_scale_percent.clamp(1, 200).to_string());
+
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("spawn {}", player_bin.display()))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&payload)?;
+            stdin.write_all(b"\n")?;
+            stdin.flush()?;
+        }
+
+        Ok(ActiveStreamSession {
+            session_id,
+            host_uuid: None,
+            pid: child.id(),
+            endpoint: config.endpoint.clone(),
+            title: config.title.clone(),
+            width: config.width,
+            height: config.height,
+            fps: config.fps,
+            codec: config.codec.clone(),
+            bitrate_kbps: config.bitrate_kbps,
+            has_bitrate_override: false,
+            privacy_screen: config.privacy_screen,
+            lock_on_disconnect: config.lock_on_disconnect,
+            running: true,
+            ipc_socket: None,
+            exit_code: None,
+            last_error: None,
+            telemetry: None,
+            should_reconnect: false,
+        })
+    }
+
+    /// Blocks until the specified session exits (preserving live IPC display-switch & drop-file
+    /// handlers and cleaning up the `.sock` file upon exit). If `cancel_flag` is set (e.g. Ctrl+C),
+    /// gracefully stops the player so the remote Host returns to `SUNSHINE_SERVER_FREE`.
+    pub fn wait_for_session(
+        &self,
+        session_id: &str,
+        cancel_flag: &AtomicBool,
+    ) -> Result<Option<ActiveStreamSession>> {
+        loop {
+            if cancel_flag.load(Ordering::Acquire) {
+                let final_snap = self.list().into_iter().find(|s| s.session_id == session_id);
+                let _ = self.stop(session_id)?;
+                return Ok(final_snap.map(|mut s| {
+                    s.running = false;
+                    s
+                }));
+            }
+            let current = self.list().into_iter().find(|s| s.session_id == session_id);
+            let Some(sess) = current else {
+                return Ok(None);
+            };
+            if !sess.running {
+                let removed = {
+                    let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.remove(session_id)
+                };
+                if let Some(mut entry) = removed {
+                    entry.ipc_accept_cancel.store(true, Ordering::Release);
+                    if let Some(path) = entry.ipc_socket_path.take() {
+                        remove_ipc_socket_file(&path);
+                    }
+                }
+                return Ok(Some(sess));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    }
+
     /// Spawns a new `piulink-linux-player --stdin-config` window and passes `config` over stdin.
     pub fn launch(&self, config: &PlayerLaunchConfig) -> Result<ActiveStreamSession> {
         self.launch_for_host(config, None)
@@ -317,6 +452,15 @@ impl PlayerManager {
         &self,
         config: &PlayerLaunchConfig,
         host_uuid: Option<String>,
+    ) -> Result<ActiveStreamSession> {
+        self.launch_for_prepared_host(config, host_uuid, None)
+    }
+
+    pub(crate) fn launch_for_prepared_host(
+        &self,
+        config: &PlayerLaunchConfig,
+        host_uuid: Option<String>,
+        prepared_request_id: Option<String>,
     ) -> Result<ActiveStreamSession> {
         let Some(player_bin) = resolve_linux_player_binary() else {
             bail!("piulink-linux-player binary not found (install piulink-suite or set PIULINK_LINUX_PLAYER_BIN)");
@@ -335,6 +479,7 @@ impl PlayerManager {
         }
 
         let mut cmd = Command::new(&player_bin);
+        tie_player_to_parent(&mut cmd);
         cmd.arg("--stdin-config")
             .env("PIULINK_SESSION_ID", &session_id);
         let normalized_range = config.color_range.trim().to_ascii_lowercase();
@@ -459,6 +604,7 @@ impl PlayerManager {
                                                 let h = Arc::clone(handler);
                                                 let ev = SelectDisplayIpcEvent {
                                                     session_id: sid_ipc.clone(),
+                                                    prepared_request_id: prepared_request_id.clone(),
                                                     host_uuid: drop_host_uuid.clone(),
                                                     endpoint: drop_endpoint.clone(),
                                                     display_index,
@@ -697,15 +843,35 @@ impl PlayerManager {
 
     fn stop_entry_gracefully(mut entry: ManagedChild) {
         entry.ipc_accept_cancel.store(true, Ordering::Release);
-        // Send IPC stop first so the player tears down the remote stream and cleans up cleanly.
+        // 1. Send IPC `{"command":"stop"}` first and allow a grace window for the player to run
+        //    `session::stop_connection()` (RTSP/ENet teardown) so the Host returns to FREE cleanly.
+        let mut sent_ipc_stop = false;
         #[cfg(unix)]
         if let Ok(mut guard) = entry.ipc_stream.lock() {
             if let Some(ref mut stream) = *guard {
-                let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(150)));
-                let _ = stream.write_all(b"{\"command\":\"stop\"}\n");
-                let _ = stream.flush();
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(200)));
+                if stream.write_all(b"{\"command\":\"stop\"}\n").is_ok() {
+                    let _ = stream.flush();
+                    sent_ipc_stop = true;
+                }
             }
         }
+        if sent_ipc_stop {
+            let ipc_deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(1800);
+            while std::time::Instant::now() < ipc_deadline {
+                if let Ok(Some(_)) = entry.child.try_wait() {
+                    if let Some(path) = entry.ipc_socket_path.take() {
+                        remove_ipc_socket_file(&path);
+                    }
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+
+        // 2. Fallback to SIGTERM (which linux-player also handles gracefully) if IPC was not
+        //    connected yet or did not exit within the IPC grace window.
         #[cfg(unix)]
         {
             let pid = entry.child.id() as libc::pid_t;
@@ -715,8 +881,8 @@ impl PlayerManager {
                 }
             }
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
-        while std::time::Instant::now() < deadline {
+        let term_deadline = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+        while std::time::Instant::now() < term_deadline {
             if let Ok(Some(_)) = entry.child.try_wait() {
                 if let Some(path) = entry.ipc_socket_path.take() {
                     remove_ipc_socket_file(&path);
@@ -725,6 +891,8 @@ impl PlayerManager {
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
+
+        // 3. Final hard kill only if the process remained unresponsive past both grace windows.
         let _ = entry.child.kill();
         let _ = entry.child.wait();
         if let Some(path) = entry.ipc_socket_path.take() {

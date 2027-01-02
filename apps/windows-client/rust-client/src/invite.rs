@@ -43,6 +43,32 @@ pub(crate) struct Route {
 }
 
 impl Route {
+    // A file receiver can own the failed tunnel long after the stream ends.
+    // Only retire that same generation, and keep working transfers if the
+    // host is reachable. Neither the probe nor the worker join holds the lock.
+    pub(crate) fn retire_unreachable(&self, cancelled: &AtomicBool) {
+        let Some(tunnel) = self.tunnel.as_ref() else { return };
+        if cancelled.load(Ordering::Acquire)
+            || (tunnel.is_live() && Invite::tunnel_responds(self.host_id, tunnel.address()))
+        {
+            return;
+        }
+        let stale = {
+            let Ok(mut map) = lock_active(active_tunnels(), cancelled) else { return };
+            if !map.get(&self.host_id).is_some_and(|entry| Arc::ptr_eq(&entry.tunnel, tunnel)) {
+                return;
+            }
+            map.remove(&self.host_id)
+        };
+        if let Some(entry) = stale {
+            entry.tunnel.stop();
+        }
+    }
+
+    pub(crate) fn disconnected(&self) -> bool {
+        self.tunnel.as_ref().is_some_and(|t| !t.is_live())
+    }
+
     pub(crate) fn address(&self) -> &str {
         &self.address
     }
@@ -74,6 +100,7 @@ struct Active {
     // and is reused immediately until app exit, link drop, or LRU eviction.
     tunnel: Arc<native::Tunnel>,
     last_used: Instant,
+    recheck: bool,
 }
 
 fn evict_inactive_and_overflow(active: &mut HashMap<Uuid, Active>) {
@@ -99,11 +126,25 @@ fn active_tunnels() -> &'static Mutex<HashMap<Uuid, Active>> {
     ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub(crate) fn live_loopback(endpoint: &str) -> bool {
+    let Ok(addr) = endpoint.trim().parse::<std::net::SocketAddrV4>() else {
+        return false;
+    };
+    addr.ip().is_loopback()
+        && addr.port() == crate::devices::DEFAULT_PORT
+        && active_tunnels().lock().is_ok_and(|map| map.values().any(|entry| {
+            entry.tunnel.address() == *addr.ip() && entry.tunnel.is_live()
+        }))
+}
+
 /// Evict idle cached P2P tunnels before reconnecting so a network/Wi-Fi bounce
 /// does not keep reusing a dead UDP/QUIC socket until its keepalive expires.
 pub(crate) fn invalidate_idle_tunnels() {
     if let Ok(mut active) = active_tunnels().lock() {
-        active.retain(|_, item| item.tunnel.is_live() && Arc::strong_count(&item.tunnel) > 1);
+        active.retain(|_, item| {
+            item.recheck = true;
+            item.tunnel.is_live() && Arc::strong_count(&item.tunnel) > 1
+        });
     }
 }
 
@@ -111,6 +152,24 @@ pub(crate) fn resolve(link: &str, cached: &str, cancelled: &AtomicBool) -> Resul
     let invite = Invite::parse(link)?;
     let invite_digest: [u8; 32] = Sha256::digest(link.trim().as_bytes()).into();
     let active_map = active_tunnels();
+    // If the network disappeared after a successful final frame, the
+    // receiver can still own a live-looking QUIC worker. Recheck before
+    // returning its address. Never hold the cache lock during network I/O.
+    let retained = {
+        let active = lock_active(active_map, cancelled)?;
+        active.get(&invite.host_id)
+            .filter(|entry| entry.recheck && entry.invite_digest == invite_digest)
+            .map(|entry| Arc::clone(&entry.tunnel))
+    };
+    if let Some(tunnel) = retained {
+        let cached = make_route(&invite, String::new(), Some(Arc::clone(&tunnel)));
+        cached.retire_unreachable(cancelled);
+        if let Some(entry) = lock_active(active_map, cancelled)?.get_mut(&invite.host_id) {
+            if Arc::ptr_eq(&tunnel, &entry.tunnel) {
+                entry.recheck = false;
+            }
+        }
+    }
     {
         let mut active = lock_active(active_map, cancelled)?;
         active.retain(|_, item| item.tunnel.is_live());
@@ -166,6 +225,7 @@ pub(crate) fn resolve(link: &str, cached: &str, cancelled: &AtomicBool) -> Resul
             invite_digest,
             tunnel: Arc::clone(&tunnel),
             last_used: Instant::now(),
+            recheck: false,
         },
     );
     Ok(make_route(&invite, address, Some(tunnel)))

@@ -322,24 +322,9 @@ pub(super) fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                                             value: "{hero_code}",
                                                             disabled: busy,
                                                             oninput: move |e| {
-                                                                let raw = e.value();
-                                                                let digits_only: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
-                                                                let formatted = if raw.chars().all(|c| c.is_ascii_digit() || c == ' ' || c == '-')
-                                                                    && !digits_only.is_empty()
-                                                                    && digits_only.len() <= 9
-                                                                {
-                                                                    let mut out = String::new();
-                                                                    for (i, ch) in digits_only.chars().enumerate() {
-                                                                        if i > 0 && i % 3 == 0 {
-                                                                            out.push(' ');
-                                                                        }
-                                                                        out.push(ch);
-                                                                    }
-                                                                    out
-                                                                } else {
-                                                                    raw
-                                                                };
-                                                                state.write().hero_code_input = formatted;
+                                                                // Preserve native caret, selection and hostname punctuation while editing.
+                                                                // The submit handler normalizes a completed remote code.
+                                                                state.write().hero_code_input = e.value();
                                                             },
                                                             onkeydown: move |e| {
                                                                 if e.key() == Key::Enter && !busy {
@@ -1447,6 +1432,12 @@ pub(super) fn DeviceRow(
     let target_connect = target.clone();
     let target_menu_ctx = target.clone();
     let target_menu_btn = target.clone();
+    let name = {
+        let st = state.read();
+        st.devices.iter().find(|d| d.target() == target)
+            .and_then(|d| p2p_card_alias(d, &std::env::var("COMPUTERNAME").unwrap_or_default()))
+            .unwrap_or(name)
+    };
     let dev_name = name.clone();
     let dev_name_connect = name.clone();
     let dev_name_btn = name.clone();
@@ -1459,7 +1450,9 @@ pub(super) fn DeviceRow(
     let is_local = is_local_machine_device(&temp_dev);
     let (busy, online_state) = {
         let s = state.read();
-        let online = if is_local {
+        let online = if s.is_target_streaming(&target) {
+            Some(true)
+        } else if is_local {
             Some(s.local_host.ready)
         } else {
             s.device_online.get(&target).copied()

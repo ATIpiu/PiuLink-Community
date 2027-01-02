@@ -311,6 +311,8 @@ impl RtspClient<'_> {
         } else {
             Domain::IPV6
         };
+        // Allow a short listener-startup race, but fail over promptly on explicit refusals.
+        let refusal_deadline = Instant::now() + Duration::from_millis(750);
         loop {
             check_deadline(self.stopped, deadline)?;
             let attempt_timeout = tcp_connect_attempt_timeout(deadline, Instant::now());
@@ -318,9 +320,38 @@ impl RtspClient<'_> {
             if let Err(err) = crate::bind_socket_to_network(&sock, self.network_handle) {
                 eprintln!("RTSP socket bind_socket_to_network failed: {err}");
             }
-            match sock.connect_timeout(&self.peer.into(), attempt_timeout) {
-                Ok(()) => {
-                    let stream: TcpStream = sock.into();
+            let connect_res = if attempt_timeout <= Duration::from_millis(50) {
+                sock.connect_timeout(&self.peer.into(), attempt_timeout)
+                    .map(|()| sock)
+            } else {
+                let peer_addr = self.peer;
+                let (tx, rx) = std::sync::mpsc::channel::<io::Result<Socket>>();
+                match thread::Builder::new()
+                    .name("pl-rtsp-tcp".into())
+                    .spawn(move || {
+                        let res = sock
+                            .connect_timeout(&peer_addr.into(), attempt_timeout)
+                            .map(|()| sock);
+                        let _ = tx.send(res);
+                    }) {
+                    Ok(_) => loop {
+                        check_deadline(self.stopped, deadline)?;
+                        match rx.recv_timeout(POLL) {
+                            Ok(res) => break res,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                break Err(io::Error::other("RTSP connect worker disconnected"));
+                            }
+                        }
+                    },
+                    Err(e) => Err(e),
+                }
+            };
+            match connect_res {
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused
+                    && Instant::now() >= refusal_deadline => return Err(e),
+                Ok(connected_sock) => {
+                    let stream: TcpStream = connected_sock.into();
                     let _ = stream.set_nodelay(true);
                     return Ok(stream);
                 }
@@ -333,6 +364,7 @@ impl RtspClient<'_> {
                             | io::ErrorKind::ConnectionRefused
                     ) =>
                 {
+                    check_deadline(self.stopped, deadline)?;
                     thread::sleep(Duration::from_millis(25));
                 }
                 Err(e) => return Err(e),
@@ -433,6 +465,33 @@ mod tests {
         assert!(rtsp_record::seal(key, true, outgoing, &mut record));
         stream.write_all(&record)?;
         stream.flush()
+    }
+
+    #[test]
+    fn explicit_refusal_returns_before_exchange_deadline() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let key = [0x51; 16];
+        let authority = addr.to_string();
+        let stopped = AtomicBool::new(false);
+        let client = RtspClient {
+            peer: addr,
+            authority: &authority,
+            enet: None,
+            tcp_stream: None,
+            key: Some(&key),
+            client_version: 14,
+            major: 7,
+            network_handle: 0,
+            stopped: &stopped,
+            request_seq: 0,
+            server_seq: 0,
+        };
+        let now = Instant::now();
+        let e = client.connect_tcp(now + Duration::from_secs(10)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(now.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

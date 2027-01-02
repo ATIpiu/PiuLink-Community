@@ -1,6 +1,7 @@
 """Build the native macOS PiuLink bundle with independent Rust Host and Client helpers."""
 
 import argparse
+import hashlib
 from datetime import datetime, timezone
 import json
 import os
@@ -335,6 +336,52 @@ def build_capture(bundle, capture, arch, identity, hardened_runtime=False):
     run("codesign", "--verify", "--strict", capture)
 
 
+# The libs submodule of receiver-upstream.json's pinned receiver revision.
+# Fetch the one universal library without building Qt or checking out the tree.
+_OPUS_REPOSITORY = "https://github.com/cgutman/moonlight-qt-prebuilts.git"
+_OPUS_COMMIT = "a27d6a7995ef504963fa9058c69e6ba1b449cc0f"
+_OPUS_SHA256 = "b487fe76cd2a2c86105996df185efb6f9c3010cbeeb94682568a41c3d7558f45"
+
+
+def pinned_opus_archive(output):
+    destination = output / "native-dependencies" / "libopus.a"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        data = destination.read_bytes()
+    else:
+        with tempfile.TemporaryDirectory(prefix="piulink-macos-opus-") as repo:
+            run("git", "init", "-q", repo)
+            run("git", "-C", repo, "remote", "add", "origin", _OPUS_REPOSITORY)
+            run("git", "-C", repo, "fetch", "--no-tags", "--depth=1", "--filter=blob:none",
+                "origin", _OPUS_COMMIT)
+            data = subprocess.check_output(
+                ["git", "-C", repo, "show", f"{_OPUS_COMMIT}:mac/lib/libopus.a"])
+    if hashlib.sha256(data).hexdigest() != _OPUS_SHA256:
+        raise RuntimeError("Unexpected libopus archive digest. Check the pinned receiver dependencies.")
+    if not destination.exists():
+        destination.write_bytes(data)
+    return destination
+
+
+def build_host_opus(bundle, arch, opus_archive, identity, hardened_runtime=False):
+    opus = bundle / "Contents/MacOS/libPiuLinkOpus.dylib"
+    run("xcrun", "lipo", opus_archive, "-verify_arch", arch)
+    exports = ("encoder_create", "encoder_ctl", "encode_float", "encoder_destroy", "packet_pad")
+    names = ["_opus_multistream_" + name for name in exports]
+    export_flags = [item for name in names for item in ("-Xlinker", "-exported_symbol", "-Xlinker", name)]
+    run("xcrun", "clang", "-target", f"{arch}-apple-macos13.0", "-dynamiclib", "-Xlinker", "-force_load",
+        "-Xlinker", opus_archive, "-install_name", "@loader_path/libPiuLinkOpus.dylib", *export_flags, "-o", opus)
+    run("xcrun", "lipo", opus, "-verify_arch", arch)
+    strip_macho_debug(opus)
+    symbols = subprocess.check_output(["xcrun", "nm", "-gU", opus], text=True).split()
+    if any(name not in symbols for name in names):
+        raise RuntimeError(f"Missing required Opus multistream entry point for {arch}")
+    notices = bundle / "Contents/Resources/ThirdParty/Opus"
+    notices.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ROOT / "licenses/Opus-1.5.2.txt", notices / "LICENSE.txt")
+    sign(opus, identity, hardened_runtime=hardened_runtime)
+
+
 def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, preview_virtual_displays, opus_archive, hardened_runtime=False):
     target = f"{'aarch64' if arch == 'arm64' else arch}-apple-darwin"
     binaries = bundle / "Contents/MacOS"
@@ -375,15 +422,7 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, p
                  "--entitlements", audio_ent, hardened_runtime=hardened_runtime)
     else:
         sign(audio, identity, "--identifier", "labs.atipiu.piulink.mac.audio-capture", hardened_runtime=hardened_runtime)
-    if opus_archive is not None:
-        opus = binaries / "libPiuLinkOpus.dylib"
-        exports = ("encoder_create", "encoder_ctl", "encode_float", "encoder_destroy", "packet_pad")
-        export_flags = [item for name in exports for item in ("-Xlinker", "-exported_symbol", "-Xlinker", "_opus_multistream_" + name)]
-        run("xcrun", "clang", "-target", f"{arch}-apple-macos13.0", "-dynamiclib", "-Xlinker", "-force_load",
-            "-Xlinker", opus_archive, "-install_name", "@loader_path/libPiuLinkOpus.dylib", *export_flags, "-o", opus)
-        run("xcrun", "lipo", opus, "-verify_arch", arch)
-        strip_macho_debug(opus)
-        sign(opus, identity, hardened_runtime=hardened_runtime)
+    build_host_opus(bundle, arch, opus_archive, identity, hardened_runtime=hardened_runtime)
     sign(clipboard, identity, "--identifier", "labs.atipiu.piulink.mac.clipboard", hardened_runtime=hardened_runtime)
     sign(microphone, identity, "--identifier", "labs.atipiu.piulink.mac.microphone", hardened_runtime=hardened_runtime)
     sign(directory_transfer, identity, "--identifier", "labs.atipiu.piulink.mac.directory-transfer", hardened_runtime=hardened_runtime)
@@ -508,6 +547,8 @@ def main():
         if opus_archive is None:
             opus_archive = native / "source/libs/mac/lib/libopus.a"
         check_receiver(receiver, [RUNTIMES[rid] for rid in runtimes])
+    if opus_archive is None and not args.app_store:
+        opus_archive = pinned_opus_archive(output)
     for rid in runtimes:
         arch = RUNTIMES[rid]
         hardened_runtime = (args.hardened_runtime or (args.sign_identity != "-" and not args.app_store)) and not args.no_hardened_runtime

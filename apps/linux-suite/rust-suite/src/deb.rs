@@ -254,6 +254,12 @@ pub fn stage_deb_tree(opts: &PackageDebOptions, stage_root: &Path) -> Result<Sta
         0o644,
     )?;
 
+    write_text(
+        &stage_root.join("usr/lib/modules-load.d/piulink-uinput.conf"),
+        "uinput\n",
+        0o644,
+    )?;
+
     // udev rule for virtual uinput access by desktop input/uaccess sessions
     write_text(
         &stage_root
@@ -407,9 +413,10 @@ pub fn stage_deb_tree(opts: &PackageDebOptions, stage_root: &Path) -> Result<Sta
             "#!/bin/sh\n",
             "set -e\n",
             "if [ \"$1\" = \"configure\" ]; then\n",
+            "  if [ ! -c /dev/uinput ] && command -v modprobe >/dev/null 2>&1; then modprobe uinput || true; fi\n",
             "  if command -v udevadm >/dev/null 2>&1; then\n",
             "    udevadm control --reload-rules >/dev/null 2>&1 || true\n",
-            "    udevadm trigger /dev/uinput >/dev/null 2>&1 || true\n",
+            "    udevadm trigger --subsystem-match=misc --sysname-match=uinput >/dev/null 2>&1 || true\n",
             "  fi\n",
             "  if command -v setcap >/dev/null 2>&1 && [ -x /usr/bin/piulink-stream-host ]; then\n",
             "    setcap cap_sys_admin+p /usr/bin/piulink-stream-host >/dev/null 2>&1 || true\n",
@@ -423,18 +430,7 @@ pub fn stage_deb_tree(opts: &PackageDebOptions, stage_root: &Path) -> Result<Sta
             "  clean_user() {\n",
             "    u=\"$1\"; uid=\"$2\"; home=\"$3\"\n",
             "    [ -n \"$u\" ] && [ -n \"$home\" ] && [ -d \"$home\" ] || return 0\n",
-            "    link=\"$home/.local/bin/piulink-host\"\n",
-            "    if [ -L \"$link\" ] && [ ! -e \"$link\" ]; then\n",
-            "      rm -f \"$link\" >/dev/null 2>&1 || true\n",
-            "    fi\n",
-            "    unit=\"$home/.config/systemd/user/piulink-host.service\"\n",
-            "    if [ -L \"$unit\" ] && [ ! -e \"$unit\" ]; then\n",
-            "      rm -f \"$unit\" >/dev/null 2>&1 || true\n",
-            "    elif [ -f \"$unit\" ]; then\n",
-            "      if grep -qE '^ExecStart=.*piulink-host( |$)' \"$unit\" 2>/dev/null || grep -qE '^ExecStart=.*/\\.local/bin/piulink-linux-host( |$)' \"$unit\" 2>/dev/null; then\n",
-            "        rm -f \"$unit\" >/dev/null 2>&1 || true\n",
-            "      fi\n",
-            "    fi\n",
+            include_str!("deb-user-cleanup.sh"),
             "    if [ -n \"$uid\" ] && [ -d \"/run/user/$uid\" ] && command -v systemctl >/dev/null 2>&1; then\n",
             "      if [ \"$(id -u)\" -eq 0 ] && command -v runuser >/dev/null 2>&1; then\n",
             "        runuser -u \"$u\" -- env XDG_RUNTIME_DIR=\"/run/user/$uid\" DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/$uid/bus\" systemctl --user daemon-reload >/dev/null 2>&1 || true\n",

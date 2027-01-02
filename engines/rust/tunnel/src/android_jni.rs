@@ -249,7 +249,12 @@ pub unsafe extern "system" fn pl_android_tunnel_stats_json<'local>(
         "{}".to_owned()
     } else {
         let session = &*(handle as *const TunnelSession);
-        serde_json::to_string(&session.stats()).unwrap_or_else(|_| "{}".into())
+        // The source may have retried on a different loopback IP after a
+        // listener collision. Extend the existing JSON rather than the JNI ABI.
+        let mut stats = serde_json::json!(session.stats());
+        stats["listenHost"] = serde_json::json!(session.listen_host());
+        stats["httpPort"] = serde_json::json!(session.local_tcp_port(48989));
+        stats.to_string()
     };
     env.new_string(json)
         .map(|s| s.into_raw())

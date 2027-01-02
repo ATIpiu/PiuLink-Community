@@ -1,19 +1,31 @@
 name: Sync Support Code Knowledge
 
-# Note: `services/piulink-support/` was moved out of this repository to the
-# standalone sibling repo `../piulink-support` (see `tools/Sync-SupportKnowledge.ps1`).
-# Keep this workflow manual-only so pushes do not fail on the missing in-repo path.
+# Configure SUPPORT_REPOSITORY (owner/repo) and, for a private repository,
+# a read-only SUPPORT_REPOSITORY_TOKEN. Match the local sibling checkout layout.
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-and-sync:
+    if: ${{ vars.SUPPORT_REPOSITORY != '' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+          path: PiuLink
+
+      - name: Checkout support index builder
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.SUPPORT_REPOSITORY }}
+          token: ${{ secrets.SUPPORT_REPOSITORY_TOKEN || github.token }}
+          persist-credentials: false
+          path: piulink-support
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -21,17 +33,28 @@ jobs:
           python-version: '3.12'
 
       - name: Rebuild compact code knowledge index
-        run: python3 services/piulink-support/scripts/build_code_index.py
+        run: python3 piulink-support/scripts/build_code_index.py
 
       - name: Upload code_index.json artifact
         uses: actions/upload-artifact@v4
         with:
           name: piulink-support-code-index
-          path: services/piulink-support/knowledge/code_index.json
+          path: piulink-support/knowledge/code_index.json
           retention-days: 14
 
+      - name: Check optional sync configuration
+        id: sync
+        env:
+          SSH_KEY: ${{ secrets.SUPPORT_SYNC_SSH_KEY }}
+          SSH_HOST: ${{ secrets.SUPPORT_SYNC_HOST }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SUPPORT_SYNC_KNOWN_HOSTS }}
+        run: |
+          if [[ -n "$SSH_KEY" && -n "$SSH_HOST" && -n "$SSH_KNOWN_HOSTS" ]]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Push updated knowledge to support server (if SSH secrets configured)
-        if: ${{ secrets.SUPPORT_SYNC_SSH_KEY != '' && secrets.SUPPORT_SYNC_HOST != '' && secrets.SUPPORT_SYNC_KNOWN_HOSTS != '' }}
+        if: steps.sync.outputs.configured == 'true'
         env:
           SSH_KEY: ${{ secrets.SUPPORT_SYNC_SSH_KEY }}
           SSH_HOST: ${{ secrets.SUPPORT_SYNC_HOST }}
@@ -43,12 +66,12 @@ jobs:
           printf '%s\n' "$SSH_KEY" > ~/.ssh/support_sync_key
           printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/support_sync_key ~/.ssh/known_hosts
-          tar -czf /tmp/piulink-support-knowledge-src.tar.gz -C services/piulink-support/knowledge/src .
+          tar -czf /tmp/piulink-support-knowledge-src.tar.gz -C piulink-support/knowledge/src .
           scp -i ~/.ssh/support_sync_key -P "$SSH_PORT" \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts \
-            services/piulink-support/knowledge/*.md \
-            services/piulink-support/knowledge/code_index.json \
-            services/piulink-support/knowledge/lookup.py \
+            piulink-support/knowledge/*.md \
+            piulink-support/knowledge/code_index.json \
+            piulink-support/knowledge/lookup.py \
             /tmp/piulink-support-knowledge-src.tar.gz \
             "${SSH_USER}@${SSH_HOST}:~/piulink-support/knowledge/"
           ssh -i ~/.ssh/support_sync_key -p "$SSH_PORT" \

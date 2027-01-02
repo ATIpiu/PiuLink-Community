@@ -22,18 +22,7 @@ const MAX_SIZE: u64 = 1 << 30;
 const MIN_BLOCK: usize = 16 << 10;
 const MAX_BLOCK: usize = 256 << 10;
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Release {
-    pub version: String,
-    tag: String,
-    name: String,
-    pub bytes: u64,
-    sha256: String,
-    map_sha256: String,
-    #[serde(default)]
-    cdn_url: String,
-}
+pub(super) use piulink_tunnel::updates::Release;
 
 #[derive(Clone)]
 pub(super) struct Prepared {
@@ -67,7 +56,12 @@ pub(super) fn check(
         let sig = metadata(&format!("{origin}channels.json.sig"), 256, cancelled)?;
         piulink_tunnel::updates::verify_catalog_signature(&data, &sig)
             .map_err(|err| format!("更新清单签名校验失败（{err}），已拒绝本次更新。"))?;
-        parse_catalog(&data, installed)
+        let release = parse_catalog(&data, installed)?;
+        if let Some(candidate) = &release {
+            let dir = system::local_app_data()?.join("PiuLink").join("Updates").join("win-suite");
+            piulink_tunnel::updates::validate_windows_suite_candidate(&dir, candidate)?;
+        }
+        Ok(release)
     })
 }
 
@@ -88,6 +82,7 @@ pub(super) fn prepare(
     ensure_no_reparse_point(&directory)?;
     let target = directory.join(&release.name);
     if verify_file(&target, &release, cancelled)? {
+        piulink_tunnel::updates::record_verified_windows_suite(&directory, &release)?;
         cleanup_old_cached_installers(&directory, &release.name);
         return Ok(Prepared {
             path: target,
@@ -127,6 +122,7 @@ pub(super) fn prepare(
         )
     })?;
     drop(source);
+    piulink_tunnel::updates::record_verified_windows_suite(&directory, &prepared.release)?;
     cleanup_old_cached_installers(&directory, &prepared.release.name);
     Ok(prepared)
 }
@@ -195,7 +191,12 @@ fn seed_installer(
         .map(|(_, path)| path)
 }
 
-impl Release {
+trait InstallerUrls {
+    fn address(&self) -> String;
+    fn cdn_url(&self) -> String;
+}
+
+impl InstallerUrls for Release {
     fn address(&self) -> String {
         format!("{RELEASE}{}/{}", self.tag, self.name)
     }
@@ -725,6 +726,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn windows_suite_checks_tag_compatibility_and_rollback() {
+        use piulink_tunnel::updates::{record_verified_windows_suite, validate_windows_suite_candidate};
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let data = include_bytes!("../../../../../updates/channels.json");
+        let mut release = parse_catalog(data, [0; 3]).unwrap().unwrap();
+        release.epoch += 1;
+        record_verified_windows_suite(&dir, &release).unwrap();
+        release.epoch -= 1;
+        assert!(validate_windows_suite_candidate(&dir, &release).is_err());
+        release.epoch += 1;
+        release.min_compatible_protocol_version = "beta".into();
+        assert!(validate_windows_suite_candidate(&dir, &release).is_err());
+        release.min_compatible_protocol_version.clear();
+        release.tag = format!("android-{}", release.version);
+        assert!(validate_windows_suite_candidate(&dir, &release).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn accepts_existing_manifest_and_refuses_changed_or_unsafe_output_fields() {
         let data = include_bytes!("../../../../../updates/channels.json");
         let sig = include_bytes!("../../../../../updates/channels.json.sig");
@@ -892,6 +913,8 @@ mod tests {
             sha256: format!("{:x}", Sha256::digest(&data)),
             map_sha256: "0".repeat(64),
             cdn_url: String::new(),
+            epoch: 0,
+            min_compatible_protocol_version: String::new(),
         };
         let cancelled = AtomicBool::new(false);
         let mut source = File::open(&seed).unwrap();

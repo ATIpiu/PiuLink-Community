@@ -15,7 +15,9 @@ typedef struct {
 } Frame;
 
 static atomic_bool usingRust;
+static bool terminalCallbackSent; // guarded by callbackLock
 static atomic_uintptr_t callbackGeneration;
+static atomic_uintptr_t teardownGeneration;
 static pthread_mutex_t callbackLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t frameLock = PTHREAD_MUTEX_INITIALIZER;
 static Frame *frames[maxFrames];
@@ -58,6 +60,14 @@ static void resetFrames(void) {
 
 static bool callbackIsActive(void *context) {
     return atomic_load(&usingRust) && (uintptr_t)context == atomic_load(&callbackGeneration);
+}
+
+static bool callbackAllowsTeardown(void *context) {
+    uintptr_t gen = (uintptr_t)context;
+    if (gen == 0) return false;
+    if (callbackIsActive(context)) return true;
+    uintptr_t td = atomic_load(&teardownGeneration);
+    return td != 0 && gen == td;
 }
 
 static int submitFragment(void *context, const uint8_t *bytes, size_t size, int32_t type,
@@ -170,7 +180,8 @@ static void stageComplete(void *context, int32_t stage) {
 
 static void stageFailed(void *context, int32_t stage, int32_t error) {
     pthread_mutex_lock(&callbackLock);
-    void (*fn)(int, int) = callbackIsActive(context) ? connectionCallbacks.stageFailed : NULL;
+    void (*fn)(int, int) = callbackIsActive(context) && !terminalCallbackSent ? connectionCallbacks.stageFailed : NULL;
+    if (fn) terminalCallbackSent = true;
     pthread_mutex_unlock(&callbackLock);
     if (!fn) return;
     @autoreleasepool { fn(stage, error); }
@@ -192,7 +203,8 @@ static void connectionStarted(void *context) {
 
 static void connectionTerminated(void *context, int32_t error) {
     pthread_mutex_lock(&callbackLock);
-    void (*fn)(int) = callbackIsActive(context) ? connectionCallbacks.connectionTerminated : NULL;
+    void (*fn)(int) = callbackIsActive(context) && !terminalCallbackSent ? connectionCallbacks.connectionTerminated : NULL;
+    if (fn) terminalCallbackSent = true;
     pthread_mutex_unlock(&callbackLock);
     if (!fn) return;
     @autoreleasepool { fn(error); }
@@ -256,7 +268,11 @@ static void videoStart(void *context) {
 
 static void videoStop(void *context) {
     pthread_mutex_lock(&callbackLock);
-    void (*fn)(void) = callbackIsActive(context) ? videoCallbacks.stop : NULL;
+    void (*fn)(void) = NULL;
+    if (callbackAllowsTeardown(context)) {
+        fn = videoCallbacks.stop;
+        videoCallbacks.stop = NULL;
+    }
     pthread_mutex_unlock(&callbackLock);
     if (!fn) return;
     @autoreleasepool { fn(); }
@@ -281,7 +297,11 @@ static void audioPlay(void *context, const int16_t *bytes, size_t count) {
 
 static void audioCleanup(void *context) {
     pthread_mutex_lock(&callbackLock);
-    void (*fn)(void) = callbackIsActive(context) ? releasePcm : NULL;
+    void (*fn)(void) = NULL;
+    if (callbackAllowsTeardown(context)) {
+        fn = releasePcm;
+        releasePcm = NULL;
+    }
     pthread_mutex_unlock(&callbackLock);
     if (!fn) return;
     @autoreleasepool { fn(); }
@@ -320,7 +340,9 @@ bool PLRustSessionActive(void) { return atomic_load(&usingRust); }
 
 int PLStartRustSession(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION config,
     PCONNECTION_LISTENER_CALLBACKS listener, PDECODER_RENDERER_CALLBACKS video,
-    int (*initPcm)(int, int), void (*playPcm)(const int16_t *, size_t), void (*cleanupPcm)(void)) {
+    int (*initPcm)(int, int), void (*playPcm)(const int16_t *, size_t), void (*cleanupPcm)(void),
+    NSDictionary *hostPrefs, BOOL *notifyFailure) {
+    *notifyFailure = NO;
     pthread_mutex_lock(&frameLock);
     resetFrames();
     hasDiscardedFrame = false;
@@ -331,6 +353,7 @@ int PLStartRustSession(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION config,
     pthread_mutex_unlock(&frameLock);
 
     pthread_mutex_lock(&callbackLock);
+    terminalCallbackSent = false;
     connectionCallbacks = *listener;
     videoCallbacks = *video;
     initializePcm = initPcm;
@@ -389,6 +412,17 @@ int PLStartRustSession(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION config,
     NSInteger bitrateMode = PLBitrateMode(defaults);
     BOOL holdLossQuality = [defaults objectForKey:@"PiuLink.HoldLossQuality"] == nil ||
         [defaults boolForKey:@"PiuLink.HoldLossQuality"];
+    if ([hostPrefs[@"autoBitrate"] isKindOfClass:NSNumber.class]) {
+        if (![hostPrefs[@"autoBitrate"] boolValue]) {
+            bitrateMode = 0;
+        } else {
+            NSString *mode = hostPrefs[@"autoBitrateMode"];
+            bitrateMode = [mode isEqual:@"smooth"] ? 1 : ([mode isEqual:@"quality"] ? 3 : 2);
+        }
+    }
+    if ([hostPrefs[@"holdLossQuality"] isKindOfClass:NSNumber.class]) {
+        holdLossQuality = [hostPrefs[@"holdLossQuality"] boolValue];
+    }
     // pl_client_engine_start_with_bitrate tuning: -1 fixed, 0 balanced, 1 quality, 2 stability
     int tuning = -1;
     if (bitrateMode == 1) {
@@ -401,11 +435,11 @@ int PLStartRustSession(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION config,
     int status = pl_client_engine_register_callbacks(&callbacks)
         ? pl_client_engine_start_with_bitrate(&params, tuning) : -1;
     if (status) {
-        CONNECTION_LISTENER_CALLBACKS saved = connectionCallbacks;
+        pthread_mutex_lock(&callbackLock);
+        *notifyFailure = !terminalCallbackSent;
+        terminalCallbackSent = true;
+        pthread_mutex_unlock(&callbackLock);
         PLStopRustSession();
-        if (saved.connectionTerminated) {
-            saved.connectionTerminated(status);
-        }
     }
     return status;
 }
@@ -435,22 +469,39 @@ int PLGetPiuLinkControlAck(int op) {
 }
 
 void PLStopRustSession(void) {
-    atomic_fetch_add(&callbackGeneration, 1);
-    atomic_store(&usingRust, false);
+    uintptr_t stoppingGen = atomic_fetch_add(&callbackGeneration, 1);
+    atomic_store(&teardownGeneration, stoppingGen);
     pl_client_engine_stop();
+    atomic_store(&teardownGeneration, 0);
+    atomic_store(&usingRust, false);
+    void (*fallbackVideoStop)(void) = NULL;
+    void (*fallbackAudioCleanup)(void) = NULL;
     pthread_mutex_lock(&callbackLock);
+    fallbackVideoStop = videoCallbacks.stop;
+    fallbackAudioCleanup = releasePcm;
     memset(&connectionCallbacks, 0, sizeof(connectionCallbacks));
     memset(&videoCallbacks, 0, sizeof(videoCallbacks));
     initializePcm = NULL;
     submitPcm = NULL;
     releasePcm = NULL;
     pthread_mutex_unlock(&callbackLock);
+    if (stoppingGen != 0 && (fallbackVideoStop || fallbackAudioCleanup)) {
+        @autoreleasepool {
+            if (fallbackVideoStop) fallbackVideoStop();
+            if (fallbackAudioCleanup) fallbackAudioCleanup();
+        }
+    }
     pthread_mutex_lock(&frameLock);
     resetFrames();
     pthread_mutex_unlock(&frameLock);
 }
 
-void PLInterruptRustSession(void) { pl_client_engine_interrupt(); }
+void PLInterruptRustSession(void) {
+    pthread_mutex_lock(&callbackLock);
+    terminalCallbackSent = true;
+    pthread_mutex_unlock(&callbackLock);
+    pl_client_engine_interrupt();
+}
 
 bool PLPollRustVideoFrame(VIDEO_FRAME_HANDLE *handle, PDECODE_UNIT *unit) {
     pthread_mutex_lock(&frameLock);

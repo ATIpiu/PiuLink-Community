@@ -86,6 +86,7 @@ pub(super) fn render_shell_html(
               <p class="pl-muted" data-i18n="devicesSub">管理远程 PiuLink 主机、邀请链接 P2P 直连、屏幕与多窗口串流</p>
             </div>
             <div class="pl-actions">
+              <button id="btn-discover-lan" class="p-btn" type="button" data-i18n="scanLanBtn">扫描局域网</button>
               <button id="btn-open-history" class="p-btn" type="button" data-i18n="connHistoryBtn">连接历史</button>
               <button id="btn-open-invite" class="p-btn" type="button" data-i18n="pasteInvite">粘贴邀请链接</button>
               <button id="btn-open-add-host" class="p-btn p-primary" type="button" data-i18n="addHost">+ 添加主机</button>
@@ -109,13 +110,13 @@ pub(super) fn render_shell_html(
                 <p class="v6-hero-guide" data-i18n="heroConnectGuide">在对方电脑的 PiuLink 首页找到「本机远控码」和「临时密码」，填入下方即可连接。</p>
                 <div class="v6-hero-form">
                   <div class="v6-hero-code-wrap">
-                    <input id="hero-remote-code" class="pl-input v6-hero-code-input" type="text" autocomplete="off" placeholder="对方的 9 位远控码，如 123 456 789（也可粘贴邀请链接 / IP）" />
+                    <input id="hero-remote-code" class="pl-input v6-hero-code-input" type="text" autocomplete="off" data-i18n-placeholder="placeholder_remoteTarget" placeholder="对方的 9 位远控码，如 123 456 789（也可粘贴邀请链接 / IP）" />
                     <button id="btn-hero-history-toggle" class="v6-hero-history-btn" type="button" title="历史 9 位远控码与连接记录" aria-label="连接历史">🕒 ▾</button>
                     <div id="hero-history-dropdown" class="v6-hero-history-dropdown" style="display:none;" role="listbox" aria-label="9 位远控码连接历史"></div>
                   </div>
                   <div class="v6-hero-pwd-row">
                     <div class="v6-hero-pwd-wrap">
-                      <input id="hero-remote-password" class="pl-input v6-hero-pwd-input" type="password" autocomplete="off" placeholder="对方的临时密码或固定密码（已信任的设备可不填）" />
+                      <input id="hero-remote-password" class="pl-input v6-hero-pwd-input" type="password" autocomplete="off" data-i18n-placeholder="placeholder_remotePassword" placeholder="对方的临时密码或固定密码（已信任的设备可不填）" />
                       <button id="btn-hero-pwd-eye" class="v6-hero-eye-btn" type="button" aria-label="显示或隐藏密码" title="显示或隐藏密码">{icon_eye}</button>
                     </div>
                     <button id="btn-hero-connect-code" class="p-btn p-primary v6-hero-connect-btn" type="button" data-i18n="heroConnectBtn">连接桌面 ↗</button>
@@ -234,7 +235,7 @@ pub(super) fn render_shell_html(
                         <option value="36">Home</option><option value="35">End</option><option value="33">PgUp</option><option value="34">PgDn</option>
                         <option value="37">Left</option><option value="38">Up</option><option value="39">Right</option><option value="40">Down</option>
                       </select>
-                      <input id="sc-label" class="pl-input" style="max-width:160px;padding:4px 8px;font-size:12px;" placeholder="自定义名称 (如 复制)" />
+                      <input id="sc-label" class="pl-input" style="max-width:160px;padding:4px 8px;font-size:12px;" data-i18n-placeholder="placeholder_shortcutName" placeholder="自定义名称 (如 复制)" />
                       <button id="btn-sc-add" class="p-btn p-primary pl-mini-btn" type="button" data-i18n="ctrlAddShortcut">+ 添加快捷键</button>
                     </div>
                   </div>
@@ -269,6 +270,14 @@ pub(super) fn render_shell_html(
                     <button id="btn-ctrl-disconnect" class="p-btn p-danger pl-mini-btn" type="button">{icon_power}<span data-i18n="ctrlDisconnect">断开串流</span></button>
                   </div>
                 </div>
+              </div>
+
+              <div id="lan-discover-panel" class="pl-card" style="display:none;margin-bottom:14px;">
+                <div class="pl-row-between" style="margin-bottom:8px;">
+                  <strong data-i18n="lanDiscoverTitle">局域网在线设备扫描</strong>
+                  <button id="btn-close-discover" class="p-btn pl-mini-btn" type="button">×</button>
+                </div>
+                <div id="lan-discover-list" class="pl-list"></div>
               </div>
 
               <div class="pl-section-head">
@@ -347,11 +356,11 @@ pub(super) fn render_shell_html(
                 <div class="v6-host-meta-row">
                   <span class="pl-muted" data-i18n="rotationPolicyLabel">切换策略</span>
                   <select id="home-lh-temp-pw-rotation" class="pl-input v6-host-mini-select" aria-label="临时密码切换策略">
-                    <option value="afterUse">用一次切换</option>
-                    <option value="every5Min">5 分钟切换</option>
-                    <option value="every10Min">10 分钟切换</option>
-                    <option value="customMinutes">指定时间切换</option>
-                    <option value="never">不切换</option>
+                    <option value="afterUse" data-i18n="rotateOnce">用一次切换</option>
+                    <option value="every5Min" data-i18n="rotate5">5 分钟切换</option>
+                    <option value="every10Min" data-i18n="rotate10">10 分钟切换</option>
+                    <option value="customMinutes" data-i18n="rotateSpecified">指定时间切换</option>
+                    <option value="never" data-i18n="rotateNever">不切换</option>
                   </select>
                 </div>
                 <div class="v6-host-meta-row">
@@ -485,8 +494,8 @@ pub(super) fn render_shell_html(
                     </div>
                     <div class="pl-srow-widget">
                       <select id="pref-res-preset" class="pl-select" aria-label="Resolution preset">
-                        <option value="match_client">跟随主控端（填满屏幕）</option>
-                        <option value="custom">自定义</option>
+                        <option value="match_client" data-i18n="resMatch">跟随主控端（填满屏幕）</option>
+                        <option value="custom" data-i18n="customOption">自定义</option>
                         <option value="1280x720">1280×720</option>
                         <option value="1920x1080">1920×1080</option>
                         <option value="1920x1200">1920×1200</option>
@@ -646,6 +655,17 @@ pub(super) fn render_shell_html(
                       </label>
                     </div>
                   </div>
+                  <div class="pl-srow">
+                    <div class="pl-srow-label">
+                      <span data-i18n="syncClipboard">串流时同步文本剪贴板</span>
+                      <small data-i18n="syncClipboardHint">从下次连接起，仅在单个活动会话中双向同步新复制的文字，可能包含敏感信息。</small>
+                    </div>
+                    <div class="pl-srow-widget">
+                      <label class="pl-switch" aria-label="同步文本剪贴板">
+                        <input id="pref-sync-clipboard" type="checkbox" />
+                      </label>
+                    </div>
+                  </div>
                 </div>
               </div>
             </section>
@@ -691,7 +711,7 @@ pub(super) fn render_shell_html(
                       <div id="lh-status-badges" class="pl-chips" style="margin-top:8px;"></div>
                     </div>
                     <div class="pl-srow-widget">
-                      <button id="btn-lh-onboarding" class="p-btn pl-mini-btn" type="button">新手引导</button>
+                      <button id="btn-lh-onboarding" class="p-btn pl-mini-btn" type="button" data-i18n="onboardButton">新手引导</button>
                       <button id="btn-lh-refresh" class="p-btn pl-mini-btn" type="button" data-i18n="refresh">刷新状态</button>
                       <button id="btn-lh-start" class="p-btn p-primary pl-mini-btn" type="button" data-i18n="startHost">启动/恢复被控端</button>
                     </div>
@@ -722,7 +742,7 @@ pub(super) fn render_shell_html(
                 <div class="surface">
                   <div class="pl-srow">
                     <div class="pl-srow-label">
-                      <span>Linux 虚拟屏驱动 (VKMS)</span>
+                      <span data-i18n="vddDriver">Linux 虚拟屏驱动 (VKMS)</span>
                       <small id="lh-vdd-status">正在检测本机显示器与 VKMS 虚拟屏模块…</small>
                     </div>
                     <div class="pl-srow-widget">
@@ -733,14 +753,14 @@ pub(super) fn render_shell_html(
                         <option value="3840x2160@60">3840×2160 @ 60Hz</option>
                         <option value="1920x1080@120">1920×1080 @ 120Hz</option>
                       </select>
-                      <button id="btn-lh-vdd-create" class="p-btn p-primary pl-mini-btn" type="button">创建虚拟屏</button>
-                      <button id="btn-lh-vdd-remove" class="p-btn pl-mini-btn" type="button">移除虚拟屏</button>
-                      <button id="btn-lh-vdd-install-guide" class="p-btn pl-mini-btn" type="button" style="display:none;">复制 VKMS 安装命令</button>
+                      <button id="btn-lh-vdd-create" class="p-btn p-primary pl-mini-btn" type="button" data-i18n="vddCreate">创建虚拟屏</button>
+                      <button id="btn-lh-vdd-remove" class="p-btn pl-mini-btn" type="button" data-i18n="vddRemove">移除虚拟屏</button>
+                      <button id="btn-lh-vdd-install-guide" class="p-btn pl-mini-btn" type="button" style="display:none;" data-i18n="vddInstall">复制 VKMS 安装命令</button>
                     </div>
                   </div>
                   <div class="pl-srow">
                     <div class="pl-srow-label" style="width:100%;">
-                      <span>当前可用显示器</span>
+                      <span data-i18n="vddInventory">当前可用显示器</span>
                       <div id="lh-displays-list" class="pl-vdd-list" style="margin-top:8px;"></div>
                     </div>
                   </div>
@@ -750,7 +770,7 @@ pub(super) fn render_shell_html(
 
             <section id="lh-virtual-audio-card" class="sec-row">
               <div class="sec-meta">
-                <h2>虚拟音频与外设驱动引导</h2>
+                <h2 data-i18n="audioSetup">虚拟音频与外设驱动引导</h2>
                 <p>检测并引导安装 Linux 虚拟麦克风、虚拟扬声器（PipeWire / PulseAudio）及虚拟输入（/dev/uinput）所需依赖。</p>
               </div>
               <div class="sec-card">
@@ -762,7 +782,7 @@ pub(super) fn render_shell_html(
                     </div>
                     <div class="pl-srow-widget">
                       <span id="lh-vmic-badge" class="pl-badge">检测中</span>
-                      <button id="btn-lh-vmic-guide" class="p-btn pl-mini-btn" type="button">复制安装命令</button>
+                      <button id="btn-lh-vmic-guide" class="p-btn pl-mini-btn" type="button" data-i18n="audioInstall">复制安装命令</button>
                     </div>
                   </div>
                   <div class="pl-srow">
@@ -772,7 +792,7 @@ pub(super) fn render_shell_html(
                     </div>
                     <div class="pl-srow-widget">
                       <span id="lh-vspeaker-badge" class="pl-badge">检测中</span>
-                      <button id="btn-lh-vspeaker-guide" class="p-btn pl-mini-btn" type="button">复制虚拟扬声器命令</button>
+                      <button id="btn-lh-vspeaker-guide" class="p-btn pl-mini-btn" type="button" data-i18n="audioSpeakerInstall">复制虚拟扬声器命令</button>
                     </div>
                   </div>
                   <div class="pl-srow">
@@ -782,7 +802,7 @@ pub(super) fn render_shell_html(
                     </div>
                     <div class="pl-srow-widget">
                       <span id="lh-uinput-badge" class="pl-badge">检测中</span>
-                      <button id="btn-lh-uinput-guide" class="p-btn pl-mini-btn" type="button" style="display:none;">复制授权命令</button>
+                      <button id="btn-lh-uinput-guide" class="p-btn pl-mini-btn" type="button" style="display:none;" data-i18n="inputPermission">复制授权命令</button>
                     </div>
                   </div>
                 </div>
@@ -813,29 +833,29 @@ pub(super) fn render_shell_html(
                     </div>
                     <div class="pl-srow-widget">
                       <div class="v6-inline-pwd-wrap">
-                        <input id="lh-temp-password" class="pl-input" type="password" placeholder="4-32 位临时密码" maxlength="32" style="max-width:150px;font-family:Consolas,monospace;font-weight:600;letter-spacing:1px;text-align:center;padding-right:34px;" />
+                        <input id="lh-temp-password" class="pl-input" type="password" data-i18n-placeholder="placeholder_temporaryPassword" placeholder="4-32 位临时密码" maxlength="32" style="max-width:150px;font-family:Consolas,monospace;font-weight:600;letter-spacing:1px;text-align:center;padding-right:34px;" />
                         <button id="btn-lh-temp-pw-eye" class="v6-inline-eye-btn" type="button" title="显示或隐藏临时密码" aria-label="显示或隐藏临时密码">{icon_eye}</button>
                       </div>
-                      <button id="btn-lh-temp-pw-save" class="p-btn p-primary pl-mini-btn" type="button">保存</button>
+                      <button id="btn-lh-temp-pw-save" class="p-btn p-primary pl-mini-btn" type="button" data-i18n="saveSimple">保存</button>
                       <button id="btn-lh-temp-pw-copy" class="p-btn p-tint pl-mini-btn" type="button" data-i18n="copy">复制</button>
                       <button id="btn-lh-temp-pw-rotate" class="p-btn pl-mini-btn" type="button" data-i18n="rotateTempPassword">刷新</button>
                     </div>
                   </div>
                   <div class="pl-srow">
                     <div class="pl-srow-label">
-                      <span>切换策略</span>
-                      <small>控制临时密码自动轮换时机（默认用一次后切换）</small>
+                      <span data-i18n="rotationChoice">切换策略</span>
+                      <small data-i18n="rotationHelp">控制临时密码自动轮换时机（默认用一次后切换）</small>
                     </div>
                     <div class="pl-srow-widget">
                       <select id="lh-temp-pw-rotation" class="pl-input" style="max-width:140px;">
-                        <option value="afterUse">用一次切换</option>
-                        <option value="every5Min">5 分钟切换</option>
-                        <option value="every10Min">10 分钟切换</option>
-                        <option value="customMinutes">指定时间切换</option>
-                        <option value="never">不切换</option>
+                        <option value="afterUse" data-i18n="rotateOnce">用一次切换</option>
+                        <option value="every5Min" data-i18n="rotate5">5 分钟切换</option>
+                        <option value="every10Min" data-i18n="rotate10">10 分钟切换</option>
+                        <option value="customMinutes" data-i18n="rotateSpecified">指定时间切换</option>
+                        <option value="never" data-i18n="rotateNever">不切换</option>
                       </select>
                       <input id="lh-temp-pw-rotation-mins" class="pl-input" type="number" min="1" max="1440" value="30" style="max-width:74px;display:none;text-align:right;" />
-                      <button id="btn-lh-temp-pw-rotation-save" class="p-btn p-primary pl-mini-btn" type="button" style="display:none;">保存</button>
+                      <button id="btn-lh-temp-pw-rotation-save" class="p-btn p-primary pl-mini-btn" type="button" style="display:none;" data-i18n="saveSimple">保存</button>
                     </div>
                   </div>
                 </div>
@@ -849,7 +869,7 @@ pub(super) fn render_shell_html(
               </div>
               <div class="sec-card">
                 <div class="surface pad">
-                  <input id="lh-invite-url" class="pl-input" type="text" readonly placeholder="设置访问密码后自动生成邀请链接" />
+                  <input id="lh-invite-url" class="pl-input" type="text" readonly data-i18n-placeholder="placeholder_generatedInvitation" placeholder="设置访问密码后自动生成邀请链接" />
                   <div class="pl-actions" style="margin-top:12px;">
                     <button id="btn-lh-invite-enable" class="p-btn p-primary pl-mini-btn" type="button" data-i18n="enableInvite">生成/刷新邀请</button>
                     <button id="btn-lh-invite-rotate" class="p-btn pl-mini-btn" type="button" data-i18n="rotateInvite">轮换</button>
@@ -867,7 +887,7 @@ pub(super) fn render_shell_html(
               <div class="sec-card">
                 <div class="surface pad">
                   <div class="pl-row-gap">
-                    <input id="lh-access-pw-input" class="pl-input" type="password" placeholder="输入访问密码" />
+                    <input id="lh-access-pw-input" class="pl-input" type="password" data-i18n-placeholder="placeholder_accessPassword" placeholder="输入访问密码" />
                     <button id="btn-lh-pw-set" class="p-btn p-primary pl-mini-btn" type="button" data-i18n="setPassword">保存密码</button>
                     <button id="btn-lh-pw-clear" class="p-btn pl-mini-btn" type="button" data-i18n="clearPassword">清除</button>
                   </div>
@@ -896,10 +916,10 @@ pub(super) fn render_shell_html(
               <div class="sec-card">
                 <div class="surface pad">
                   <div class="pl-form-grid">
-                    <input id="ssh-name" class="pl-input" placeholder="名称 (如 Workstation)" />
-                    <input id="ssh-host" class="pl-input" placeholder="主机 IP / 域名" />
-                    <input id="ssh-user" class="pl-input" placeholder="用户名" />
-                    <input id="ssh-port" class="pl-input" type="number" value="22" placeholder="端口" />
+                    <input id="ssh-name" class="pl-input" data-i18n-placeholder="placeholder_sshName" placeholder="名称 (如 Workstation)" />
+                    <input id="ssh-host" class="pl-input" data-i18n-placeholder="placeholder_address" placeholder="主机 IP / 域名" />
+                    <input id="ssh-user" class="pl-input" data-i18n-placeholder="placeholder_username" placeholder="用户名" />
+                    <input id="ssh-port" class="pl-input" type="number" value="22" data-i18n-placeholder="placeholder_port" placeholder="端口" />
                   </div>
                   <div class="pl-actions" style="margin-top:12px;justify-content:flex-end;">
                     <button id="btn-ssh-save" class="p-btn p-primary" type="button" data-i18n="saveProfile">保存 SSH 配置</button>
@@ -918,7 +938,7 @@ pub(super) fn render_shell_html(
                 <div class="surface pad">
                   <div class="pl-row-gap">
                     <select id="ssh-active-profile" class="pl-input" style="max-width:260px;"></select>
-                    <input id="ssh-cmd-input" class="pl-input" value="uname -a" placeholder="输入远程命令..." />
+                    <input id="ssh-cmd-input" class="pl-input" value="uname -a" data-i18n-placeholder="placeholder_command" placeholder="输入远程命令..." />
                     <button id="btn-ssh-run" class="p-btn p-primary" type="button" data-i18n="runCmd">执行</button>
                   </div>
                   <pre id="ssh-output" class="pl-pre"></pre>
@@ -962,14 +982,14 @@ pub(super) fn render_shell_html(
     <div class="pl-modal-card">
       <h2 data-i18n="addHostTitle">添加远程主机</h2>
       <div class="pl-form-stack">
-        <input id="host-name" class="pl-input" placeholder="主机名称 (如 My-Desktop)" />
-        <input id="host-address" class="pl-input" placeholder="9 位远控码、邀请链接或局域网 IP (如 192.168.1.50)" />
-        <input id="host-port" class="pl-input" type="number" value="48989" placeholder="HTTP 端口 (默认 48989)" />
-        <input id="host-mac" class="pl-input" placeholder="MAC 地址 (可选，用于 WoL)" />
+        <input id="host-name" class="pl-input" data-i18n-placeholder="placeholder_hostName" placeholder="主机名称 (如 My-Desktop)" />
+        <input id="host-address" class="pl-input" data-i18n-placeholder="placeholder_addTarget" placeholder="9 位远控码、邀请链接或局域网 IP (如 192.168.1.50)" />
+        <input id="host-port" class="pl-input" type="number" value="48989" data-i18n-placeholder="placeholder_httpPort" placeholder="HTTP 端口 (默认 48989)" />
+        <input id="host-mac" class="pl-input" data-i18n-placeholder="placeholder_macAddress" placeholder="MAC 地址 (可选，用于 WoL)" />
       </div>
       <div id="add-host-status" class="pl-status-pill" style="display:none;margin-top:12px;">
         <span class="pl-spinner" aria-hidden="true"></span>
-        <span id="add-host-status-text">正在保存主机…</span>
+        <span id="add-host-status-text" data-i18n="hostSaving">正在保存主机…</span>
       </div>
       <div class="pl-actions" style="margin-top:18px;justify-content:flex-end;">
         <button id="btn-cancel-add-host" class="p-btn" type="button" data-i18n="cancel">取消</button>
@@ -983,12 +1003,12 @@ pub(super) fn render_shell_html(
     <div class="pl-modal-card">
       <h2 data-i18n="pasteInviteTitle">解析并保存邀请链接 (P2P)</h2>
       <div class="pl-form-stack">
-        <input id="invite-name" class="pl-input" placeholder="设备备注名 (可选)" />
-        <textarea id="invite-url" class="pl-input" rows="3" placeholder="9 位远控码、邀请链接或局域网 IP"></textarea>
+        <input id="invite-name" class="pl-input" data-i18n-placeholder="placeholder_nickname" placeholder="设备备注名 (可选)" />
+        <textarea id="invite-url" class="pl-input" rows="3" data-i18n-placeholder="placeholder_inviteTarget" placeholder="9 位远控码、邀请链接或局域网 IP"></textarea>
       </div>
       <div id="invite-status" class="pl-status-pill" style="display:none;margin-top:12px;">
         <span class="pl-spinner" aria-hidden="true"></span>
-        <span id="invite-status-text">正在解析邀请链接…</span>
+        <span id="invite-status-text" data-i18n="parsingInvitation">正在解析邀请链接…</span>
       </div>
       <div class="pl-actions" style="margin-top:18px;justify-content:flex-end;">
         <button id="btn-cancel-invite" class="p-btn" type="button" data-i18n="cancel">取消</button>
@@ -1005,12 +1025,12 @@ pub(super) fn render_shell_html(
         <span class="pl-spinner" aria-hidden="true"></span>
         <strong id="auth-waiting-title" data-i18n="authWaitingTitle">正在等待主机确认…</strong>
       </div>
-      <p id="auth-modal-hint" class="pl-muted" style="margin:6px 0 12px;">正在等待主机确认，也可以直接输入连接密码完成授权（连续错误 3 次将中止连接）。</p>
+      <p id="auth-modal-hint" class="pl-muted" style="margin:6px 0 12px;" data-i18n="approvalWait">正在等待主机确认，也可以直接输入连接密码完成授权（连续错误 3 次将中止连接）。</p>
       <div class="pl-form-stack">
-        <input id="auth-password-input" class="pl-input" type="password" placeholder="输入连接密码" />
+        <input id="auth-password-input" class="pl-input" type="password" data-i18n-placeholder="placeholder_connectionPassword" placeholder="输入连接密码" />
         <label style="display:inline-flex;align-items:center;gap:8px;margin-top:8px;font-size:12.5px;color:var(--muted);cursor:pointer;user-select:none;">
           <input id="auth-remember-password" type="checkbox" />
-          <span>记住密码（本地保存，下次连接自动验证）</span>
+          <span data-i18n="rememberPasswordLocal">记住密码（本地保存，下次连接自动验证）</span>
         </label>
       </div>
       <div class="pl-actions" style="margin-top:18px;justify-content:flex-end;">
@@ -1024,12 +1044,12 @@ pub(super) fn render_shell_html(
   <div id="modal-history" class="pl-modal" style="display:none;">
     <div class="pl-modal-card" style="max-width:540px;width:92vw;">
       <div class="pl-row-between" style="margin-bottom:10px;">
-        <h2 style="margin:0;">连接历史 · 9 位远控码记录</h2>
-        <button id="btn-clear-history-modal" class="p-btn pl-mini-btn" type="button">清空历史</button>
+        <h2 style="margin:0;" data-i18n="historyTitle">连接历史 · 9 位远控码记录</h2>
+        <button id="btn-clear-history-modal" class="p-btn pl-mini-btn" type="button" data-i18n="clearCodes">清空历史</button>
       </div>
       <div id="history-modal-list" style="display:flex;flex-direction:column;gap:8px;max-height:56vh;overflow-y:auto;"></div>
       <div class="pl-actions" style="margin-top:16px;justify-content:flex-end;">
-        <button id="btn-close-history-modal" class="p-btn" type="button">关闭</button>
+        <button id="btn-close-history-modal" class="p-btn" type="button" data-i18n="closeModal">关闭</button>
       </div>
     </div>
   </div>
@@ -1040,7 +1060,7 @@ pub(super) fn render_shell_html(
       <div class="pl-row-between" style="margin-bottom:8px;">
         <div>
           <div id="ob-step-counter" class="pl-muted" style="font-size:12px;">第 1 步 / 共 3 步</div>
-          <h2 id="ob-step-title" style="margin:2px 0 0;">PiuLink Host · 首次使用引导</h2>
+          <h2 id="ob-step-title" style="margin:2px 0 0;" data-i18n="guideHeading">PiuLink Host · 首次使用引导</h2>
         </div>
         <button id="btn-ob-close" class="p-btn pl-mini-btn" type="button" aria-label="关闭">×</button>
       </div>
@@ -1049,11 +1069,11 @@ pub(super) fn render_shell_html(
       <div id="ob-body" style="overflow-y:auto;flex:1;padding-right:4px;"></div>
       <div class="pl-row-between" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line);">
         <div>
-          <button id="btn-ob-skip" class="p-btn" type="button">跳过引导</button>
+          <button id="btn-ob-skip" class="p-btn" type="button" data-i18n="skipGuide">跳过引导</button>
         </div>
         <div class="pl-actions">
-          <button id="btn-ob-prev" class="p-btn" type="button" style="display:none;">← 上一步</button>
-          <button id="btn-ob-next" class="p-btn p-primary" type="button">下一步 →</button>
+          <button id="btn-ob-prev" class="p-btn" type="button" style="display:none;" data-i18n="guidePrevious">← 上一步</button>
+          <button id="btn-ob-next" class="p-btn p-primary" type="button" data-i18n="guideNext">下一步 →</button>
         </div>
       </div>
     </div>

@@ -377,6 +377,7 @@ impl FileSession {
 pub(crate) fn send_dropped_files_on(
     host: &PairedHost,
     companion_port: u16,
+    file_route: Option<FileRoute>,
     paths: &[PathBuf],
     drop_nx: f32,
     drop_ny: f32,
@@ -475,9 +476,17 @@ pub(crate) fn send_dropped_files_on(
         let header_v2 =
             encode_payload_header_v2(&device_id, &peer.token, name, size, kind, &ext)
                 .map_err(|error| format_batch_error(&confirmed, total, name, error))?;
+        let transfer_port = match file_route {
+            Some(route) if peer.port == STANDARD_PORT && route.port >= 1024
+                && !matches!(route.port, STANDARD_PORT | DESKTOP_PORT) => route.port,
+            Some(_) => return Err("主机的文件传输端口与当前邀请通道不兼容。".into()),
+            None if host.host().parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) =>
+                return Err("当前邀请通道未提供文件传输端口。".into()),
+            None => peer.port,
+        };
         let tls = host
             .connect_tls(
-                peer.port,
+                transfer_port,
                 Instant::now() + HANDSHAKE_TIMEOUT,
                 Some(cancelled),
             )
@@ -591,6 +600,15 @@ pub(crate) fn send_dropped_files_on(
     Ok(acks)
 }
 
+fn remote_access_error(body: &[u8], fallback: &str) -> String {
+    match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(value) if value.get("error").and_then(|v| v.as_str()) == Some("permanent_trust_required") => {
+            "请先在被控电脑上将此设备设为永久信任，再浏览或下载文件。".to_owned()
+        }
+        _ => fallback.to_owned(),
+    }
+}
+
 pub(crate) fn list_remote_roots_on(
     host: &PairedHost,
     companion_port: u16,
@@ -614,7 +632,7 @@ pub(crate) fn list_remote_roots_on(
                 .map_err(|_| "远端主机返回的目录列表格式无效。".to_owned())?;
             Ok(reply.roots)
         }
-        403 => Err("主机拒绝访问远程文件，请确认此电脑的串流配对仍有效。".into()),
+        403 => Err(remote_access_error(&response.body, "主机拒绝访问远程文件，请确认此电脑的串流配对仍有效。")),
         404 => Err("远端主机版本暂不支持远程浏览与下载，请更新对方 PiuLink。".into()),
         status => Err(format!("获取远程目录列表失败（HTTP {status}）。")),
     }
@@ -644,7 +662,7 @@ pub(crate) fn list_remote_dir_on(
         200..=299 => serde_json::from_slice(&response.body)
             .map_err(|_| "远端主机返回的文件夹内容格式无效。".to_owned()),
         400 => Err("所选远程路径无效或不是文件夹。".into()),
-        403 => Err("无权访问该远程目录。".into()),
+        403 => Err(remote_access_error(&response.body, "无权访问该远程目录。")),
         404 => Err("远程目录不存在或主机版本暂不支持远程浏览。".into()),
         status => Err(format!("读取远程目录失败（HTTP {status}）。")),
     }
@@ -711,7 +729,21 @@ pub(crate) fn download_remote_file_on(
     if status != 200 {
         return Err(match status {
             400 => "远程路径不是可下载文件或超出大小限制。".into(),
-            403 => "无权下载该远程文件。".into(),
+            403 => {
+                let mut denial = Vec::new();
+                // A fixed-size error body is sufficient. Never buffer a remote file as an error.
+                if let Some(len) = response.headers.iter()
+                    .find(|h| h.name.eq_ignore_ascii_case("content-length"))
+                    .and_then(|h| std::str::from_utf8(h.value).ok()?.trim().parse::<usize>().ok())
+                    .filter(|&len| len <= 4096)
+                {
+                    denial.resize(len, 0);
+                    if reader.read_exact(&mut denial).is_err() {
+                        denial.clear();
+                    }
+                }
+                remote_access_error(&denial, "无权下载该远程文件。")
+            },
             404 => "远程文件不存在或主机版本暂不支持下载。".into(),
             _ => format!("下载远程文件失败（HTTP {status}）。"),
         });
@@ -1117,6 +1149,15 @@ fn format_batch_error(confirmed: &[String], total: usize, current: &str, err: St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permanent_trust_hint_requires_the_server_error_code() {
+        let denied = br#"{"error":"permanent_trust_required"}"#;
+        assert!(remote_access_error(denied, "fallback").contains("永久信任"));
+        for other in [br#"{"error":"paired_tls_required"}"#.as_slice(), br#"{"message":"permanent_trust_required"}"#, b"invalid"] {
+            assert_eq!(remote_access_error(other, "fallback"), "fallback");
+        }
+    }
 
     #[test]
     fn sanitize_download_filename_handles_reserved_trailing_and_utf16_cap() {

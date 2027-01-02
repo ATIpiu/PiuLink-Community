@@ -154,9 +154,12 @@ const bridge={
   }
 };
 const usb=source('service/UsbCompanionMicrophone',{
-  '@ohos.net.socket':{default:bridge},'@kit.CoreFileKit':{fileIo:{readTextSync:name=>fs.readFileSync(name,'utf8')}},
+  '@ohos.net.socket':{default:bridge},'@kit.CoreFileKit':{fileIo:{
+    accessSync:name=>fs.existsSync(name),readTextSync:name=>fs.readFileSync(name,'utf8')
+  }},
   '../utils/CryptoUtil':{CryptoUtil},'../utils/StringUtil':{StringUtil},'../utils/HttpClient':{HttpClient:{postWithClientCert}},
-  './DeviceAccess':{Inbox:access.Inbox,async connectTcp(host,port){
+  './DeviceAccess':{Inbox:access.Inbox,extractRemoteCertificateDer:access.extractRemoteCertificateDer,
+    verifyDerCertificateValidity:access.verifyDerCertificateValidity,async connectTcp(host,port){
     const tcp=net.connect(port,host); await once(tcp,'connect');return tcp;
   }},'./microphone/MicrophoneCapturer':microphone
 });

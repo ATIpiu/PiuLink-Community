@@ -187,6 +187,12 @@ final class GameReconnectController {
     }
 
     void replacePreparedStream(int attempt, int width, int height, int fps, String requestId, boolean superScreen) {
+        if (game.leavingStream || game.streamPageStopped || game.isFinishing() || game.isDestroyed()) {
+            com.limelight.piulink.MonitorSelection.release(game,
+                    game.getIntent().getStringExtra(Game.EXTRA_PC_UUID),
+                    game.getIntent().getStringExtra(Game.EXTRA_HOST), requestId);
+            return;
+        }
         if (attempt > 0 && !superScreen) {
             PreferenceConfiguration currentPrefs = PreferenceConfiguration.readPreferences(
                     game, game.getIntent().getStringExtra(Game.EXTRA_PC_UUID));

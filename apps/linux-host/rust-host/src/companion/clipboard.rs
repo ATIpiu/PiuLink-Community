@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
+pub(super) const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
 const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_millis(1500);
 
 static CLIPBOARD_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -275,18 +275,7 @@ pub(super) fn write_text(text: &str) -> Result<u64, &'static str> {
 }
 
 fn write_text_via_gtk3(text: &str) -> bool {
-    const SCRIPT: &str = r#"import sys, gi
-gi.require_version('Gtk', '3.0')
-from gi.repository import Gtk, Gdk
-data = sys.stdin.buffer.read().decode('utf-8', 'replace')
-cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-cb.set_text(data, -1)
-cb.store()
-while Gtk.events_pending():
-    Gtk.main_iteration()
-"#;
-    let cmd = gtk3_python_command(SCRIPT);
-    run_command_write_with_timeout(cmd, text.as_bytes(), CLIPBOARD_CMD_TIMEOUT)
+    gtk_exchange("write", text).is_some()
 }
 
 fn percent_decode_uri_path(raw: &str) -> String {
@@ -364,51 +353,122 @@ pub(super) fn read_files() -> Vec<PathBuf> {
     read_files_via_gtk3()
 }
 
-fn gtk3_python_command(script: &str) -> Command {
-    let mut cmd = Command::new("python3");
-    cmd.args(["-c", script])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    if std::env::var_os("DISPLAY").is_some() {
-        cmd.env("GDK_BACKEND", "x11");
-    }
-    cmd
+// Keep GTK alive between polls. On X11 and Wayland the process which owns
+// the selection must continue serving requests after set_text returns.
+#[cfg(unix)]
+struct GtkClipboard {
+    socket: std::os::unix::net::UnixStream,
+    child: std::process::Child,
 }
 
-fn read_text_via_gtk3() -> Option<String> {
-    const SCRIPT: &str = r#"import sys, gi
+#[cfg(unix)]
+impl Drop for GtkClipboard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+impl GtkClipboard {
+    fn spawn() -> Option<Self> {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        const SCRIPT: &str = r#"import sys, gi, json, struct
 gi.require_version('Gtk', '3.0')
-from gi.repository import Gtk, Gdk
+gi.require_version('Gdk', '3.0')
+from gi.repository import Gtk, Gdk, GLib
 cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-t = cb.wait_for_text()
-if t is not None:
-    sys.stdout.buffer.write(t.encode('utf-8'))
+def dispatch(_, condition):
+    line = sys.stdin.buffer.readline()
+    if not line:
+        Gtk.main_quit()
+        return False
+    try:
+        op, text = json.loads(line)
+        data = b''
+        if op == 'write':
+            cb.set_text(text, -1)
+            if cb.wait_for_text() != text:
+                raise ValueError('selection not retained')
+        elif op == 'text':
+            data = (cb.wait_for_text() or '').encode('utf-8')
+        elif op == 'files':
+            for mime in ('text/uri-list', 'x-special/gnome-copied-files'):
+                s = cb.wait_for_contents(Gdk.Atom.intern(mime, False))
+                if s is not None and s.get_data():
+                    data = bytes(s.get_data())
+                    break
+        else:
+            raise ValueError('unknown operation')
+        data = data[:262144]
+        sys.stdout.buffer.write(struct.pack('>I', len(data)) + data)
+        sys.stdout.buffer.flush()
+        return True
+    except Exception:
+        Gtk.main_quit()
+        return False
+GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP, dispatch)
+Gtk.main()
 "#;
-    let stdout = run_command_output_with_timeout(gtk3_python_command(SCRIPT), CLIPBOARD_CMD_TIMEOUT)?;
-    Some(truncate_utf8_bytes(&stdout, MAX_CLIPBOARD_BYTES))
+        let (socket, peer) = UnixStream::pair().ok()?;
+        socket.set_read_timeout(Some(CLIPBOARD_CMD_TIMEOUT)).ok()?;
+        socket.set_write_timeout(Some(CLIPBOARD_CMD_TIMEOUT)).ok()?;
+        let mut cmd = Command::new("python3");
+        apply_detected_session_env(&mut cmd);
+        // Native Wayland normally denies clipboard access without a focused
+        // surface. Use the compositor's XWayland bridge when available.
+        if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
+            cmd.env("GDK_BACKEND", "x11,wayland");
+        }
+        let child = cmd.args(["-I", "-u", "-c", SCRIPT])
+            .stdin(OwnedFd::from(peer.try_clone().ok()?))
+            .stdout(OwnedFd::from(peer))
+            .stderr(Stdio::null())
+            .spawn().ok()?;
+        Some(Self { socket, child })
+    }
+
+    fn request(&mut self, op: &str, value: &str) -> Option<Vec<u8>> {
+        let mut request = serde_json::to_vec(&(op, value)).ok()?;
+        request.push(b'\n');
+        self.socket.write_all(&request).ok()?;
+        let mut length = [0; 4];
+        self.socket.read_exact(&mut length).ok()?;
+        let length = u32::from_be_bytes(length) as usize;
+        if length > MAX_CLIPBOARD_BYTES { return None; }
+        let mut data = vec![0; length];
+        self.socket.read_exact(&mut data).ok()?;
+        Some(data)
+    }
+}
+
+#[cfg(unix)]
+fn gtk_exchange(op: &str, value: &str) -> Option<Vec<u8>> {
+    static GTK: Mutex<(Option<GtkClipboard>, Option<Instant>)> = Mutex::new((None, None));
+    let mut state = GTK.lock().ok()?;
+    if state.1.is_some_and(|failed| failed.elapsed() < Duration::from_secs(5)) {
+        return None;
+    }
+    if state.0.is_none() { state.0 = GtkClipboard::spawn(); }
+    let reply = state.0.as_mut().and_then(|helper| helper.request(op, value));
+    if reply.is_none() {
+        *state = (None, Some(Instant::now()));
+    }
+    reply
+}
+
+#[cfg(not(unix))]
+fn gtk_exchange(_: &str, _: &str) -> Option<Vec<u8>> { None }
+
+fn read_text_via_gtk3() -> Option<String> {
+    let bytes = gtk_exchange("text", "")?;
+    Some(truncate_utf8_bytes(&bytes, MAX_CLIPBOARD_BYTES))
 }
 
 fn read_files_via_gtk3() -> Vec<PathBuf> {
-    const SCRIPT: &str = r#"import sys, gi
-gi.require_version('Gtk', '3.0')
-from gi.repository import Gtk, Gdk
-cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-for mime in ('text/uri-list', 'x-special/gnome-copied-files'):
-    sel = cb.wait_for_contents(Gdk.Atom.intern(mime, False))
-    if sel is not None:
-        data = sel.get_data()
-        if data:
-            sys.stdout.buffer.write(data)
-            sys.exit(0)
-"#;
-    let Some(stdout) = run_command_output_with_timeout(gtk3_python_command(SCRIPT), CLIPBOARD_CMD_TIMEOUT) else {
-        return Vec::new();
-    };
-    if !stdout.is_empty() {
-        let text = String::from_utf8_lossy(&stdout);
-        return parse_uri_list(&text);
-    }
-    Vec::new()
+    let bytes = gtk_exchange("files", "").unwrap_or_default();
+    parse_uri_list(&String::from_utf8_lossy(&bytes))
 }
 
 pub(super) fn bump_sequence_if_files_changed(file_paths: &[String]) -> u64 {

@@ -10,6 +10,25 @@ import org.junit.Test;
 import static org.junit.Assert.assertEquals;
 
 public class AbsoluteTouchDeviceTest {
+    @Test public void movementThresholdUsesPhysicalPixelsAtFourTimesZoom() {
+        Instrumentation inst = InstrumentationRegistry.getInstrumentation();
+        inst.runOnMainSync(() -> {
+            View view = new View(inst.getTargetContext());
+            AbsoluteTouchContext touch = new AbsoluteTouchContext(null, 0, view, () -> {}, (x,y) -> {}, null);
+            try {
+                java.lang.reflect.Method distance = AbsoluteTouchContext.class.getDeclaredMethod(
+                        "distanceExceeds", int.class, int.class, double.class);
+                distance.setAccessible(true);
+                for (int scale : new int[]{1, 2, 4}) {
+                    view.setScaleX(scale);
+                    view.setScaleY(scale);
+                    assertEquals(false, distance.invoke(touch, 20 / scale, 0, 20d));
+                    assertEquals(true, distance.invoke(touch, 0, 24 / scale, 20d));
+                }
+            } catch (ReflectiveOperationException ex) { throw new AssertionError(ex); }
+        });
+    }
+
     @Test public void quickDoubleTapProducesTwoDistinctClicks() {
         Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
         StringBuilder buttons = new StringBuilder();

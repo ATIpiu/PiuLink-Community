@@ -9,7 +9,7 @@
   } else {
     try { rawHash = sessionStorage.getItem(SESSION_HASH_KEY) || ""; } catch {}
   }
-  const match = /^#([0-9a-f]{64})\.([0-9a-f]{64})(\.present)?$/.exec(rawHash);
+  let match = /^#([0-9a-f]{64})\.([0-9a-f]{64})(\.present)?$/.exec(rawHash);
   const presentation = Boolean(match?.[3]);
   const status = message => { el("status").textContent = message; };
   const bytes = hex => Uint8Array.from(hex.match(/../g), x => parseInt(x, 16));
@@ -18,8 +18,14 @@
   let pc, channel, stopped = false, frame, pendingImage = null, decoding = false;
   let cancelOffer, pendingRelease, sessionGen = 0, connectTimer = null;
   let grant = "", requestPending = false, voiceSender, microphone, callGeneration = 0;
-  let lastChat = -Infinity, invalidFrames = 0;
+  let lastChat = -Infinity, invalidFrames = 0, disconnectArmedUntil = 0, disconnectArmTimer = null;
   const screen = el("screen");
+  function resetDisconnectPrompt() {
+    disconnectArmedUntil = 0;
+    if (disconnectArmTimer !== null) { clearTimeout(disconnectArmTimer); disconnectArmTimer = null; }
+    const btn = el("disconnect");
+    if (btn) btn.textContent = "断开";
+  }
   function selectControl(token, pending = false) {
     if (grant !== token) pendingRelease = undefined;
     grant = token; requestPending = pending;
@@ -56,11 +62,20 @@
     pendingRelease = undefined;
     return true;
   }
+  function playHostAudio() {
+    const audio = el("callAudio");
+    if (!audio.srcObject || stopped) return;
+    audio.play().catch(() => {
+      if (stopped || !audio.srcObject) return;
+      audio.hidden = false;
+      audio.controls = true;
+      el("voiceStatus").textContent = "请点击音频播放键收听主机声音。";
+    });
+  }
   function leaveCall() {
     callGeneration++;
     microphone?.stop(); microphone = null;
     voiceSender?.replaceTrack(null).catch(() => {});
-    el("callAudio").pause();
     el("voice").textContent = "加入通话";
   }
   function addChat(author, text) {
@@ -70,11 +85,14 @@
     if (list.children.length > 100) list.firstElementChild.remove();
     list.scrollTop = list.scrollHeight;
   }
-  function end(message) {
+  function end(message, terminal = true) {
     if (stopped) return;
+    if (terminal) clearRoomHash();
     sendInput({type:"release"});
     stopped = true;
     sessionGen++;
+    resetDisconnectPrompt();
+    if (document.fullscreenElement) { try { document.exitFullscreen?.()?.catch?.(() => {}); } catch {} }
     if (connectTimer !== null) { clearTimeout(connectTimer); connectTimer = null; }
     cancelOffer?.();
     cancelOffer = undefined;
@@ -82,7 +100,9 @@
     if (presentation) {
       leaveCall();
       selectControl("");
+      el("callAudio").pause();
       el("callAudio").srcObject = null;
+      el("callAudio").hidden = true;
       el("voiceStatus").textContent = "";
     }
     const oldChannel = channel; channel = null;
@@ -109,16 +129,28 @@
     frame = null; pendingImage = null;
     screen.width = 1; el("session").hidden = true; el("lobby").hidden = false;
     el("cancelConnect").hidden = true;
-    el("connect").disabled = false;
+    el("connect").disabled = !match;
     el("code").textContent = ""; status(message);
   }
   function clearRoomHash() {
+    rawHash = "";
+    match = null;
+    el("connect").disabled = true;
     try { sessionStorage.removeItem(SESSION_HASH_KEY); } catch {}
   }
   async function receive(event) {
     if (stopped) return;
     if (typeof event.data === "string") {
       const head = JSON.parse(event.data);
+      if (head.kind === "error") {
+        const msg = head.value === "message_too_large"
+          ? "输入或消息内容过长，已被主机忽略。"
+          : "主机忽略了一条无效的控制消息。";
+        const notice = el("voiceStatus");
+        if (notice) notice.textContent = msg;
+        status(msg);
+        return;
+      }
       if (presentation && head.kind === "chat" && typeof head.value === "string") {
         invalidFrames = 0;
         addChat("主机", head.value); return;
@@ -158,6 +190,7 @@
     try {
       const res = await fetch("./web/v1/ice", {cache:"no-store", redirect:"error", referrerPolicy:"no-referrer",
         headers:{"Authorization":"Bearer "+room}, signal:AbortSignal.timeout(3000)});
+      if (res.status === 404) return null;
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data?.iceServers) && data.iceServers.length > 0) return data.iceServers;
@@ -166,6 +199,7 @@
     return fallback;
   }
   async function connect() {
+    if (!match || el("connect").disabled) return;
     if (connectTimer !== null) { clearTimeout(connectTimer); connectTimer = null; }
     stopped = false;
     invalidFrames = 0;
@@ -192,14 +226,19 @@
     }
     const iceServers = await loadIceServers(room);
     if (isStale()) return;
+    if (!iceServers) {
+      end("邀请已关闭或过期，请向 Host 索取新链接。");
+      return;
+    }
     const currentPc = new RTCPeerConnection({iceServers});
     pc = currentPc;
     if (presentation) {
       voiceSender = currentPc.addTransceiver("audio", {direction:"sendrecv"}).sender;
       currentPc.ontrack = event => {
         if (isStale()) return;
-        if (event.track.kind === "audio") el("callAudio").srcObject = new MediaStream([event.track]);
-        if (microphone) el("callAudio").play().catch(() => {});
+        if (event.track.kind !== "audio") return;
+        el("callAudio").srcObject = new MediaStream([event.track]);
+        playHostAudio();
       };
     }
     const currentChannel = currentPc.createDataChannel("desktop",{ordered:true});
@@ -293,6 +332,7 @@
     const active = document.activeElement;
     if (active && active !== screen && ["INPUT","TEXTAREA","BUTTON","SELECT"].includes(active.tagName)) return;
     if((presentation&&!grant)||e.isComposing||e.key==="Process"||e.keyCode===229)return;
+    if(e.code==="F11"&&!e.ctrlKey&&!e.altKey&&!e.shiftKey&&!e.metaKey)return;
     e.preventDefault();sendInput({type,code:e.code});
   });
   screen.onblur=()=>sendInput({type:"release"});window.addEventListener("blur",()=>sendInput({type:"release"}));
@@ -312,16 +352,16 @@
   };
   el("voice").onclick=async()=>{
     if (microphone) { leaveCall(); return; }
-    const generation = ++callGeneration, button=el("voice"), audio=el("callAudio");
+    const generation = ++callGeneration, button=el("voice");
     button.disabled=true;
     try {
+      playHostAudio();
       const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}});
       const track=stream.getAudioTracks()[0];
       if (stopped || generation !== callGeneration) { track.stop(); return; }
       microphone=track;
       await voiceSender.replaceTrack(track);
       if (stopped || generation !== callGeneration) return;
-      if (audio.srcObject) audio.play().catch(()=>{el("voiceStatus").textContent="浏览器阻止了通话音频播放。";});
       button.textContent="退出通话";
       el("voiceStatus").textContent="";
     } catch {
@@ -329,16 +369,45 @@
       if (!stopped) el("voiceStatus").textContent="无法使用麦克风，请检查浏览器权限。";
     } finally { button.disabled=false; }
   };
+  const fullscreenBtn = el("fullscreen");
+  if (fullscreenBtn) {
+    const syncFullscreenLabel = () => {
+      fullscreenBtn.textContent = document.fullscreenElement ? "退出全屏" : "全屏";
+    };
+    document.addEventListener?.("fullscreenchange", syncFullscreenLabel);
+    fullscreenBtn.onclick = () => {
+      if (document.fullscreenElement) {
+        try { document.exitFullscreen?.()?.catch?.(() => {}); } catch {}
+      } else {
+        const target = el("session")?.requestFullscreen ? el("session") : screen;
+        try { target?.requestFullscreen?.()?.catch?.(() => {}); } catch {}
+      }
+    };
+  }
   el("cancelConnect").onclick=()=>{
     end("已取消连接。要再次连接，请向主机索取新链接。");
   };
   el("disconnect").onclick=()=>{
-    if (window.confirm("确认断开当前远程桌面连接吗？")) {
+    const now = Date.now();
+    if (disconnectArmedUntil > now || typeof window.confirm !== "function") {
+      resetDisconnectPrompt();
       clearRoomHash();
       end("你已断开连接。");
+      return;
     }
+    if (window.confirm("确认断开当前远程桌面连接吗？")) {
+      resetDisconnectPrompt();
+      clearRoomHash();
+      end("你已断开连接。");
+      return;
+    }
+    disconnectArmedUntil = now + 4000;
+    const btn = el("disconnect");
+    if (btn) btn.textContent = "再次点击断开";
+    if (disconnectArmTimer !== null) clearTimeout(disconnectArmTimer);
+    disconnectArmTimer = setTimeout(resetDisconnectPrompt, 4000);
   };window.addEventListener("pagehide",()=>end("已断开。"));
   if (!match || !window.isSecureContext || !window.RTCPeerConnection || !window.crypto?.subtle) {
     el("connect").disabled=true;status(match?"请使用支持 WebRTC 的现代 HTTPS 浏览器。":"请打开 Host 生成的完整网页访问链接。");
-  } else el("connect").onclick=()=>connect().catch(e=>end(e?.message || "连接失败，请重试。"));
+  } else el("connect").onclick=()=>connect().catch(e=>end(e?.message || "连接失败，请重试。", !match || Boolean(cancelOffer || pc?.remoteDescription)));
 })();

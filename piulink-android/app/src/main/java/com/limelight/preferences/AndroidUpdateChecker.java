@@ -7,6 +7,9 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
@@ -195,6 +198,91 @@ public final class AndroidUpdateChecker {
             }
         }
         return out;
+    }
+
+    static String prepareViaAndroid(String channel, String installed, File cache,
+                                    String version, String sha256) throws IOException {
+        if (!cache.isDirectory() && !cache.mkdirs()) throw new IOException("Update cache unavailable");
+        IOException lastFailure = null;
+        for (String origin : ALLOWED_METADATA_ORIGINS) {
+            try {
+                byte[] catalog = fetchHttpsBytes(origin + "channels.json", MAX_CATALOG_BYTES);
+                byte[] signature = fetchHttpsBytes(origin + "channels.json.sig", MAX_SIG_BYTES);
+                String raw = NativeTunnel.verifyUpdateCatalog(catalog, signature, channel, installed);
+                if (raw == null || "null".equals(raw)) throw new IOException("No newer update available");
+                JSONObject info = new JSONObject(raw);
+                if (!version.equals(info.getString("version")) || !sha256.equals(info.getString("sha256"))) {
+                    throw new IOException("The available release changed. Check for updates again.");
+                }
+                String release = "https://github.com/ATIpiu/PiuLink-Community/releases/download/"
+                        + info.getString("tag") + "/" + info.getString("name");
+                String cdn = info.optString("cdn_url", "");
+                File staged = File.createTempFile("android-", ".part", cache);
+                try {
+                    try {
+                        fetchPackage(release, staged, info.getLong("bytes"));
+                    } catch (IOException failure) {
+                        if (cdn.isEmpty()) throw failure;
+                        fetchPackage(cdn, staged, info.getLong("bytes"));
+                    }
+                    // Rust rechecks the same signed catalog, rollback watermark, confirmation,
+                    // byte count and SHA-256 before moving the installer into the channel cache.
+                    return NativeTunnel.verifyDownloadedUpdate(catalog, signature, channel, installed,
+                            staged.getName(), version, sha256);
+                } finally {
+                    if (staged.exists() && !staged.delete()) LimeLog.warning("Unable to remove partial update");
+                }
+            } catch (JSONException e) {
+                lastFailure = new IOException("Invalid release metadata", e);
+            } catch (IOException e) {
+                lastFailure = e;
+            }
+        }
+        throw lastFailure != null ? lastFailure : new IOException("No update origins");
+    }
+
+    private static void fetchPackage(String url, File target, long expected) throws IOException {
+        URL current = new URL(url);
+        for (int hop = 0; hop <= 5; hop++) {
+            if (!"https".equalsIgnoreCase(current.getProtocol())) throw new IOException("Expected HTTPS update");
+            HttpsURLConnection connection = (HttpsURLConnection)current.openConnection();
+            connection.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            connection.setReadTimeout(READ_TIMEOUT_MS);
+            connection.setInstanceFollowRedirects(false);
+            connection.setUseCaches(false);
+            connection.setRequestProperty("Accept-Encoding", "identity");
+            try {
+                int code = connection.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String location = connection.getHeaderField("Location");
+                    if (location == null) throw new IOException("Missing redirect location");
+                    current = new URL(current, location);
+                    continue;
+                }
+                if (code != HttpURLConnection.HTTP_OK) throw new IOException("Update server HTTP " + code);
+                try (InputStream input = connection.getInputStream();
+                     FileOutputStream output = new FileOutputStream(target)) {
+                    copyExactPackage(input, output, expected);
+                }
+                return;
+            } finally {
+                connection.disconnect();
+            }
+        }
+        throw new IOException("Too many update redirects");
+    }
+
+    static void copyExactPackage(InputStream in, OutputStream out, long expected) throws IOException {
+        if (expected <= 0 || expected > (1L << 30)) throw new IOException("Invalid installer size");
+        byte[] buffer = new byte[65536];
+        int read;
+        long remaining = expected;
+        while ((read = in.read(buffer)) != -1) {
+            if (read > remaining) throw new IOException("Installer exceeds declared size");
+            out.write(buffer, 0, read);
+            remaining -= read;
+        }
+        if (remaining != 0) throw new IOException("Incomplete installer");
     }
 
     private static byte[] fetchHttpsBytes(String urlStr, int maxBytes) throws IOException {

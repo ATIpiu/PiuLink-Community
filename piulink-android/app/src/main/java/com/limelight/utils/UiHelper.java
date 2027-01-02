@@ -265,7 +265,8 @@ public class UiHelper {
     }
 
     public static void displayDeletePcConfirmationDialog(Activity parent, ComputerDetails computer, Runnable onYes, Runnable onNo) {
-        ReminderPreferences.confirm(parent, R.string.delete_pc_msg, computer.name, parent.getText(R.string.delete_pc_msg),
+        String displayName = com.limelight.piulink.DeviceRemarks.displayNameWithRaw(parent, computer);
+        ReminderPreferences.confirm(parent, R.string.delete_pc_msg, displayName, parent.getText(R.string.delete_pc_msg),
                 R.string.yes, R.string.no, onYes, onNo);
     }
 }

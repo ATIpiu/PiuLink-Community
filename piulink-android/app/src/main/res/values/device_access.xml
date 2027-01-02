@@ -12,7 +12,15 @@
     <string name="device_owner_declined">The host declined this connection.</string>
     <string name="device_approval_waiting">Waiting for host confirmation…</string>
     <string name="device_approval_divider">Or enter the host connection password</string>
-    <string name="device_approval_password_placeholder">Enter host connection password</string>
+    <string name="device_approval_password_placeholder">Host connection password</string>
+    <string name="device_approval_trust_hint">Tip: Passwords are not saved on this client unless you choose Remember. To reconnect without a password, mark this device as Trusted on the host under Security &amp; Paired Devices.</string>
+    <string name="device_companion_port_unreachable">Connected to host discovery, but authorization port %1$d did not respond. Check firewall or port forwarding rules.</string>
+    <string name="device_removed_toast">Device removed</string>
+    <string name="device_remembered_password_expired">Saved connection password is no longer valid. Please enter it again.</string>
+    <string name="scan_camera_permission_title">Camera permission not granted</string>
+    <string name="scan_camera_permission_body">Grant camera access to scan QR codes with the camera, or choose an invitation QR image from your gallery.</string>
+    <string name="scan_camera_permission_grant">Grant camera permission</string>
+    <string name="scan_camera_permission_settings">Open app settings</string>
     <string name="device_approval_password_submit">Connect with password</string>
     <string name="device_approval_password_verifying">Verifying password…</string>
     <string name="device_approval_cancel">Cancel connection</string>

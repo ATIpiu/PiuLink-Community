@@ -19,6 +19,10 @@ use subtle::ConstantTimeEq;
 const CREDENTIAL_TARGET: &str = "ATIPiu Labs/PiuLink Host/Sunshine control";
 pub const STREAM_ADMIN_PORT: u16 = 48990;
 
+fn configured_admin_port() -> u16 {
+    crate::config::HostConfig::default().derived_ports().admin
+}
+
 pub fn der_to_pem_certificate(der: &[u8]) -> String {
     let b64 = base64::engine::general_purpose::STANDARD.encode(der);
     let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
@@ -510,7 +514,7 @@ pub fn enroll_stream_client(
     let owner_lower = peer_fp_upper.to_ascii_lowercase();
 
     post_admin_json(
-        STREAM_ADMIN_PORT,
+        configured_admin_port(),
         expected_spki_upper,
         &auth_header,
         "/api/piulink/device-access",
@@ -532,7 +536,7 @@ pub fn arm_stream_launch(
 ) -> Result<()> {
     let auth_header = auth_header_from_credentials()?;
     post_admin_json(
-        STREAM_ADMIN_PORT,
+        configured_admin_port(),
         expected_spki_upper,
         &auth_header,
         "/api/piulink/device-access",
@@ -564,7 +568,7 @@ pub fn notify_stream_prepared(
         }
     }
     post_admin_json(
-        STREAM_ADMIN_PORT,
+        configured_admin_port(),
         expected_spki_upper,
         &auth_header,
         "/api/piulink/prepared",
@@ -580,7 +584,7 @@ pub fn abort_stream_prepared(
 ) -> Result<()> {
     let auth_header = auth_header_from_credentials()?;
     post_admin_json(
-        STREAM_ADMIN_PORT,
+        configured_admin_port(),
         expected_spki_upper,
         &auth_header,
         "/api/piulink/prepared",
@@ -606,7 +610,7 @@ pub fn live_video_mode(
         None => ("video-size", 0, 0, 0),
     };
     let val = post_admin_json_response(
-        STREAM_ADMIN_PORT,
+        configured_admin_port(),
         expected_spki_upper,
         &auth_header,
         "/api/piulink/prepared",
@@ -639,7 +643,7 @@ pub fn live_topology_hold(
 ) -> Result<()> {
     let auth_header = auth_header_from_credentials()?;
     let _ = post_admin_json_response(
-        STREAM_ADMIN_PORT,
+        configured_admin_port(),
         expected_spki_upper,
         &auth_header,
         "/api/piulink/prepared",
@@ -664,7 +668,7 @@ pub fn live_switch_capture(
     let auth_header = auth_header_from_credentials()?;
     let (w, h, f) = desired.unwrap_or((0, 0, 0));
     let val = post_admin_json_response(
-        STREAM_ADMIN_PORT,
+        configured_admin_port(),
         expected_spki_upper,
         &auth_header,
         "/api/piulink/prepared",
@@ -702,6 +706,7 @@ pub struct StreamAdminDisplay {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamHostState {
     pub active_streams: u32,
+    pub active_stream_fingerprints: Vec<String>,
     pub current_application_id: u32,
     pub launch_pending: bool,
     pub display_prepared: bool,
@@ -782,6 +787,12 @@ fn parse_stream_host_state(val: &serde_json::Value) -> StreamHostState {
 
     StreamHostState {
         active_streams,
+        active_stream_fingerprints: val.get("activeStreamFingerprints")
+            .and_then(|v| v.as_array()).into_iter().flatten()
+            .filter_map(|v| v.as_str())
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .take(active_streams as usize)
+            .map(str::to_ascii_uppercase).collect(),
         current_application_id: val
             .get("currentApplicationId")
             .and_then(|v| v.as_u64())
@@ -860,7 +871,7 @@ fn get_stream_state_at(
 
 /// Queries live stream count, capabilities, and display inventory from `piulink-stream-host` (`48990`).
 pub fn get_stream_state(expected_spki_upper: Option<&str>) -> Result<StreamHostState> {
-    get_stream_state_on_port(STREAM_ADMIN_PORT, expected_spki_upper)
+    get_stream_state_on_port(configured_admin_port(), expected_spki_upper)
 }
 
 /// Queries live stream state from a specific local admin port (`config.derived_ports().admin`).
@@ -895,7 +906,7 @@ pub fn close_active_app(
 ) -> Result<bool> {
     let auth_header = auth_header_from_credentials()?;
     close_active_app_at(
-        port.unwrap_or(STREAM_ADMIN_PORT),
+        port.unwrap_or_else(configured_admin_port),
         expected_spki_upper,
         &auth_header,
     )
@@ -934,7 +945,7 @@ pub fn reset_display_device_persistence(
 ) -> Result<bool> {
     let auth_header = auth_header_from_credentials()?;
     reset_display_device_persistence_at(
-        port.unwrap_or(STREAM_ADMIN_PORT),
+        port.unwrap_or_else(configured_admin_port),
         expected_spki_upper,
         &auth_header,
     )
@@ -963,7 +974,7 @@ fn virtual_display_action_at(
 pub fn virtual_display_status(expected_spki_upper: Option<&str>) -> Result<VirtualDisplayStatus> {
     let auth_header = auth_header_from_credentials()?;
     virtual_display_action_at(
-        STREAM_ADMIN_PORT,
+        configured_admin_port(),
         expected_spki_upper,
         &auth_header,
         &serde_json::json!({ "action": "status" }),
@@ -978,7 +989,7 @@ pub fn virtual_display_enable(
 ) -> Result<VirtualDisplayStatus> {
     let auth_header = auth_header_from_credentials()?;
     virtual_display_action_at(
-        STREAM_ADMIN_PORT,
+        configured_admin_port(),
         expected_spki_upper,
         &auth_header,
         &serde_json::json!({
@@ -993,7 +1004,7 @@ pub fn virtual_display_enable(
 pub fn virtual_display_disable(expected_spki_upper: Option<&str>) -> Result<VirtualDisplayStatus> {
     let auth_header = auth_header_from_credentials()?;
     virtual_display_action_at(
-        STREAM_ADMIN_PORT,
+        configured_admin_port(),
         expected_spki_upper,
         &auth_header,
         &serde_json::json!({ "action": "disable" }),
@@ -1038,7 +1049,7 @@ pub fn check_live_session(
 ) -> Result<bool> {
     let auth_header = auth_header_from_credentials()?;
     check_live_session_at(
-        STREAM_ADMIN_PORT,
+        configured_admin_port(),
         expected_spki_upper,
         &auth_header,
         session_id,
@@ -1094,7 +1105,7 @@ pub fn prepare_display_lease_shared(
         }
     }
     let val = post_admin_json_response(
-        STREAM_ADMIN_PORT,
+        configured_admin_port(),
         expected_spki_upper,
         &auth_header,
         "/api/piulink/prepared",
@@ -1163,6 +1174,16 @@ mod tests {
             (req_line.trim().to_string(), body_str)
         });
         (port, spki, handle)
+    }
+
+    #[test]
+    fn only_live_well_formed_stream_fingerprints_are_reported() {
+        let mut input = serde_json::json!({
+            "activeStreams": 1, "activeStreamFingerprints": ["bad", "ab".repeat(32)]
+        });
+        assert_eq!(parse_stream_host_state(&input).active_stream_fingerprints, vec!["AB".repeat(32)]);
+        input["activeStreams"] = 0.into();
+        assert!(parse_stream_host_state(&input).active_stream_fingerprints.is_empty());
     }
 
     #[test]

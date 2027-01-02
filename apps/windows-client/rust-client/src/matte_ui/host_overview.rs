@@ -1021,10 +1021,12 @@ pub(super) fn render_host_overview_bento(mut state: Signal<MatteUiState>) -> Ele
                             span {
                                 class: "p-badge",
                                 "data-act": "bento-p2p-status",
-                                if host.has_password {
-                                    "默认已开启"
+                                if !host.public_enabled {
+                                    "已关闭"
+                                } else if host.has_password {
+                                    "已开启"
                                 } else {
-                                    "设密码后自动开启"
+                                    "待设置密码"
                                 }
                             }
                         }

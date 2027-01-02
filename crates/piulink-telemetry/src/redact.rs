@@ -19,6 +19,16 @@ const SENSITIVE_KEYS: &[&str] = &[
     "client_secret",
     "private_key",
     "pairing_pin",
+    "pin",
+    "ticket",
+    "currentPassword",
+    "tempPassword",
+    "accessPassword",
+    "pairingPin",
+    "refreshToken",
+    "accessToken",
+    "sessionToken",
+    "clientSecret",
     "set-cookie",
     "invite_code",
     "password",
@@ -165,6 +175,14 @@ pub fn redact_in_place_stack(input: &[u8], out: &mut [u8]) -> usize {
     let max_w = out.len();
 
     while i < n && w < max_w {
+        // A panic message can contain userinfo, query credentials or an opaque
+        // invitation. Omit the entire URL without allocating or parsing its payload.
+        if let Some(len) = match_url_scheme(&input[i..]) {
+            w += copy_slice(b"[REDACTED]", &mut out[w..]);
+            i += len;
+            while i < n && !is_url_terminator(input[i]) { i += 1; }
+            continue;
+        }
         // Bearer <token>
         if starts_with_ignore_ascii_case(&input[i..], b"bearer ")
             && (i == 0 || !is_ident_byte(input[i - 1]))
@@ -322,7 +340,11 @@ fn redact_url_fragment(fragment: &str, out: &mut String) {
     if fragment.is_empty() {
         return;
     }
-    if fragment.contains('=') {
+    // Base64 padding alone does not make an invitation a key/value list.
+    if fragment.split_once('=').is_some_and(|(key, value)| {
+        !value.trim_matches('=').is_empty() && !key.is_empty()
+            && key.bytes().all(is_ident_byte)
+    }) {
         redact_url_params(fragment, out);
     } else if fragment.len() >= 4 {
         out.push_str(REDACTED);
@@ -650,15 +672,12 @@ fn match_unquoted_sensitive_kv(bytes: &[u8], start: usize) -> Option<(usize, usi
 }
 
 pub fn is_sensitive_key(key: &str) -> bool {
-    let lower = key.trim().to_ascii_lowercase();
-    if SENSITIVE_KEYS.iter().any(|k| *k == lower) {
-        return true;
-    }
-    lower.ends_with("_token")
-        || lower.ends_with("_secret")
-        || lower.ends_with("_password")
-        || lower.ends_with("_apikey")
-        || lower.ends_with("_api_key")
+    let key = key.trim();
+    SENSITIVE_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k))
+        || ["_token", "_secret", "_password", "_apikey", "_api_key"].iter().any(|suffix| {
+            key.as_bytes().get(key.len().saturating_sub(suffix.len())..)
+                .is_some_and(|end| end.eq_ignore_ascii_case(suffix.as_bytes()))
+        })
 }
 
 fn match_url_scheme(bytes: &[u8]) -> Option<usize> {
@@ -805,6 +824,19 @@ mod tests {
         assert!(!meta.contains("192.168.1.30"), "got: {meta}");
         assert!(!meta.contains("2001:4860:4860::8888"), "got: {meta}");
         assert!(meta.contains("127.0.0.1"), "got: {meta}");
+    }
+
+    #[test]
+    fn padded_invitation_and_device_credentials_are_hidden_on_both_paths() {
+        let raw = r#"邀请https://example.test/room#AbCdEfGhIjKlMnOpQrStUv== pin=849201 ticket=ticket-secret {"tempPassword":"tempsecret","currentPassword":"oldsecret"}"#;
+        let mut buf = [0u8; 512];
+        let n = redact_in_place_stack(raw.as_bytes(), &mut buf);
+        let regular = redact_str(raw);
+        for text in [regular.as_str(), std::str::from_utf8(&buf[..n]).unwrap()] {
+            for secret in ["AbCdEfGh", "849201", "ticket-secret", "tempsecret", "oldsecret"] {
+                assert!(!text.contains(secret));
+            }
+        }
     }
 
     #[test]

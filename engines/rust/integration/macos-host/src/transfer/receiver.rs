@@ -265,6 +265,43 @@ fn receive_file(
     )
 }
 
+/// Companion HTTP uploads use the paired receiver's inbox and atomic, non-clobbering commit.
+pub(crate) fn receive_inbox_upload(
+    stream: &mut impl Read,
+    inbox: &Path,
+    name: &str,
+    size: u64,
+    stopped: &AtomicBool,
+    deadline: Instant,
+    authorized: impl Fn() -> bool,
+) -> Result<()> {
+    ensure!(size <= super::protocol::MAX_BYTES, "upload exceeds receiver limit");
+    ensure!(authorized(), "upload not authorized");
+    check_active(stopped, deadline)?;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(inbox)?;
+    ensure!(fs::symlink_metadata(inbox)?.is_dir(), "invalid file inbox");
+    let _reservation = DiskReservation::acquire(inbox, size)?;
+    let mut file = TempBuilder::new().prefix(".piulink-").suffix(".tmp").tempfile_in(inbox)?;
+    let mut hash = Sha256::new();
+    let mut left = size;
+    let mut buffer = vec![0; BUFFER];
+    let mut checked = Instant::now();
+    while left > 0 {
+        check_active(stopped, deadline)?;
+        if checked.elapsed() >= Duration::from_millis(200) {
+            ensure!(authorized(), "upload authorization revoked");
+            checked = Instant::now();
+        }
+        let n = stream.read(&mut buffer[..left.min(BUFFER as u64) as usize])?;
+        ensure!(n > 0, "incomplete inbox upload");
+        file.write_all(&buffer[..n])?;
+        hash.update(&buffer[..n]);
+        left -= n as u64;
+    }
+    file.as_file().sync_all()?;
+    commit_unique(file, inbox, &safe_name(name), size, hash.finalize().into(), stopped, deadline, authorized)
+}
+
 pub(super) fn safe_name(name: &str) -> String {
     let mut clean: String = name
         .chars()
@@ -385,4 +422,21 @@ fn same_file(
         hash.update(&buffer[..count]);
     }
     Ok(examined == size && <[u8; 32]>::from(hash.finalize()) == digest)
+}
+
+#[test]
+fn interrupted_or_revoked_upload_leaves_no_partial_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let active = AtomicBool::new(false);
+    for interrupted in [false, true] {
+        let mut input = &b"payload"[..];
+        let checks = std::cell::Cell::new(0);
+        let result = receive_inbox_upload(&mut input, temp.path(), "file", if interrupted { 8 } else { 7 },
+            &active, Instant::now() + Duration::from_secs(5), || {
+                checks.set(checks.get() + 1);
+                interrupted || checks.get() == 1
+            });
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
 }

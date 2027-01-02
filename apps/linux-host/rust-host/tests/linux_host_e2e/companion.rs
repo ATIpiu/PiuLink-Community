@@ -46,7 +46,7 @@ fn companion_tcp_server_serves_marker_02_03_and_http() {
     s2.read_exact(&mut body).unwrap();
     let inv: CompanionInventory = serde_json::from_slice(&body).unwrap();
     assert_eq!(inv.displays.len(), 2);
-    assert_eq!(inv.displays[0].device_id, "linux-x11-DP-0");
+    assert!(uuid::Uuid::parse_str(&inv.displays[0].device_id).is_ok());
     assert!(inv.displays[0].is_selected);
 
     // 3. HTTP GET /v1/ssh
@@ -116,13 +116,18 @@ fn companion_rejects_unauthenticated_protected_routes_and_bad_http_framing() {
     s_fp.read_exact(&mut got_fp).unwrap();
     assert_eq!(std::str::from_utf8(&got_fp).unwrap(), fp);
 
-    // Marker 0x03 returns 403 paired_tls_required without TLS or --allow-insecure-loopback
+    // Marker 0x03 uses binary 4-byte BE length framing: when unauthorized, the host must
+    // close cleanly (0 bytes) and NEVER emit raw "HTTP/1.1 403..." onto the binary stream.
     let mut s_m3 = TcpStream::connect(addr).unwrap();
     s_m3.write_all(&[MARKER_DISPLAY_INVENTORY]).unwrap();
-    let mut m3_resp = String::new();
-    s_m3.read_to_string(&mut m3_resp).unwrap();
-    assert!(m3_resp.starts_with("HTTP/1.1 403 Forbidden"));
-    assert!(m3_resp.contains("paired_tls_required"));
+    let mut m3_resp = Vec::new();
+    s_m3.read_to_end(&mut m3_resp).unwrap();
+    assert!(
+        m3_resp.is_empty(),
+        "unauthorized binary Marker 0x03 must close cleanly without HTTP framing, got {} bytes: {:?}",
+        m3_resp.len(),
+        String::from_utf8_lossy(&m3_resp)
+    );
 
     // Plaintext /v1/displays, /v1/lock-state, /v1/displays/lease -> 403 paired_tls_required
     for req in [
@@ -389,10 +394,13 @@ fn companion_mtls_enforces_paired_client_certs_and_updates_display_state() {
     let body_displays = resp_displays.split_once("\r\n\r\n").unwrap().1;
     let inv_before: CompanionInventory = serde_json::from_str(body_displays).unwrap();
     assert_eq!(inv_before.displays.len(), 2);
-    assert_eq!(
-        inv_before.selected_display().unwrap().device_id,
-        "linux-x11-DP-0"
-    );
+    assert!(inv_before.supports_session_displays);
+    assert_eq!(inv_before.selected_display().unwrap(), &inv_before.displays[0]);
+    for d in &inv_before.displays {
+        assert!(uuid::Uuid::parse_str(&d.device_id).is_ok());
+        let key = d.session_output_key.as_deref().unwrap();
+        assert!(key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
 
     // 2. Paired client cert -> POST /v1/displays/select updates live display state & writes DisplayRestoreJournal
     let select_payload =
@@ -423,6 +431,27 @@ fn companion_mtls_enforces_paired_client_certs_and_updates_display_state() {
     let journal = DisplayRestoreJournal::new(journal_path);
     assert!(journal.load_pending().is_some());
 
+    // The session API must use the inventory's output keys. A paired TLS
+    // identity alone cannot switch capture with a stale session identifier.
+    let session_request = |payload: &str| {
+        let request = format!(
+            "POST /v1/displays/session HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            payload.len(), payload
+        );
+        mtls_http_request(
+            addr, advertised_fp, paired_cert_der.clone(), paired_key_der.clone(), &request,
+        )
+    };
+    let list = session_request(r#"{"action":"list"}"#);
+    let rows: serde_json::Value = serde_json::from_str(list.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let outputs = rows["outputs"].as_array().unwrap();
+    assert_eq!(outputs.len(), 2);
+    let active = outputs.iter().find(|row| row["capture"] == true).unwrap();
+    assert_eq!(active["key"], inv_before.displays[1].session_output_key.as_deref().unwrap());
+    let stale = session_request(r#"{"action":"capture","key":"linux-x11-DP-0","sessionId":"stale"}"#);
+    assert!(stale.starts_with("HTTP/1.1 403"));
+    assert_eq!(server.selected_display_id().as_deref(), Some("linux-x11-DP-2"));
+
     // Subsequent GET /v1/displays reflects the newly selected display
     let resp_displays_after = mtls_http_request(
         addr,
@@ -435,7 +464,7 @@ fn companion_mtls_enforces_paired_client_certs_and_updates_display_state() {
     let inv_after: CompanionInventory = serde_json::from_str(body_after).unwrap();
     assert_eq!(
         inv_after.selected_display().unwrap().device_id,
-        "linux-x11-DP-2"
+        inv_before.displays[1].device_id
     );
 
     // Paired client cert -> POST /v1/displays/lease, GET /v1/lock-state, GET /v1/ssh, POST /v1/ssh/authorize

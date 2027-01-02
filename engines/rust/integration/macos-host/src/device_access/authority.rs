@@ -184,6 +184,19 @@ impl Authority {
         self.state_lock().once_devices.contains_key(owner)
     }
 
+    pub fn device_trust_for_cert(&self, owner: &[u8; 32]) -> Option<bool> {
+        let state = self.state_lock();
+        if state.once_devices.contains_key(owner) {
+            return Some(false);
+        }
+        state
+            .settings
+            .devices
+            .iter()
+            .find(|device| &device.certificate == owner)
+            .map(|device| device.trusted)
+    }
+
     pub fn has_password(&self) -> bool {
         self.state_lock().settings.password.is_some()
     }

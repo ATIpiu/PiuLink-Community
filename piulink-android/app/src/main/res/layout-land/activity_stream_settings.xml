@@ -69,7 +69,6 @@
         android:layout_marginStart="@dimen/piulink_page_margin"
         android:layout_marginTop="4dp"
         android:layout_marginEnd="@dimen/piulink_page_margin"
-        android:layout_marginBottom="12dp"
         android:layout_weight="1">
 
         <FrameLayout

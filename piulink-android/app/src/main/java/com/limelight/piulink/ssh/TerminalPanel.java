@@ -12,8 +12,22 @@ import com.limelight.R;
 
 /** A visible OpenSSH terminal entry, independent of Sunshine discovery/pairing. */
 public final class TerminalPanel extends LinearLayout {
+    private static final String STATE_DIALOG_OPEN = "ssh_dialog_open";
+    private static final String STATE_HAS_PREVIOUS = "ssh_has_previous";
+    private static final String STATE_PREV_HOST = "ssh_prev_host";
+    private static final String STATE_PREV_PORT = "ssh_prev_port";
+    private static final String STATE_PREV_USER = "ssh_prev_user";
+    private static final String STATE_DRAFT_HOST = "ssh_draft_host";
+    private static final String STATE_DRAFT_PORT = "ssh_draft_port";
+    private static final String STATE_DRAFT_USER = "ssh_draft_user";
+
     private final Activity activity;
     private LinearLayout list;
+    private AlertDialog activeDialog;
+    private SshProfile activeEditingPrevious;
+    private EditText activeHostInput;
+    private EditText activePortInput;
+    private EditText activeUserInput;
     public TerminalPanel(Activity activity, String suggestedHost) {
         super(activity);
         this.activity = activity;
@@ -117,14 +131,36 @@ public final class TerminalPanel extends LinearLayout {
         editProfile(suggestedHost, null);
     }
     private void editProfile(String suggestedHost, SshProfile previous) {
+        openProfileDialog(
+                suggestedHost == null ? "" : suggestedHost,
+                previous == null ? "22" : String.valueOf(previous.port),
+                previous == null ? "" : previous.user,
+                previous);
+    }
+    private void openProfileDialog(String initialHost, String initialPort, String initialUser, SshProfile previous) {
+        dismissActiveDialog();
         LinearLayout form = new LinearLayout(activity); form.setOrientation(LinearLayout.VERTICAL); int inset = Math.round(24 * getResources().getDisplayMetrics().density); form.setPadding(inset, inset / 2, inset, inset / 2);
-        EditText host = field(form, R.string.ssh_host, suggestedHost == null ? "" : suggestedHost, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        EditText port = field(form, R.string.ssh_port, previous == null ? "22" : String.valueOf(previous.port), InputType.TYPE_CLASS_NUMBER);
-        EditText user = field(form, R.string.ssh_user, previous == null ? "" : previous.user, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        EditText host = field(form, R.string.ssh_host, initialHost, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        EditText port = field(form, R.string.ssh_port, initialPort, InputType.TYPE_CLASS_NUMBER);
+        EditText user = field(form, R.string.ssh_user, initialUser, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         ScrollView scroll = new ScrollView(activity);
         scroll.addView(form);
         AlertDialog dialog = new TouchDialog(activity).setTitle(previous == null ? getString(R.string.ssh_add) : getString(R.string.ssh_edit_title)).setView(scroll)
             .setPositiveButton(previous == null ? getString(R.string.ssh_connect) : getString(R.string.ssh_save_action), null).setNegativeButton(android.R.string.cancel, null).create();
+        activeDialog = dialog;
+        activeEditingPrevious = previous;
+        activeHostInput = host;
+        activePortInput = port;
+        activeUserInput = user;
+        dialog.setOnDismissListener(d -> {
+            if (activeDialog == d) {
+                activeDialog = null;
+                activeEditingPrevious = null;
+                activeHostInput = null;
+                activePortInput = null;
+                activeUserInput = null;
+            }
+        });
         dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             host.setError(null); port.setError(null); user.setError(null);
             try { new SshProfile(host.getText().toString(), "validation", 22); }
@@ -142,6 +178,46 @@ public final class TerminalPanel extends LinearLayout {
             } catch (IllegalArgumentException e) { host.setError(activity.getString(R.string.ssh_invalid_profile)); }
             catch (IllegalStateException e) { host.setError(activity.getString(R.string.ssh_storage_error)); }
         })); dialog.show();
+    }
+    public void saveState(Bundle outState) {
+        if (outState == null || activeDialog == null || !activeDialog.isShowing()) return;
+        outState.putBoolean(STATE_DIALOG_OPEN, true);
+        outState.putString(STATE_DRAFT_HOST, activeHostInput != null ? activeHostInput.getText().toString() : "");
+        outState.putString(STATE_DRAFT_PORT, activePortInput != null ? activePortInput.getText().toString() : "22");
+        outState.putString(STATE_DRAFT_USER, activeUserInput != null ? activeUserInput.getText().toString() : "");
+        if (activeEditingPrevious != null) {
+            outState.putBoolean(STATE_HAS_PREVIOUS, true);
+            outState.putString(STATE_PREV_HOST, activeEditingPrevious.host);
+            outState.putInt(STATE_PREV_PORT, activeEditingPrevious.port);
+            outState.putString(STATE_PREV_USER, activeEditingPrevious.user);
+        } else {
+            outState.putBoolean(STATE_HAS_PREVIOUS, false);
+        }
+    }
+    public void restoreState(Bundle state) {
+        if (state == null || !state.getBoolean(STATE_DIALOG_OPEN, false)) return;
+        SshProfile previous = null;
+        if (state.getBoolean(STATE_HAS_PREVIOUS, false)) {
+            try {
+                previous = new SshProfile(
+                        state.getString(STATE_PREV_HOST, ""),
+                        state.getString(STATE_PREV_USER, ""),
+                        state.getInt(STATE_PREV_PORT, 22));
+            } catch (IllegalArgumentException ignored) {
+                previous = null;
+            }
+        }
+        openProfileDialog(
+                state.getString(STATE_DRAFT_HOST, ""),
+                state.getString(STATE_DRAFT_PORT, "22"),
+                state.getString(STATE_DRAFT_USER, ""),
+                previous);
+    }
+    public void dismissActiveDialog() {
+        if (activeDialog != null && activeDialog.isShowing()) {
+            activeDialog.dismiss();
+        }
+        activeDialog = null;
     }
     private void open(SshProfile p) {
         activity.startActivity(new Intent(activity, TerminalActivity.class).putExtra("host", p.host).putExtra("port", p.port).putExtra("user", p.user));

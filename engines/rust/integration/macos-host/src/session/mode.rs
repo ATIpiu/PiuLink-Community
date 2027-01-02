@@ -61,6 +61,34 @@ impl Mode {
         within_8k && self.width % 2 == 0 && self.height % 2 == 0 && (1..=480).contains(&self.fps)
     }
 
+    pub(crate) fn av1_dimensions_supported(width: u32, height: u32) -> bool {
+        let even = width % 2 == 0 && height % 2 == 0;
+        let landscape = (64..=3840).contains(&width) && (64..=2160).contains(&height);
+        let portrait = (64..=2160).contains(&width) && (64..=3840).contains(&height);
+        even && (landscape || portrait)
+    }
+
+    pub(crate) fn av1_supported(self) -> bool {
+        Self::av1_dimensions_supported(self.width, self.height) && (1..=120).contains(&self.fps)
+    }
+
+    pub(crate) fn clamp_for_av1(width: u32, height: u32, fps: u32) -> (u32, u32, u32) {
+        let clamped_fps = fps.clamp(1, 120);
+        let mut w = (width & !1).max(64);
+        let mut h = (height & !1).max(64);
+        let (max_w, max_h) = if h > w {
+            (2160u32, 3840u32)
+        } else {
+            (3840u32, 2160u32)
+        };
+        if w > max_w || h > max_h {
+            let scale = (f64::from(max_w) / f64::from(w)).min(f64::from(max_h) / f64::from(h));
+            w = (((f64::from(w) * scale).floor() as u32) & !1).clamp(64, max_w);
+            h = (((f64::from(h) * scale).floor() as u32) & !1).clamp(64, max_h);
+        }
+        (w, h, clamped_fps)
+    }
+
     pub(super) fn negotiate(self, body: &str, codecs: CodecSupport) -> Result<Offer, u16> {
         self.negotiate_with_audio_channels(body, codecs, 8)
     }
@@ -82,7 +110,7 @@ impl Mode {
         let codec = match (offer.codec, offer.hdr, offer.chroma) {
             (0, 0, 0) => Codec::Avc,
             (1, 0, 0) if codecs.hevc >= 2 => Codec::Hevc,
-            (2, 0, 0) if codecs.av1 >= 2 && self.fps <= 120 => Codec::Av1,
+            (2, 0, 0) if codecs.av1 >= 2 && self.av1_supported() => Codec::Av1,
             (1, 1, 0) if codecs.hevc >= 3 => Codec::HevcMain10,
             (1, 0, 1) if codecs.hevc >= 2 && codecs.yuv444[1] => Codec::Hevc444,
             (1, 1, 1) if codecs.hevc >= 3 && codecs.yuv444_10[1] => Codec::Hevc444Main10,

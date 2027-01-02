@@ -212,7 +212,7 @@ impl OutputLease {
         let original = pending.format.as_ref()
             .filter(|change| change.owns(&current))
             .map_or_else(|| current.clone(), |change| change.original.clone());
-        for candidate in crate::audio_format::candidates(channels, bits) {
+        for candidate in crate::audio_format::virtual_candidates(channels, bits) {
             if current == candidate {
                 pending.format = FormatChange::applied(original, current);
                 self.format_configured = true;

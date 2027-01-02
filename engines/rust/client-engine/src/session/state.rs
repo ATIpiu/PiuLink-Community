@@ -161,6 +161,7 @@ impl AbsolutePointer {
 
 pub(super) struct ActiveSession {
     pub(super) stopped: Arc<AtomicBool>,
+    pub(super) start_gate: Arc<(Mutex<StartState>, std::sync::Condvar)>,
     pub(super) cmd_tx: CommandSender,
     pub(super) telemetry: Arc<SharedTelemetry>,
     pub(super) control_thread: Option<JoinHandle<()>>,

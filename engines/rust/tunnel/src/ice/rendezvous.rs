@@ -32,6 +32,190 @@ use webrtc_ice::{
 };
 use webrtc_util::Conn;
 
+#[cfg(target_os = "linux")]
+fn linux_physical_socket(name: &str, index: u32, ip: IpAddr) -> std::io::Result<tokio::net::UdpSocket> {
+    use std::{io, os::fd::AsRawFd};
+    if index == 0 || !crate::net_iface::physical_for_addr(name, ip) || !usable(ip) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid physical ICE source"));
+    }
+    let socket = std::net::UdpSocket::bind(SocketAddr::new(ip, 0))?;
+    crate::net_iface::set_linux_bound_if(socket.as_raw_fd(), index);
+    // The common helper can silently fall back to the routing table. ICE must
+    // never advertise a physical address while sending its probes over a TUN.
+    let mut device = [0u8; libc::IF_NAMESIZE];
+    let mut len = device.len() as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_BINDTODEVICE,
+            device.as_mut_ptr().cast(), &mut len)
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if device.split(|b| *b == 0).next() != Some(name.as_bytes()) {
+        return Err(io::Error::new(io::ErrorKind::AddrNotAvailable, "ICE device binding mismatch"));
+    }
+    socket.set_nonblocking(true)?;
+    tokio::net::UdpSocket::from_std(socket)
+}
+
+#[cfg(any(target_os = "linux", test))]
+type LinuxSource = (String, u32, IpAddr);
+
+#[cfg(target_os = "linux")]
+fn linux_sources() -> Vec<LinuxSource> {
+    let interfaces = crate::net_iface::enumerate_physical_interfaces();
+    interfaces.ipv4.into_iter().map(|a| (a.name, a.if_index, IpAddr::V4(a.ip)))
+        .chain(interfaces.ipv6.into_iter().map(|a| (a.name, a.if_index, IpAddr::V6(a.ip))))
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", test))]
+async fn linux_verified_probes(
+    stun: Option<&str>,
+    mut enumerate: impl FnMut() -> Vec<LinuxSource>,
+    mut bind: impl FnMut(&str, u32, IpAddr) -> std::io::Result<tokio::net::UdpSocket>,
+) -> Result<Vec<(LinuxSource, tokio::net::UdpSocket, Option<SocketAddr>)>, String> {
+    let mut sources = enumerate();
+    for attempt in 0..2 {
+        let mut sockets = Vec::new();
+        let mut failure = "no physical Linux ICE addresses".to_owned();
+        for (name, index, ip) in &sources {
+            match bind(name, *index, *ip) {
+                Ok(socket) => sockets.push(((name.clone(), *index, *ip), socket)),
+                Err(e) => failure = format!("cannot bind Linux ICE to a physical device: {e}"),
+            }
+        }
+        // Avoid DNS (and its timeout) when no IPv4 socket passed device verification.
+        let server = match stun {
+            Some(host) if sockets.iter().any(|((_, _, ip), _)| ip.is_ipv4()) => {
+                resolve_stun_ipv4(host, 3478).await
+            }
+            _ => None,
+        };
+        let mut pending = tokio::task::JoinSet::new();
+        for (source, socket) in sockets {
+            let host = stun.map(str::to_owned);
+            pending.spawn(async move {
+                let mut mapped = None;
+                if let (IpAddr::V4(_), Some(host)) = (source.2, host) {
+                    let endpoint = match server {
+                        Some(address) => Some(address),
+                        None => resolve_ipv4_via_direct_dns(&socket, &host, 3478).await,
+                    };
+                    if let Some(endpoint) = endpoint {
+                        mapped = super::stun_net::probe_stun_ipv4(&socket, endpoint).await;
+                    }
+                }
+                (source, socket, mapped)
+            });
+        }
+        let mut ready = Vec::new();
+        while let Some(result) = pending.join_next().await {
+            match result {
+                Ok(probe) => ready.push(probe),
+                Err(e) => failure = format!("Linux ICE probe failed: {e}"),
+            }
+        }
+        // DHCP or roaming may have replaced the address while DNS/STUN was in flight.
+        // Keep other valid devices. Retry only once if every bound source disappeared.
+        let current = enumerate();
+        let had_probes = !ready.is_empty();
+        ready.retain(|(source, _, _)| current.contains(source));
+        if !ready.is_empty() {
+            return Ok(ready);
+        }
+        if attempt != 0 || current == sources {
+            return Err(if had_probes { "Linux ICE source address changed".into() } else { failure });
+        }
+        sources = current;
+    }
+    unreachable!()
+}
+
+#[cfg(target_os = "linux")]
+async fn linux_physical_slots(
+    stun: Option<&str>,
+) -> Result<(Vec<SlotConfig>, Vec<(SocketAddr, Option<IpAddr>, u16)>), String> {
+    let mut slots = Vec::new();
+    let mut reflexive = Vec::new();
+    let ready = linux_verified_probes(stun, linux_sources, linux_physical_socket).await?;
+    for ((name, _, ip), socket, mapped) in ready {
+        if let (Some(mapped), Ok(local)) = (mapped, socket.local_addr()) {
+            reflexive.push((mapped, Some(ip), local.port()));
+        }
+        let mux = UDPMuxDefault::new(UDPMuxParams::new(ResilientUdpSocket::new(socket)));
+        let net = single_ip_net(&name, ip);
+        slots.push(SlotConfig {
+            udp_network: UDPNetwork::Muxed(mux.clone()),
+            mux: Some(mux),
+            urls: Vec::new(),
+            network_types: vec![if ip.is_ipv6() { NetworkType::Udp6 } else { NetworkType::Udp4 }],
+            interface_filter: Arc::new(Some(Box::new(move |candidate: &str| candidate == name))),
+            ip_filter: Arc::new(Some(Box::new(move |candidate| candidate == ip))),
+            custom_net: Some(net),
+            expected_v6: Some(ip.is_ipv6()),
+        });
+    }
+    Ok((slots, reflexive))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn linux_ice_denied_or_empty_never_falls_back_to_unbound_udp() {
+    let denied = |_: &str, _: u32, _: IpAddr| Err(std::io::ErrorKind::PermissionDenied.into());
+    let no_devices = linux_verified_probes(Some("unused.invalid"), Vec::new, denied).await;
+    assert!(no_devices.unwrap_err().contains("no physical"));
+    let only_device = || vec![("eth0".into(), 3, IpAddr::from([192, 0, 2, 3]))];
+    let restricted = linux_verified_probes(Some("unused.invalid"), only_device, denied).await;
+    assert!(restricted.unwrap_err().contains("cannot bind"));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn linux_ice_retries_changed_source_and_keeps_other_valid_devices() {
+    let old = ("eth0".to_owned(), 3, IpAddr::from([192, 0, 2, 3]));
+    let new = ("eth0".to_owned(), 3, IpAddr::from([192, 0, 2, 4]));
+    let denied = ("wlan0".to_owned(), 4, IpAddr::from([192, 0, 2, 5]));
+    let bind = |_: &str, index: u32, _: IpAddr| {
+        if index == 4 {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        tokio::net::UdpSocket::from_std({
+            let udp = std::net::UdpSocket::bind("127.0.0.1:0")?;
+            udp.set_nonblocking(true)?;
+            udp
+        })
+    };
+    let mut snapshots = [vec![old], vec![denied.clone(), new.clone()], vec![denied, new.clone()]].into_iter();
+    let ready = linux_verified_probes(None, || snapshots.next().unwrap(), bind).await.unwrap();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].0, new);
+    assert!(snapshots.next().is_none());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+#[ignore = "requires a physical network interface and SO_BINDTODEVICE"]
+async fn linux_ice_mux_candidates_match_verified_physical_sockets() {
+    assert!(linux_physical_socket("tun0", 1, IpAddr::V4(Ipv4Addr::LOCALHOST)).is_err());
+    let (configs, reflexive) = linux_physical_slots(None).await.unwrap();
+    assert!(reflexive.is_empty());
+    assert!(!configs.is_empty());
+    let mut count = 0;
+    for cfg in configs {
+        assert!(cfg.mux.is_some() && cfg.urls.is_empty());
+        let mut slot = create_agent_slot(cfg, &generate_ice_token(16), &generate_ice_token(32), false).await.unwrap();
+        slot.agent.gather_candidates().unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), &mut slot.gathered).await.unwrap();
+        let candidates = slot.agent.get_local_candidates().await.unwrap();
+        assert!(!candidates.is_empty());
+        assert!(candidates.iter().all(|c| eligible(c.as_ref(), false)));
+        count += candidates.len();
+        slot.close().await;
+    }
+    eprintln!("SO_BINDTODEVICE verified, ICE physical candidates gathered: {count}");
+}
+
 pub(super) async fn create_agent_slot(
     cfg: SlotConfig,
     local_ufrag: &str,
@@ -128,7 +312,7 @@ async fn rendezvous_with_stun(
     allow_loopback_test: bool,
     stopping: Arc<AtomicBool>,
 ) -> Result<Path, String> {
-    let mut bound_srflx = None;
+    let mut bound_srflx = Vec::new();
     let mut slot_configs: Vec<SlotConfig> = Vec::new();
 
     if let Some((iface, binder)) = bound {
@@ -137,7 +321,7 @@ async fn rendezvous_with_stun(
         if let Some((v4_sock, local_v4, srflx)) =
             setup_bound_ipv4(iface, binder, stun_host.as_deref()).await?
         {
-            bound_srflx = srflx;
+            bound_srflx.extend(srflx);
             let mux = UDPMuxDefault::new(UDPMuxParams::new(ResilientUdpSocket::new(v4_sock)));
             let expected_iface = iface.to_owned();
             slot_configs.push(SlotConfig {
@@ -181,7 +365,7 @@ async fn rendezvous_with_stun(
         if !allow_loopback_test {
             let setup = setup_windows_physical_mux(stun_host.as_deref()).await?;
             if let Some(v4) = setup.v4 {
-                bound_srflx = v4.bound_srflx;
+                bound_srflx.extend(v4.bound_srflx);
                 let mux = UDPMuxDefault::new(UDPMuxParams::new(ResilientUdpSocket::new(v4.sock)));
                 let expected_iface = v4.iface_name.clone();
                 slot_configs.push(SlotConfig {
@@ -219,7 +403,7 @@ async fn rendezvous_with_stun(
         if !allow_loopback_test {
             if let Ok(setup) = setup_apple_physical_mux(stun_host.as_deref()).await {
                 if let Some(v4) = setup.v4 {
-                    bound_srflx = v4.bound_srflx;
+                    bound_srflx.extend(v4.bound_srflx);
                     let mux = UDPMuxDefault::new(UDPMuxParams::new(ResilientUdpSocket::new(v4.sock)));
                     let expected_iface = v4.iface_name.clone();
                     slot_configs.push(SlotConfig {
@@ -252,6 +436,13 @@ async fn rendezvous_with_stun(
                     });
                 }
             }
+        }
+
+        #[cfg(target_os = "linux")]
+        if !allow_loopback_test {
+            let (slots, reflexive) = linux_physical_slots(stun_host.as_deref()).await?;
+            slot_configs.extend(slots);
+            bound_srflx.extend(reflexive);
         }
 
         if slot_configs.is_empty() {
@@ -355,7 +546,7 @@ pub(super) async fn exchange_and_connect(
     role: Role,
     host_fingerprint: Option<&str>,
     bound_bearer: bool,
-    bound_srflx: Option<(SocketAddr, Option<IpAddr>, u16)>,
+    bound_srflx: impl IntoIterator<Item = (SocketAddr, Option<IpAddr>, u16)> + Send,
     allow_loopback: bool,
     stopping: Arc<AtomicBool>,
 ) -> Result<Path, String> {
@@ -387,7 +578,7 @@ pub(super) async fn exchange_and_connect(
     }
 
     let mut candidates = selected_candidates(gathered_cands, allow_loopback);
-    if let Some((srflx, rel_ip, rel_port)) = bound_srflx {
+    for (srflx, rel_ip, rel_port) in bound_srflx {
         if usable(srflx.ip()) {
             if let Some(line) = marshal_srflx_candidate(srflx, rel_ip, rel_port) {
                 if !candidates.iter().any(|c| c == &line) {

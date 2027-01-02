@@ -465,6 +465,27 @@ impl Converter {
         }
         Ok(())
     }
+    pub fn fit_local_input(
+        &mut self,
+        input: &ID3D11Texture2D,
+        target: &ID3D11Texture2D,
+        rows: u32,
+        color: Colorspace,
+        white: f32,
+        rotation: u32,
+    ) -> Result<()> {
+        let mut desc = Default::default();
+        unsafe { input.GetDesc(&mut desc) };
+        if (desc.Width, desc.Height) != self.input_size || desc.Format != self.format {
+            // Derive the last *successful* size, which may differ from startup.
+            unsafe { target.GetDesc(&mut desc) };
+            *self = Self::with_texture(
+                input, desc.Width, desc.Height / rows, color, white, rotation, Some(target),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn render(&self, input: &ID3D11Texture2D, slice: u32) -> Result<()> {
         let target = self
             .copy_target
@@ -533,6 +554,38 @@ fn plane_dimensions(width: u32, height: u32, div: u32) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::plane_dimensions;
+
+    #[test]
+    #[ignore = "requires hardware D3D11 texture conversion"]
+    fn gpu_resize_fallback_renders_new_input_to_existing_surface() -> anyhow::Result<()> {
+        use super::*;
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+        let mut device = None;
+        unsafe {
+            D3D11CreateDevice(
+                None, D3D_DRIVER_TYPE_HARDWARE, Default::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None, D3D11_SDK_VERSION, Some(&mut device), None, None,
+            )?;
+        }
+        let device = device.context("D3D11 device")?;
+        let make = |width, format| texture(&device, &D3D11_TEXTURE2D_DESC {
+            Width: width, Height: 240, Format: format, ArraySize: 1, MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        });
+        let old = make(320, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+        let new = make(5120, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+        let surface = make(320, DXGI_FORMAT_NV12)?;
+        let color = Colorspace::from_client(2, 0, false);
+        let mut converter = Converter::with_texture(&old, 320, 240, color, 0., 0, Some(&surface))?;
+        assert!(converter.render(&new, 0).is_err());
+        for _ in 0..3 {
+            converter.fit_local_input(&new, &surface, 1, color, 0., 0)?;
+            converter.render(&new, 0)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn uv_plane_dimensions_never_underflow_on_1x1_or_odd_sizes() {

@@ -328,7 +328,7 @@ pub fn fetch_applist_via_stream_pinned(
         .output()
         .map_err(|e| format!("读取应用列表失败：{e}"))?;
     if !out.status.success() {
-        return Err("获取主机应用列表失败，请确认已完成授权。".into());
+        return Err(format!("获取主机应用列表失败。{PAIRING_GUIDANCE}"));
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let mut apps: Vec<String> = text
@@ -627,6 +627,19 @@ struct CurlResponse {
     server_date: Option<i64>,
 }
 
+// Keep access permits, clipboard text, invitation data and paths out of argv.
+fn curl_with_stdin(cmd: &mut Command, bytes: &[u8]) -> std::io::Result<std::process::Output> {
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    if let Some(mut pipe) = child.stdin.take() {
+        if let Err(err) = pipe.write_all(bytes) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+    }
+    child.wait_with_output()
+}
+
 fn curl_post_rendezvous(
     url: &str,
     bearer_room: Option<&str>,
@@ -646,41 +659,23 @@ fn curl_post_rendezvous(
         "-X",
         "POST",
     ]);
-    if bearer_room.is_some() {
-        cmd.args(["--config", "-"]);
-    }
-    if let Some(body) = json_body {
-        cmd.args(["-H", "Content-Type: application/json", "-d", body]);
-    } else {
-        cmd.args(["-H", "Content-Length: 0"]);
-    }
-    cmd.args(["-w", "\n__STATUS:%{http_code}", url])
-        .stdin(if bearer_room.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("请求 {url} 失败：{e}"))?;
+    let mut config = String::new();
     if let Some(room) = bearer_room {
         let escaped = escape_curl_config_value(room)
             .ok_or_else(|| "邀请凭据包含非法字符。".to_owned())?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let cfg_line = format!("header = \"Authorization: Bearer {escaped}\"\n");
-            if stdin.write_all(cfg_line.as_bytes()).is_err() {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("向 curl 传递授权头失败 ({url})"));
-            }
-        }
+        config.push_str(&format!("header = \"Authorization: Bearer {escaped}\"\n"));
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("等待 {url} 响应失败：{e}"))?;
+    if let Some(body) = json_body {
+        let escaped = escape_curl_config_value(body)
+            .ok_or_else(|| "邀请请求格式无效。".to_owned())?;
+        config.push_str(&format!("data-binary = \"{escaped}\"\n"));
+        cmd.args(["-H", "Content-Type: application/json"]);
+    } else {
+        cmd.args(["-H", "Content-Length: 0"]);
+    }
+    cmd.args(["--config", "-", "-w", "\n__STATUS:%{http_code}", url]);
+    let out = curl_with_stdin(&mut cmd, config.as_bytes())
+        .map_err(|e| format!("请求 {url} 失败：{e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(format!("请求 {url} 失败：{err}"));
@@ -967,6 +962,37 @@ struct SpawnedDirectTunnel {
     stdin: ChildStdin,
 }
 
+fn direct_ready_endpoint(event: &Value, requested: &str) -> Result<(String, u16), String> {
+    // Legacy helpers do not publish the bound address. Never accept a non-loopback
+    // destination or an invalid port from a ready message.
+    let ip = match event.get("listenHost") {
+        Some(value) => value.as_str(),
+        None => Some(requested),
+    }
+    .and_then(|host| host.parse::<IpAddr>().ok())
+    .filter(IpAddr::is_loopback)
+    .ok_or("隧道未返回有效的回环地址。")?;
+    let port = match event.get("companionPort") {
+        Some(value) => value.as_u64().and_then(|p| u16::try_from(p).ok())
+            .filter(|p| *p != 0).ok_or("隧道未返回有效的伴随端口。")?,
+        None => 48011,
+    };
+    Ok((ip.to_string(), port))
+}
+
+#[test]
+fn tunnel_ready_uses_bound_loopback_and_rejects_remote_targets() {
+    let read = |event| direct_ready_endpoint(&event, "127.0.0.1");
+    assert_eq!(read(json!({})).unwrap(), ("127.0.0.1".to_owned(), 48011));
+    assert_eq!(read(json!({"listenHost":"127.7.8.9","companionPort":53002})).unwrap(),
+        ("127.7.8.9".to_owned(), 53002));
+    assert_eq!(read(json!({"listenHost":"::1"})).unwrap(), ("::1".to_owned(), 48011));
+    for invalid in [json!({"listenHost":"192.0.2.1"}), json!({"listenHost":"127.invalid"}),
+        json!({"companionPort":0}), json!({"companionPort":65536}), json!({"companionPort":true})] {
+        assert!(read(invalid).is_err());
+    }
+}
+
 fn spawn_and_wait_direct_tunnel(
     direct_bin: &Path,
     listen_host: &str,
@@ -1015,7 +1041,8 @@ fn spawn_and_wait_direct_tunnel(
         return Err("向 piulink-direct 写入隧道配置失败。".into());
     }
 
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u16, String>>(1);
+    let requested = listen_host.to_owned();
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(String, u16), String>>(1);
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         let mut signaled = false;
@@ -1043,13 +1070,7 @@ fn spawn_and_wait_direct_tunnel(
                         match ev.get("type").and_then(Value::as_str) {
                             Some("ready") => {
                                 signaled = true;
-                                let companion_port = ev
-                                    .get("companionPort")
-                                    .and_then(Value::as_u64)
-                                    .and_then(|p| u16::try_from(p).ok())
-                                    .filter(|&p| p > 0)
-                                    .unwrap_or(48011);
-                                let _ = ready_tx.send(Ok(companion_port));
+                                let _ = ready_tx.send(direct_ready_endpoint(&ev, &requested));
                             }
                             Some("error") => {
                                 signaled = true;
@@ -1075,8 +1096,8 @@ fn spawn_and_wait_direct_tunnel(
     });
 
     match ready_rx.recv_timeout(Duration::from_secs(33)) {
-        Ok(Ok(companion_port)) => Ok(SpawnedDirectTunnel {
-            listen_host: listen_host.to_owned(),
+        Ok(Ok((listen_host, companion_port))) => Ok(SpawnedDirectTunnel {
+            listen_host,
             companion_port,
             child,
             stdin,
@@ -1167,11 +1188,7 @@ fn client_invite_state() -> &'static Mutex<ClientInviteState> {
 
 pub fn active_p2p_host_pin(target_or_host: &str) -> Option<(String, String)> {
     let candidate = target_or_host.trim();
-    let candidate_host = candidate
-        .split_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(candidate)
-        .trim_matches(['[', ']']);
+    let candidate_host = candidate.trim_matches(['[', ']']);
     let mut guard = client_invite_state().lock().ok()?;
     let active = guard.active_tunnel.as_mut()?;
     if (active.target_endpoint.eq_ignore_ascii_case(candidate)
@@ -1185,11 +1202,7 @@ pub fn active_p2p_host_pin(target_or_host: &str) -> Option<(String, String)> {
 
 pub fn active_p2p_companion_port(target_or_host: &str) -> Option<u16> {
     let candidate = target_or_host.trim();
-    let candidate_host = candidate
-        .split_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(candidate)
-        .trim_matches(['[', ']']);
+    let candidate_host = candidate.trim_matches(['[', ']']);
     let mut guard = client_invite_state().lock().ok()?;
     let active = guard.active_tunnel.as_mut()?;
     if active.target_endpoint.eq_ignore_ascii_case(candidate)
@@ -1916,17 +1929,62 @@ fn client_identity_cert_paths() -> Option<(PathBuf, PathBuf)> {
     }
 }
 
-fn companion_mtls_json(
+pub(crate) const PAIRING_GUIDANCE: &str =
+    "请先在设备列表中连接这台主机并完成授权，再刷新列表或传输文件。";
+
+fn companion_curl(pin: Option<&str>) -> Result<Command, String> {
+    let mut cmd = Command::new("/usr/bin/curl");
+    // Keep user curl configuration from overriding the selected peer.
+    cmd.args(["-q", "--noproxy", "*"]);
+    let pin = pin.ok_or_else(|| PAIRING_GUIDANCE.to_owned())?;
+    let pin = pin.trim();
+    if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(PAIRING_GUIDANCE.to_owned());
+    }
+    // The player stores SHA-256(SPKI) in hex. curl takes that same digest in base64.
+    let mut digest = [0_u8; 32];
+    for (i, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&pin[i * 2..i * 2 + 2], 16)
+            .map_err(|_| PAIRING_GUIDANCE.to_owned())?;
+    }
+    cmd.arg("--pinnedpubkey")
+        .arg(format!("sha256//{}", b64_encode_std(&digest)));
+    Ok(cmd)
+}
+
+/// Snapshot the endpoint and the selected device identity together. A worker from an
+/// old stream must never pick up the next host's credentials after a switch.
+#[derive(Clone)]
+pub struct CompanionTarget {
+    pub host: String,
+    pub port: u16,
+    pub pin: String,
+}
+
+impl CompanionTarget {
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        timeout: u64,
+    ) -> Result<Value, String> {
+        companion_json_for_peer(method, &self.host, self.port, path, body, timeout, Some(&self.pin))
+    }
+}
+
+fn companion_json_for_peer(
     method: &str,
     host: &str,
     companion_port: u16,
     path: &str,
     json_body: Option<&Value>,
     max_time_secs: u64,
+    pin: Option<&str>,
 ) -> Result<Value, String> {
     let authority = format_authority_host_port(host, companion_port);
     let url = format!("https://{authority}{path}");
-    let mut cmd = Command::new("/usr/bin/curl");
+    let mut cmd = companion_curl(pin)?;
     cmd.args([
         "-sS",
         "-k",
@@ -1942,14 +2000,13 @@ fn companion_mtls_json(
     if let Some((cert, key)) = client_identity_cert_paths() {
         cmd.arg("--cert").arg(cert).arg("--key").arg(key);
     }
-    let body_str;
-    if let Some(body) = json_body {
-        body_str = body.to_string();
-        cmd.args(["-H", "Content-Type: application/json", "-d", &body_str]);
-    }
     cmd.args(["-w", "\n__STATUS:%{http_code}", &url]);
-    let out = cmd
-        .output()
+    let out = if let Some(body) = json_body {
+        cmd.args(["-H", "Content-Type: application/json", "--data-binary", "@-"]);
+        curl_with_stdin(&mut cmd, body.to_string().as_bytes())
+    } else {
+        cmd.output()
+    }
         .map_err(|e| format!("请求伴随服务 {path} 失败：{e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -1969,6 +2026,10 @@ fn companion_mtls_json(
         .unwrap_or(0);
     let parsed: Value = serde_json::from_str(body_part.trim()).unwrap_or(Value::Null);
     if !(200..300).contains(&status) {
+        // Peers predating capability discovery still implement individual operations.
+        if path == "/v1/capabilities" && matches!(status, 404 | 405 | 501) {
+            return Ok(Value::Null);
+        }
         let err_msg = parsed
             .get("error")
             .or_else(|| parsed.get("message"))
@@ -1976,16 +2037,20 @@ fn companion_mtls_json(
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format!("伴随服务 {path} 返回 HTTP {status}"));
+        if err_msg.contains("paired_tls_required") || status == 401 {
+            return Err(PAIRING_GUIDANCE.to_owned());
+        }
         return Err(err_msg);
     }
     Ok(parsed)
 }
 
-pub fn fetch_companion_displays(
+pub fn fetch_displays_for_peer(
     host: &str,
     companion_port: u16,
+    pin: Option<&str>,
 ) -> Result<Vec<CompanionDisplayItem>, String> {
-    let val = companion_mtls_json("GET", host, companion_port, "/v1/displays", None, 10)?;
+    let val = companion_json_for_peer("GET", host, companion_port, "/v1/displays", None, 10, pin)?;
     let arr_opt = val
         .get("displays")
         .or_else(|| val.get("outputs"))
@@ -2002,14 +2067,14 @@ pub fn fetch_companion_displays(
     Ok(items)
 }
 
-fn pick_companion_display_id(
-    items: &[CompanionDisplayItem],
+fn pick_companion_display_item<'a>(
+    items: &'a [CompanionDisplayItem],
     preferred: Option<&str>,
-) -> Option<String> {
+) -> Option<&'a CompanionDisplayItem> {
     let preferred = preferred.map(str::trim).filter(|s| !s.is_empty());
     if let Some(id) = preferred {
-        if items.is_empty() || items.iter().any(|d| d.id.eq_ignore_ascii_case(id)) {
-            return Some(id.to_owned());
+        if let Some(found) = items.iter().find(|d| d.id.eq_ignore_ascii_case(id)) {
+            return Some(found);
         }
     }
     items
@@ -2018,7 +2083,19 @@ fn pick_companion_display_id(
         .or_else(|| items.iter().find(|d| d.is_primary && !d.is_virtual))
         .or_else(|| items.iter().find(|d| !d.is_virtual))
         .or_else(|| items.first())
-        .map(|d| d.id.clone())
+}
+
+fn pick_companion_display_id(
+    items: &[CompanionDisplayItem],
+    preferred: Option<&str>,
+) -> Option<String> {
+    let preferred_trimmed = preferred.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(id) = preferred_trimmed {
+        if items.is_empty() {
+            return Some(id.to_owned());
+        }
+    }
+    pick_companion_display_item(items, preferred).map(|d| d.id.clone())
 }
 
 fn build_companion_lease_payload(
@@ -2051,9 +2128,8 @@ fn build_companion_lease_payload(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn request_companion_lease(
-    host: &str,
-    companion_port: u16,
+pub fn request_companion_lease_with_resolution(
+    peer: &CompanionTarget,
     display_id: Option<&str>,
     _width: u32,
     _height: u32,
@@ -2061,9 +2137,13 @@ pub fn request_companion_lease(
     scale_percent: u32,
     gather_windows: bool,
     access_permit: Option<&str>,
-) -> Option<String> {
+) -> (Option<String>, Option<(u32, u32)>) {
     let request_id = Uuid::new_v4().to_string();
-    let displays = fetch_companion_displays(host, companion_port).unwrap_or_default();
+    let displays = fetch_displays_for_peer(&peer.host, peer.port, Some(&peer.pin)).unwrap_or_default();
+    let picked_item = pick_companion_display_item(&displays, display_id);
+    let host_display_size = picked_item
+        .filter(|d| d.width >= 320 && d.height >= 240)
+        .map(|d| (d.width, d.height));
     let resolved = pick_companion_display_id(&displays, display_id);
     let payload = build_companion_lease_payload(
         &request_id,
@@ -2072,10 +2152,8 @@ pub fn request_companion_lease(
         gather_windows,
         access_permit,
     );
-    let val = match companion_mtls_json(
+    let val = match peer.request(
         "POST",
-        host,
-        companion_port,
         "/v1/displays/select",
         Some(&payload),
         25,
@@ -2083,7 +2161,7 @@ pub fn request_companion_lease(
         Ok(val) => val,
         Err(err) => {
             eprintln!("PiuLinkStream: companion display lease failed: {err}");
-            return None;
+            return (None, host_display_size);
         }
     };
     let session_id = val
@@ -2094,12 +2172,51 @@ pub fn request_companion_lease(
         .filter(|s| !s.trim().is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or(request_id);
-    Some(session_id)
+    (Some(session_id), host_display_size)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn request_companion_lease(
+    peer: &CompanionTarget,
+    display_id: Option<&str>,
+    width: u32,
+    height: u32,
+    fps: u32,
+    scale_percent: u32,
+    gather_windows: bool,
+    access_permit: Option<&str>,
+) -> Option<String> {
+    request_companion_lease_with_resolution(
+        peer,
+        display_id,
+        width,
+        height,
+        fps,
+        scale_percent,
+        gather_windows,
+        access_permit,
+    )
+    .0
+}
+
+pub fn companion_diagnostics_upload(
+    peer: &CompanionTarget,
+    receipt: &str,
+) -> Result<Value, String> {
+    peer.request(
+        "POST",
+        "/v1/diagnostics/upload",
+        Some(&json!({
+            "correlationId": receipt,
+            "clientPlatform": "macos-client",
+            "clientReportId": receipt,
+        })),
+        6,
+    )
 }
 
 pub fn call_companion_session_display(
-    host: &str,
-    companion_port: u16,
+    peer: &CompanionTarget,
     session_id: &str,
     mut action_payload: Value,
 ) -> Result<Value, String> {
@@ -2111,10 +2228,8 @@ pub fn call_companion_session_display(
     } else {
         return Err("无效的显示器会话指令载荷。".into());
     }
-    companion_mtls_json(
+    peer.request(
         "POST",
-        host,
-        companion_port,
         "/v1/displays/session",
         Some(&action_payload),
         25,
@@ -2385,19 +2500,17 @@ pub fn build_companion_display_tabs_from_json(
 }
 
 pub fn query_companion_display_tabs(
-    host: &str,
-    companion_port: u16,
+    peer: &CompanionTarget,
     session_id: Option<&str>,
     preferred_display_id: Option<&str>,
 ) -> Result<Vec<CompanionDisplayTabItem>, String> {
-    let inv = companion_mtls_json("GET", host, companion_port, "/v1/displays", None, 10)?;
+    let inv = peer.request("GET", "/v1/displays", None, 10)?;
     let sess = session_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|sid| {
             call_companion_session_display(
-                host,
-                companion_port,
+                peer,
                 sid,
                 json!({ "action": "list" }),
             )
@@ -2412,25 +2525,23 @@ pub fn query_companion_display_tabs(
 }
 
 pub fn sync_companion_display_tabs_with_session(
-    host: &str,
-    companion_port: u16,
+    peer: &CompanionTarget,
     session_resp: &Value,
 ) -> Vec<CompanionDisplayTabItem> {
-    let inv = companion_mtls_json("GET", host, companion_port, "/v1/displays", None, 4)
+    let inv = peer.request("GET", "/v1/displays", None, 4)
         .unwrap_or(Value::Null);
     build_companion_display_tabs_from_json(&inv, Some(session_resp), None, None)
 }
 
 pub fn switch_companion_display_and_build_tabs(
-    host: &str,
-    companion_port: u16,
+    peer: &CompanionTarget,
     session_id: Option<&str>,
     display_index: u32,
     display_id: &str,
 ) -> Result<Vec<CompanionDisplayTabItem>, String> {
     let mut target_id = display_id.trim().to_owned();
     if target_id.is_empty() {
-        let current_tabs = query_companion_display_tabs(host, companion_port, session_id, None)?;
+        let current_tabs = query_companion_display_tabs(peer, session_id, None)?;
         if let Some(found) = current_tabs.get(display_index as usize) {
             target_id = found.id.clone();
         }
@@ -2443,8 +2554,7 @@ pub fn switch_companion_display_and_build_tabs(
     let mut switched = false;
     if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
         match call_companion_session_display(
-            host,
-            companion_port,
+            peer,
             sid,
             json!({
                 "action": "capture",
@@ -2473,17 +2583,15 @@ pub fn switch_companion_display_and_build_tabs(
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let payload = build_companion_lease_payload(&req_id, Some(&target_id), 0, false, None);
-        companion_mtls_json(
+        peer.request(
             "POST",
-            host,
-            companion_port,
             "/v1/displays/select",
             Some(&payload),
             5,
         )?;
     }
 
-    let inv = companion_mtls_json("GET", host, companion_port, "/v1/displays", None, 4)
+    let inv = peer.request("GET", "/v1/displays", None, 4)
         .unwrap_or(Value::Null);
     Ok(build_companion_display_tabs_from_json(
         &inv,
@@ -2493,22 +2601,67 @@ pub fn switch_companion_display_and_build_tabs(
     ))
 }
 
-pub fn companion_transfer_roots(host: &str, companion_port: u16) -> Result<Value, String> {
-    companion_mtls_json("GET", host, companion_port, "/v1/transfer/roots", None, 6)
+fn peer_features(host: &str, port: u16, pin: &str) -> Result<Value, String> {
+    companion_json_for_peer("GET", host, port, "/v1/capabilities", None, 3, Some(pin))
+}
+
+fn check_upload_features(features: &Value) -> Result<(), String> {
+    if features["transferUpload"] != false {
+        return Ok(());
+    }
+    if features["fileReceiverPort"].as_u64().is_some_and(|p| (1..=65535).contains(&p)) {
+        return Err("这台主机仅支持通过专用文件接收器收件。请使用支持该接收器的客户端，当前页面可浏览和下载。".into());
+    }
+    Err("这台主机不支持从此页面上传文件或文件夹，仍可浏览和下载已授权的文件。".into())
+}
+
+pub(crate) fn check_peer_upload(host: &str, port: u16, pin: &str) -> Result<(), String> {
+    check_upload_features(&peer_features(host, port, pin)?)
+}
+
+pub(crate) fn check_system_ssh(host: &str, port: u16, pin: &str) -> Result<(), String> {
+    let features = peer_features(host, port, pin)?;
+    if features["terminal"] != false {
+        return Ok(());
+    }
+    if features["sshProfile"] != true {
+        return Err("这台主机未提供内置终端或 SSH 配置。请向主机管理员确认可用的远程登录方式。".into());
+    }
+    // The OS handles ssh://. Only check availability. Never construct a URL from peer data.
+    match companion_json_for_peer("GET", host, port, "/v1/ssh", None, 3, Some(pin)) {
+        Ok(profile) if profile["enabled"] == false => Err(
+            "主机的系统 SSH 暂不可用。请向主机管理员核对远程登录配置。".into()
+        ),
+        Ok(profile) if profile["port"].as_u64() == Some(22) => Ok(()),
+        Ok(_) => Err("系统 SSH 配置未返回可用的默认端口。请向主机管理员核对远程登录配置。".into()),
+        Err(e) if e == "remote_login_unavailable" => Err(
+            "此主机没有内置终端，系统 SSH 暂不可用。请在主机的「系统设置 → 通用 → 共享」中核对「远程登录」状态。".into()
+        ),
+        Err(e) if e == "permanent_trust_required" => Err(
+            "此主机只向长期信任的设备提供 SSH 配置。请向主机管理员确认设备授权。".into()
+        ),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn companion_transfer_roots(host: &str, companion_port: u16, pin: &str) -> Result<Value, String> {
+    companion_json_for_peer("GET", host, companion_port, "/v1/transfer/roots", None, 6, Some(pin))
 }
 
 pub fn companion_transfer_list(
     host: &str,
     companion_port: u16,
     path: &str,
+    pin: &str,
 ) -> Result<Value, String> {
-    companion_mtls_json(
+    companion_json_for_peer(
         "POST",
         host,
         companion_port,
         "/v1/transfer/list",
         Some(&json!({ "path": path })),
         8,
+        Some(pin),
     )
 }
 
@@ -2517,6 +2670,7 @@ pub fn companion_transfer_download(
     companion_port: u16,
     remote_path: &str,
     local_dest_path: &Path,
+    pin: &str,
 ) -> Result<PathBuf, String> {
     if let Some(parent) = local_dest_path.parent() {
         fs::create_dir_all(parent)
@@ -2525,7 +2679,7 @@ pub fn companion_transfer_download(
     let authority = format_authority_host_port(host, companion_port);
     let url = format!("https://{authority}/v1/transfer/download");
     let body = json!({ "path": remote_path }).to_string();
-    let mut cmd = Command::new("/usr/bin/curl");
+    let mut cmd = companion_curl(Some(pin))?;
     cmd.args([
         "-sS",
         "-k",
@@ -2539,24 +2693,27 @@ pub fn companion_transfer_download(
         "POST",
         "-H",
         "Content-Type: application/json",
-        "-d",
-        &body,
+        "--data-binary",
+        "@-",
         "-o",
     ]);
-    cmd.arg(local_dest_path);
+    let partial = local_dest_path.with_file_name(format!(".piulink-{}.part", Uuid::new_v4()));
+    cmd.arg(&partial);
     if let Some((cert, key)) = client_identity_cert_paths() {
         cmd.arg("--cert").arg(cert).arg("--key").arg(key);
     }
     cmd.args(["-w", "%{http_code}", &url]);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("下载远端文件失败：{e}"))?;
+    let out = curl_with_stdin(&mut cmd, body.as_bytes())
+        .map_err(|e| {
+            let _ = fs::remove_file(&partial);
+            format!("下载远端文件失败：{e}")
+        })?;
     let status = String::from_utf8_lossy(&out.stdout)
         .trim()
         .parse::<u16>()
         .unwrap_or(0);
     if !out.status.success() || !(200..300).contains(&status) {
-        let _ = fs::remove_file(local_dest_path);
+        let _ = fs::remove_file(&partial);
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(if !stderr.is_empty() {
             format!("下载远端文件失败：{stderr}")
@@ -2564,7 +2721,40 @@ pub fn companion_transfer_download(
             format!("下载远端文件失败（HTTP {status}）。")
         });
     }
+    fs::rename(&partial, local_dest_path).map_err(|e| {
+        let _ = fs::remove_file(&partial);
+        format!("保存远端文件失败：{e}")
+    })?;
     Ok(local_dest_path.to_path_buf())
+}
+
+fn upload_config(path: &Path, remote_dir: &str) -> Result<String, String> {
+    let local = path.to_str().ok_or_else(|| "无效的本地路径。".to_owned())?;
+    let file_name = path.file_name().and_then(|n| n.to_str())
+        .ok_or_else(|| "无效的本地文件名。".to_owned())?;
+    if file_name.contains('\\') || local.chars().chain(remote_dir.chars()).any(char::is_control) {
+        return Err("上传路径含非法字符。".to_owned());
+    }
+    let mut encoded = String::new();
+    for b in file_name.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    let target_path = if remote_dir.trim().is_empty() {
+        file_name.to_owned()
+    } else {
+        let sep = if remote_dir.contains('\\') { '\\' } else { '/' };
+        format!("{}{sep}{file_name}", remote_dir.trim_end_matches(['/', '\\']))
+    };
+    let local = escape_curl_config_value(local).ok_or_else(|| "本地路径无效。".to_owned())?;
+    let target = escape_curl_config_value(&target_path).ok_or_else(|| "远程目录无效。".to_owned())?;
+    // The inbox accepts a percent-encoded basename. Keep the path for older peers.
+    Ok(format!(
+        "header = \"X-PiuLink-Filename: {encoded}\"\nheader = \"X-PiuLink-Path: {target}\"\ndata-binary = \"@{local}\"\n"
+    ))
 }
 
 pub fn companion_transfer_upload(
@@ -2572,23 +2762,15 @@ pub fn companion_transfer_upload(
     companion_port: u16,
     local_path: &Path,
     remote_dir: &str,
+    pin: &str,
 ) -> Result<Value, String> {
     if !local_path.is_file() {
         return Err(format!("本地文件不存在：{}", local_path.display()));
     }
-    let file_name = local_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| "无效的本地文件名。".to_owned())?;
-    let target_path = if remote_dir.trim().is_empty() {
-        file_name.to_owned()
-    } else {
-        let sep = if remote_dir.contains('\\') { '\\' } else { '/' };
-        format!("{}{sep}{file_name}", remote_dir.trim_end_matches(['/', '\\']))
-    };
+    let config = upload_config(local_path, remote_dir)?;
     let authority = format_authority_host_port(host, companion_port);
     let url = format!("https://{authority}/v1/transfer/upload");
-    let mut cmd = Command::new("/usr/bin/curl");
+    let mut cmd = companion_curl(Some(pin))?;
     cmd.args([
         "-sS",
         "-k",
@@ -2601,18 +2783,15 @@ pub fn companion_transfer_upload(
         "-X",
         "POST",
         "-H",
-        &format!("X-PiuLink-Path: {target_path}"),
-        "-H",
         "Content-Type: application/octet-stream",
-        "--data-binary",
+        "--config",
+        "-",
     ]);
-    cmd.arg(format!("@{}", local_path.display()));
     if let Some((cert, key)) = client_identity_cert_paths() {
         cmd.arg("--cert").arg(cert).arg("--key").arg(key);
     }
     cmd.args(["-w", "\n__STATUS:%{http_code}", &url]);
-    let out = cmd
-        .output()
+    let out = curl_with_stdin(&mut cmd, config.as_bytes())
         .map_err(|e| format!("上传文件到主机失败：{e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -2630,7 +2809,12 @@ pub fn companion_transfer_upload(
             .and_then(Value::as_str)
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format!("上传文件失败（HTTP {status}）。"));
-        return Err(err_msg);
+        return Err(match err_msg.as_str() {
+            "permanent_trust_required" => "此主机只允许长期信任的设备向收件箱上传文件。".to_owned(),
+            "transfer_unavailable" => "此主机的文件接收服务尚未就绪。".to_owned(),
+            "authorization_revoked" => "主机已撤销本次传输授权。".to_owned(),
+            _ => err_msg,
+        });
     }
     Ok(parsed)
 }
@@ -2748,8 +2932,7 @@ fn classify_clipboard_write_response(
 }
 
 pub fn sync_companion_clipboard(
-    host: &str,
-    companion_port: u16,
+    peer: &CompanionTarget,
     session_id: Option<&str>,
     privacy_filter: bool,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -2762,11 +2945,12 @@ pub fn sync_companion_clipboard(
     let session_id = resolve_clipboard_session_id(session_id);
 
     let poll_clipboard = |last_remote_seq: Option<u64>| -> Option<ClipboardSyncSnapshot> {
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
         let payload = build_clipboard_poll_payload(&session_id, last_remote_seq);
-        if let Ok(val) = companion_mtls_json(
+        if let Ok(val) = peer.request(
             "POST",
-            host,
-            companion_port,
             "/v1/displays/clipboard",
             Some(&payload),
             3,
@@ -2775,10 +2959,8 @@ pub fn sync_companion_clipboard(
                 return Some(snap);
             }
         }
-        let val = companion_mtls_json(
+        let val = peer.request(
             "GET",
-            host,
-            companion_port,
             "/v1/displays/clipboard",
             None,
             3,
@@ -2788,11 +2970,12 @@ pub fn sync_companion_clipboard(
     };
 
     let write_clipboard = |remote_seq: u64, local_text: &str| -> Option<ClipboardSyncSnapshot> {
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
         let payload = build_clipboard_write_payload(&session_id, remote_seq, local_text);
-        let val = companion_mtls_json(
+        let val = peer.request(
             "POST",
-            host,
-            companion_port,
             "/v1/displays/clipboard",
             Some(&payload),
             3,
@@ -2802,7 +2985,12 @@ pub fn sync_companion_clipboard(
     };
 
     let read_local_raw = || -> Option<String> {
-        let out = Command::new("/usr/bin/pbpaste").output().ok()?;
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        let out = Command::new("/usr/bin/pbpaste")
+            .env("LC_ALL", "en_US.UTF-8")
+            .output().ok()?;
         if !out.status.success() {
             return None;
         }
@@ -2814,7 +3002,11 @@ pub fn sync_companion_clipboard(
     };
 
     let write_local = |text: &str| {
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
         if let Ok(mut child) = Command::new("/usr/bin/pbcopy")
+            .env("LC_ALL", "en_US.UTF-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2897,6 +3089,84 @@ pub fn sync_companion_clipboard(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_features_respect_legacy_peers_and_receiver_only_hosts() {
+        for value in [Value::Null, json!({}), json!({"transferUpload": true})] {
+            assert!(check_upload_features(&value).is_ok());
+        }
+        for port in [0, 65536] {
+            let err = check_upload_features(&json!({"transferUpload": false, "fileReceiverPort": port})).unwrap_err();
+            assert!(!err.contains("专用文件接收器"));
+        }
+        let err = check_upload_features(&json!({"transferUpload": false, "fileReceiverPort": 48012})).unwrap_err();
+        assert!(err.contains("专用文件接收器"));
+    }
+
+    #[test]
+    fn companion_pin_requires_a_full_spki_hash() {
+        assert_eq!(companion_curl(None).unwrap_err(), PAIRING_GUIDANCE);
+        for invalid in ["", "zz", &"F".repeat(63), &"z".repeat(64)] {
+            assert_eq!(companion_curl(Some(invalid)).unwrap_err(), PAIRING_GUIDANCE);
+        }
+        let cmd = companion_curl(Some(&"AB".repeat(32))).unwrap();
+        let args = cmd.get_args().collect::<Vec<_>>();
+        assert_eq!(args[0], "-q");
+        assert_eq!(args[3], "--pinnedpubkey");
+        assert_eq!(args[4], "sha256//q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=");
+    }
+
+    #[test]
+    fn upload_uses_a_utf8_basename_and_rejects_header_injection() {
+        let cfg = upload_config(Path::new("/tmp/中 a+%#.txt"), r"C:\Inbox").unwrap();
+        assert!(cfg.contains("X-PiuLink-Filename: %E4%B8%AD%20a%2B%25%23.txt\""));
+        assert!(cfg.contains(r"X-PiuLink-Path: C:\\Inbox\\中 a+%#.txt"));
+        assert!(upload_config(Path::new("bad\nname"), "").is_err());
+        assert!(upload_config(Path::new("file"), "path\r\nFake: yes").is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn curl_upload_preserves_bytes_and_encodes_basename_on_the_wire() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                if let Ok((stream, _)) = listener.accept() { break stream; }
+                assert!(std::time::Instant::now() < deadline, "curl did not reach local fixture");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !request.ends_with(b"payload\0\r\n") {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 { break; }
+                request.extend_from_slice(&chunk[..n]);
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+            request
+        });
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("中 a+%#.txt");
+        std::fs::write(&path, b"payload\0\r\n").unwrap();
+        let config = upload_config(&path, "").unwrap();
+        let mut cmd = Command::new("/usr/bin/curl");
+        cmd.args(["-q", "--noproxy", "*", "--config", "-", "--max-time", "4"]);
+        cmd.arg(format!("http://{addr}/v1/transfer/upload"));
+        assert!(!format!("{cmd:?}").contains("中"));
+        let out = curl_with_stdin(&mut cmd, config.as_bytes()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(out.status.success());
+        let request = server.join().unwrap();
+        assert!(request.ends_with(b"payload\0\r\n"));
+        assert!(String::from_utf8_lossy(&request).contains("X-PiuLink-Filename: %E4%B8%AD%20a%2B%25%23.txt\r\n"));
+    }
 
     #[test]
     fn clipboard_session_id_uses_valid_uuid_or_generates_one() {

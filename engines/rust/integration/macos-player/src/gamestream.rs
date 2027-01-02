@@ -630,11 +630,41 @@ fn decode_chunked(mut input: &[u8]) -> Vec<u8> {
     out
 }
 
+fn http_authority(host: &str, port: u16) -> String {
+    Endpoint { host: host.to_owned(), port }.authority(port)
+}
+
+#[test]
+fn direct_loopback_authority_brackets_ipv6_on_the_wire() {
+    let (host, port) = parse_target("[::1]:48989").unwrap();
+    assert_eq!(host, "::1");
+    assert_eq!(http_authority(&host, port), "[::1]:48989");
+    assert_eq!(http_authority(&host, 48011), "[::1]:48011");
+    assert_eq!(http_authority("127.0.0.1", port), "127.0.0.1:48989");
+    let server = std::net::TcpListener::bind("[::1]:0").unwrap();
+    let selected = server.local_addr().unwrap().port();
+    let worker = std::thread::spawn(move || {
+        let (mut client, _) = server.accept().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut request = Vec::new();
+        let mut ch = [0u8; 1];
+        while !request.ends_with(b"\r\n\r\n") {
+            client.read_exact(&mut ch).unwrap();
+            request.push(ch[0]);
+        }
+        let request = String::from_utf8(request).unwrap();
+        assert!(request.contains(&format!("Host: [::1]:{selected}\r\n")));
+        client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+    });
+    assert_eq!(http_get_plain(&host, selected, "/serverinfo", Duration::from_secs(2)).unwrap(), "ok");
+    worker.join().unwrap();
+}
+
 fn http_get_plain(host: &str, port: u16, path: &str, timeout: Duration) -> Result<String> {
     let mut stream = connect_with_timeout(host, port, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
-    http_get_raw(&mut stream, &format!("{host}:{port}"), path)
+    http_get_raw(&mut stream, &http_authority(host, port), path)
 }
 
 fn https_get_mtls(
@@ -656,7 +686,7 @@ fn https_get_mtls(
     let conn = rustls::ClientConnection::new(cfg, server_name)
         .context("initialize rustls ClientConnection")?;
     let mut tls = rustls::StreamOwned::new(conn, tcp);
-    http_get_raw(&mut tls, &format!("{host}:{https_port}"), path)
+    http_get_raw(&mut tls, &http_authority(host, https_port), path)
 }
 
 pub fn parse_target(target: &str) -> Result<(String, u16)> {
@@ -774,6 +804,32 @@ pub fn quit_remote_app_with_pin(
     Ok(())
 }
 
+fn gamepad_override(requested: &str, server_xml: &str) -> Option<String> {
+    if !matches!(requested, "auto" | "x360" | "ds4" | "ds5") {
+        return None;
+    }
+    let doc = Document::parse(server_xml).ok()?;
+    let root = doc.root_element();
+    let field = |name: &str| root.children().find(|n| n.has_tag_name(name))?.text();
+    if root.attribute("status_code") != Some("200") || field("PairStatus") != Some("1") {
+        return None;
+    }
+    field("PiuLinkGamepadModes")?.split(',').any(|mode| mode.trim() == requested)
+        .then(|| format!("&gamepad={requested}"))
+}
+
+#[test]
+fn gamepad_override_requires_advertised_and_paired_support() {
+    let info = r#"<root status_code="200"><PairStatus>1</PairStatus><PiuLinkGamepadModes>auto,x360,ds4</PiuLinkGamepadModes></root>"#;
+    assert_eq!(gamepad_override("ds4", info).as_deref(), Some("&gamepad=ds4"));
+    assert_eq!(gamepad_override("auto", info).as_deref(), Some("&gamepad=auto"));
+    for mode in ["ds5", "ds", "x360&appid=0", "none", "default"] {
+        assert!(gamepad_override(mode, info).is_none());
+    }
+    assert!(gamepad_override("ds4", &info.replace(">1<", ">0<")).is_none());
+    assert!(gamepad_override("ds4", &info.replace("200", "403")).is_none());
+}
+
 /// Negotiate `/serverinfo` + `/applist` + `/launch` (or `/resume`) and populate
 /// `cfg` with `rtsp_url`, `ri_key`, `ri_key_id`, `app_version`, `server_codec_modes`.
 pub fn negotiate_stream_session(cfg: &mut PlayerConfig, timeout: Duration) -> Result<()> {
@@ -800,6 +856,15 @@ pub fn negotiate_stream_session(cfg: &mut PlayerConfig, timeout: Duration) -> Re
         cfg.host_pin.as_deref(),
     )?;
     let identity = ClientIdentity::load_or_create()?;
+
+    // Do not trust the unencrypted discovery response for host input capabilities.
+    let gamepad_q = std::env::var("PIULINK_HOST_GAMEPAD").ok()
+        .filter(|mode| matches!(mode.as_str(), "auto" | "x360" | "ds4" | "ds5"))
+        .and_then(|mode| {
+            let path = format!("/serverinfo?uniqueid={CLIENT_UNIQUE_ID}&uuid={}", uuid::Uuid::new_v4().simple());
+            let xml = https_get_mtls(&host, https_port, &path, &identity, &host_pin, timeout).ok()?;
+            gamepad_override(&mode, &xml)
+        }).unwrap_or_default();
 
     let wanted_app = cfg.app_name.as_deref().unwrap_or("Desktop").trim();
     let app_id = if let Ok(parsed_id) = wanted_app.parse::<u32>() {
@@ -912,7 +977,7 @@ pub fn negotiate_stream_session(cfg: &mut PlayerConfig, timeout: Duration) -> Re
 
     let sops = if cfg.game_optimization { 1 } else { 0 };
     let path = format!(
-        "/{verb}?uniqueid={CLIENT_UNIQUE_ID}&uuid={}&appid={app_id}&mode={}x{}x{}&additionalStates=1&sops={sops}&rikey={key_hex}&rikeyid={ri_key_id}{hdr_q}&localAudioPlayMode={local_audio}&continuousAudio=1&surroundAudioInfo={surround}&remoteControllersBitmap=1&gcmap=1&gcpersist=1&corever=1{lease_q}",
+        "/{verb}?uniqueid={CLIENT_UNIQUE_ID}&uuid={}&appid={app_id}&mode={}x{}x{}&additionalStates=1&sops={sops}&rikey={key_hex}&rikeyid={ri_key_id}{hdr_q}&localAudioPlayMode={local_audio}&continuousAudio=1&surroundAudioInfo={surround}&remoteControllersBitmap=1&gcmap=1&gcpersist=1{gamepad_q}&corever=1{lease_q}",
         uuid::Uuid::new_v4().simple(),
         cfg.width,
         cfg.height,
@@ -935,7 +1000,7 @@ pub fn negotiate_stream_session(cfg: &mut PlayerConfig, timeout: Duration) -> Re
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| format!("rtsp://{host}:48010"));
+        .unwrap_or_else(|| format!("rtsp://{}", http_authority(&host, 48010)));
 
     cfg.peer_address = Some(host);
     cfg.host_pin = Some(host_pin);
@@ -1220,8 +1285,9 @@ fn companion_get_inventory(
         .map_err(|e| anyhow::anyhow!("invalid server name: {e}"))?;
     let conn = rustls::ClientConnection::new(tls_cfg, server_name)?;
     let mut tls = rustls::StreamOwned::new(conn, tcp);
+    let authority = http_authority(&host, companion_port);
     let req = format!(
-        "GET /v1/displays HTTP/1.1\r\nHost: {host}:{companion_port}\r\nConnection: close\r\n\r\n"
+        "GET /v1/displays HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
     );
     tls.write_all(req.as_bytes())?;
     tls.flush()?;
@@ -1319,8 +1385,9 @@ pub fn prepare_companion_display(
     let conn = rustls::ClientConnection::new(tls_cfg, server_name)?;
     let mut tls = rustls::StreamOwned::new(conn, tcp);
 
+    let authority = http_authority(&host, companion_port);
     let req = format!(
-        "POST /v1/displays/select HTTP/1.1\r\nHost: {host}:{companion_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /v1/displays/select HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     tls.write_all(req.as_bytes())?;
@@ -1567,8 +1634,9 @@ fn companion_post_json(
         .map_err(|e| anyhow::anyhow!("invalid server name: {e}"))?;
     let conn = rustls::ClientConnection::new(tls_cfg, server_name)?;
     let mut tls = rustls::StreamOwned::new(conn, tcp);
+    let authority = http_authority(&host, companion_port);
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}:{companion_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     tls.write_all(req.as_bytes())?;
@@ -1604,6 +1672,14 @@ fn companion_post_json(
     Ok((status_code, parsed))
 }
 
+fn companion_port_for_session() -> u16 {
+    std::env::var("PIULINK_COMPANION_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .unwrap_or(48011)
+}
+
 pub fn fetch_companion_display_tabs(
     cfg: &PlayerConfig,
     timeout: Duration,
@@ -1620,7 +1696,7 @@ pub fn fetch_companion_display_tabs(
         cfg.host_pin.as_deref(),
     )?;
     let identity = ClientIdentity::load_or_create()?;
-    let inv = companion_get_inventory(&host, 48011, &identity, &host_pin, timeout)?;
+    let inv = companion_get_inventory(&host, companion_port_for_session(), &identity, &host_pin, timeout)?;
     let sess = cfg
         .session_id
         .as_deref()
@@ -1629,7 +1705,7 @@ pub fn fetch_companion_display_tabs(
         .and_then(|sid| {
             companion_post_json(
                 &host,
-                48011,
+                companion_port_for_session(),
                 "/v1/displays/session",
                 &serde_json::json!({ "sessionId": sid, "action": "list" }),
                 &identity,
@@ -1672,7 +1748,7 @@ pub fn switch_companion_display_tab(
 
     let mut target_id = display_id.trim().to_owned();
     if target_id.is_empty() {
-        let inv = companion_get_inventory(&host, 48011, &identity, &host_pin, timeout)?;
+        let inv = companion_get_inventory(&host, companion_port_for_session(), &identity, &host_pin, timeout)?;
         let tabs = build_display_tabs_from_companion_json(&inv, None, None, None);
         if let Some(found) = tabs.get(display_index as usize) {
             target_id = found.id.clone();
@@ -1692,7 +1768,7 @@ pub fn switch_companion_display_tab(
     {
         let (code, resp) = companion_post_json(
             &host,
-            48011,
+            companion_port_for_session(),
             "/v1/displays/session",
             &serde_json::json!({
                 "sessionId": sid,
@@ -1723,7 +1799,7 @@ pub fn switch_companion_display_tab(
         let payload = build_display_select_payload(&req_id, Some(&target_id), 0, false, "");
         let (code, resp) = companion_post_json(
             &host,
-            48011,
+            companion_port_for_session(),
             "/v1/displays/select",
             &payload,
             &identity,
@@ -1739,7 +1815,7 @@ pub fn switch_companion_display_tab(
         }
     }
 
-    let inv = companion_get_inventory(&host, 48011, &identity, &host_pin, timeout)
+    let inv = companion_get_inventory(&host, companion_port_for_session(), &identity, &host_pin, timeout)
         .unwrap_or(serde_json::Value::Null);
     Ok(build_display_tabs_from_companion_json(
         &inv,

@@ -208,6 +208,12 @@ impl Sessions {
     }
 
     pub fn status(&self) -> (Option<i32>, usize) {
+        let (app_id, playing, _) = self.status_snapshot(false);
+        (app_id, playing)
+    }
+
+    pub(crate) fn status_snapshot(&self, include_peers: bool) -> (Option<i32>, usize, Vec<String>) {
+        use sha2::{Digest, Sha256};
         let mut registry = self.registry.lock().unwrap();
         let retired = registry.prune_finished_active();
         let app_id = registry.active().next().map(|s| s.app_id).or_else(|| {
@@ -217,10 +223,17 @@ impl Sessions {
                 .filter(|a| !a.done.load(Ordering::Acquire))
                 .map(|a| a.id)
         });
-        let playing = registry.active().filter(|s| s.playing.load(Ordering::Acquire)).count();
+        let mut peers = Vec::new();
+        let mut playing = 0;
+        for session in registry.active().filter(|s| s.playing.load(Ordering::Acquire)) {
+            playing += 1;
+            if include_peers {
+                peers.push(format!("{:X}", Sha256::digest(&session.owner)));
+            }
+        }
         drop(registry);
         drop(retired);
-        (app_id, playing)
+        (app_id, playing, peers)
     }
     pub fn active_encoder(&self) -> Option<Selection> {
         self.registry.lock().unwrap().active().next().map(|s| s.encoder)

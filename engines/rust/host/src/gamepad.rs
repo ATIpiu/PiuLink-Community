@@ -1526,22 +1526,23 @@ fn run(
                 let attach = arrival.observe(event);
                 // A state packet may provision a legacy pad before full arrival metadata.
                 // Keep it usable if the preferred native device cannot be attached.
-                if first_arrival && arrival.prefers_usb(settings) {
+                if first_arrival {
                     if let Some(pad) = pads[index].as_mut() {
-                        if !matches!(pad.device, Device::DualSense(_))
-                            && crate::usb_gamepad::available()
-                        {
-                            if let Ok(native) = crate::usb_gamepad::DualSense::open(index) {
-                                let mut next = Pad::with_device(Device::DualSense(native));
+                        let needs_ds4 = matches!(pad.device, Device::Xbox { .. })
+                            && settings.dualshock(arrival.kind, arrival.capabilities);
+                        let prefer_usb = arrival.prefers_usb(settings)
+                            && !matches!(pad.device, Device::DualSense(_))
+                            && crate::usb_gamepad::available();
+                        if needs_ds4 || prefer_usb {
+                            // The normal allocator can fall back from USB to DS4.
+                            // Keep the working pad until its replacement is ready.
+                            if let Ok(mut next) = Pad::allocate(index, &mut connection, settings, *arrival) {
                                 next.state = pad.state;
+                                next.arrival = *arrival;
                                 next.send(settings, Instant::now());
                                 *pad = next;
                             }
                         }
-                    }
-                }
-                if let Some(pad) = pads[index].as_mut() {
-                    if first_arrival && matches!(pad.device, Device::DualSense(_)) {
                         pad.arrival = *arrival;
                         pad.announce_motion(index as u16, &output);
                     }

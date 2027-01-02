@@ -62,6 +62,10 @@ pub(crate) use self::types::{
     SessionInfo, StoppingSession, HEADLESS_DISPLAY,
 };
 
+pub(crate) fn clamp_mode_for_av1(width: u32, height: u32, fps: u32) -> (u32, u32, u32) {
+    Mode::clamp_for_av1(width, height, fps)
+}
+
 pub(crate) struct Sessions {
     capture: PathBuf,
     base_port: u16,
@@ -388,6 +392,28 @@ impl Sessions {
         Some(Arc::clone(&active.stop))
     }
 
+    pub(crate) fn active_session_codec(
+        &self,
+        owner: &[u8],
+        channel: Channel,
+        request: Uuid,
+    ) -> Option<crate::video::Codec> {
+        let mut registry = self.registry.lock().unwrap();
+        registry.reap();
+        let active = registry
+            .active
+            .as_ref()
+            .filter(|active| active.owner == owner)?;
+        active
+            .preparation
+            .filter(|prepared| prepared.request == request && prepared.channel == channel)?;
+        let capture = active.capture_state.lock().unwrap();
+        if active.stop.load(Ordering::Acquire) {
+            return None;
+        }
+        capture.negotiated_codec
+    }
+
     pub(crate) fn display_session(
         &self,
         owner: &[u8],
@@ -529,7 +555,9 @@ impl Sessions {
         let is_resume = matches!(application, LaunchApplication::Resume(_));
         if !self.headless
             && !is_resume
-            && pinned_display.is_none()
+            // A prepared connection always carries a display lease. The local
+            // Host's explicit display pin still wins over automatic isolation.
+            && self.display.is_none()
             && self.super_screen_isolate.load(Ordering::Acquire)
         {
             if let Some(manager) = self.virtual_displays.as_deref() {

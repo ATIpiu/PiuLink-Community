@@ -13,6 +13,14 @@
     <string name="device_approval_waiting">正在等待主机端点击确认…</string>
     <string name="device_approval_divider">或输入主机连接密码直接连接</string>
     <string name="device_approval_password_placeholder">输入主机连接密码</string>
+    <string name="device_approval_trust_hint">提示：控制端默认不保存密码；如需免密重连，请在被控端「安全与已配对设备」中将本设备设为信任。</string>
+    <string name="device_companion_port_unreachable">已连通主机发现服务，但无法连接授权端口 %1$d，请检查主机防火墙或端口映射。</string>
+    <string name="device_removed_toast">已移除设备</string>
+    <string name="device_remembered_password_expired">已记住的连接密码已失效，请重新输入。</string>
+    <string name="scan_camera_permission_title">尚未授予相机权限</string>
+    <string name="scan_camera_permission_body">授权相机权限后可实时扫描二维码，或直接从相册选择邀请二维码图片导入。</string>
+    <string name="scan_camera_permission_grant">授予相机权限</string>
+    <string name="scan_camera_permission_settings">前往应用设置开启</string>
     <string name="device_approval_password_submit">使用密码连接</string>
     <string name="device_approval_password_verifying">正在验证密码…</string>
     <string name="device_approval_cancel">取消连接</string>

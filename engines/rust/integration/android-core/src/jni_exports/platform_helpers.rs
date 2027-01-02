@@ -401,13 +401,29 @@ mod native_tunnel_jni {
 
     #[no_mangle]
     pub extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeCheckUpdate<'local>(
-        env: JNIEnv<'local>,
-        class: JClass<'local>,
+        mut env: JNIEnv<'local>,
+        _class: JClass<'local>,
         channel: JString<'local>,
         installed: JString<'local>,
+        cache: JString<'local>,
     ) -> jstring {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        piulink_tunnel::android_jni::pl_android_tunnel_check_update(env, class, channel, installed)
+        let (Ok(channel), Ok(installed), Ok(cache)) = (
+            env.get_string(&channel).map(String::from),
+            env.get_string(&installed).map(String::from),
+            env.get_string(&cache).map(String::from),
+        ) else {
+            let _ = env.throw_new("java/io/IOException", "invalid update parameters");
+            return std::ptr::null_mut();
+        };
+        match piulink_tunnel::updates::check_with_cache(&channel, &installed, &cache) {
+            Ok(rel) => env.new_string(serde_json::to_string(&rel).unwrap_or_default())
+                .map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut()),
+            Err(err) => {
+                let _ = env.throw_new("java/io/IOException", err);
+                std::ptr::null_mut()
+            }
+        }
     }
 
     #[no_mangle]
@@ -420,6 +436,10 @@ mod native_tunnel_jni {
         sig_bytes: jni::objects::JByteArray<'local>,
         channel: JString<'local>,
         installed: JString<'local>,
+        cache: JString<'local>,
+        staged: JString<'local>,
+        confirmed_version: JString<'local>,
+        confirmed_sha: JString<'local>,
     ) -> jstring {
         let Ok(catalog) = env.convert_byte_array(&catalog_bytes) else {
             let _ = env.throw_new("java/io/IOException", "invalid update catalog bytes");
@@ -438,43 +458,31 @@ mod native_tunnel_jni {
             return std::ptr::null_mut();
         };
 
-        if let Err(err) = piulink_tunnel::updates::verify_catalog_signature(&catalog, &sig) {
-            let _ = env.throw_new("java/io/IOException", err);
+        let (Ok(cache), Ok(staged), Ok(version), Ok(sha)) = (
+            env.get_string(&cache).map(String::from),
+            env.get_string(&staged).map(String::from),
+            env.get_string(&confirmed_version).map(String::from),
+            env.get_string(&confirmed_sha).map(String::from),
+        ) else {
+            let _ = env.throw_new("java/io/IOException", "invalid update parameters");
             return std::ptr::null_mut();
+        };
+        let cache = std::path::Path::new(&cache);
+        let result = if staged.is_empty() {
+            piulink_tunnel::updates::verify_external_catalog(&catalog, &sig, &ch, &inst, cache)
+                .map(|rel| serde_json::to_string(&rel))
+        } else {
+            piulink_tunnel::updates::accept_external_android_update(
+                &catalog, &sig, &ch, &inst, cache, &staged, (&version, &sha),
+            ).map(|update| serde_json::to_string(&update))
+        };
+        match result.and_then(|json| json.map_err(|e| e.to_string())) {
+            Ok(json) => env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut()),
+            Err(err) => {
+                let _ = env.throw_new("java/io/IOException", err);
+                std::ptr::null_mut()
+            }
         }
-        let Some(installed_ver) =
-            piulink_tunnel::updates::parse_version(inst.trim().trim_start_matches(['v', 'V']))
-        else {
-            let _ = env.throw_new("java/io/IOException", "invalid installed version");
-            return std::ptr::null_mut();
-        };
-        let raw: serde_json::Value = match serde_json::from_slice(&catalog) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = env.throw_new("java/io/IOException", format!("invalid channels.json: {e}"));
-                return std::ptr::null_mut();
-            }
-        };
-        let Some(entry) = raw.as_object().and_then(|o| o.get(&ch)).cloned() else {
-            let _ = env.throw_new("java/io/IOException", "unsupported update channel");
-            return std::ptr::null_mut();
-        };
-        let release: piulink_tunnel::updates::Release = match serde_json::from_value(entry) {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = env.throw_new("java/io/IOException", format!("invalid channel entry: {e}"));
-                return std::ptr::null_mut();
-            }
-        };
-        let Some(candidate) = piulink_tunnel::updates::parse_version(&release.version) else {
-            let _ = env.throw_new("java/io/IOException", "invalid release version");
-            return std::ptr::null_mut();
-        };
-        let result = (candidate > installed_ver).then_some(release);
-        let json = serde_json::to_string(&result).unwrap_or_else(|_| "null".into());
-        env.new_string(json)
-            .map(|s| s.into_raw())
-            .unwrap_or(std::ptr::null_mut())
     }
 
     #[no_mangle]

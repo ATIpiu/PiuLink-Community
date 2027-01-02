@@ -200,8 +200,8 @@ public final class StreamViewport {
             }
         }
         if (zoom > 1f) {
-            manualX += dx;
-            manualY += dy;
+            manualX = boundFree(manualX + dx, width * zoom, left, right);
+            manualY = boundFree(manualY + dy, height * zoom, top, bottom);
         }
         pointerX = Float.NaN;
         updateFallback();

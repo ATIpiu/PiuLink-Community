@@ -30,6 +30,15 @@ pub struct SshAuthorizedKey {
     pub raw_line: String,
 }
 
+static KEY_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn device_key_tag(fp: &str) -> Result<String> {
+    if fp.len() != 64 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("Invalid SSH device identity");
+    }
+    Ok(format!("piulink-device={}", fp.to_ascii_uppercase()))
+}
+
 /// Manages `authorized_keys` file operations and OpenSSH server probing.
 #[derive(Debug, Clone)]
 pub struct SshManager {
@@ -93,6 +102,36 @@ impl SshManager {
     }
 
     /// Reads and parses all valid OpenSSH public keys from `authorized_keys`.
+    pub(crate) fn authorize_device_key(&self, fp: &str, key: &str) -> Result<()> {
+        let _guard = KEY_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tag = device_key_tag(fp)?;
+        let parsed = parse_single_key(key)?;
+        let mut lines = self.read_raw_lines()?;
+        for existing in lines.iter().filter_map(|line| parse_single_key(line).ok()) {
+            if existing.key_type == parsed.key_type && existing.key_data == parsed.key_data {
+                // User-managed keys must keep their original ownership and options.
+                if existing.comment.starts_with("piulink-device=") && existing.comment != tag {
+                    bail!("SSH key belongs to another paired device");
+                }
+                return Ok(());
+            }
+        }
+        lines.push(format!("{} {} {}", parsed.key_type, parsed.key_data, tag));
+        self.write_raw_lines(&lines)
+    }
+
+    pub(crate) fn revoke_device_keys(&self, fp: &str) -> Result<()> {
+        let _guard = KEY_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tag = device_key_tag(fp)?;
+        let mut lines = self.read_raw_lines()?;
+        let count = lines.len();
+        lines.retain(|line| !parse_single_key(line).is_ok_and(|key| key.comment == tag));
+        if count != lines.len() {
+            self.write_raw_lines(&lines)?;
+        }
+        Ok(())
+    }
+
     pub fn list_keys(&self) -> Result<Vec<SshAuthorizedKey>> {
         if !self.authorized_keys_path.is_file() {
             return Ok(Vec::new());
@@ -104,6 +143,7 @@ impl SshManager {
     /// Adds a public key to `authorized_keys` (idempotent: replaces matching key line while
     /// preserving comments, blank lines, and unrelated key options).
     pub fn add_key(&self, public_key: &str) -> Result<SshAuthorizedKey> {
+        let _guard = KEY_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let parsed = parse_single_key(public_key)?;
         let mut lines = self.read_raw_lines()?;
         let mut replaced = false;
@@ -127,6 +167,7 @@ impl SshManager {
     /// or exact `key_data`). Preserves all comments, blank lines, and other keys/options.
     /// Returns `true` if at least one key was removed.
     pub fn remove_key(&self, selector: &str) -> Result<bool> {
+        let _guard = KEY_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let needle = selector.trim();
         if needle.is_empty() {
             bail!("Key selector cannot be empty.");
@@ -686,7 +727,19 @@ mod tests {
         assert_eq!(mgr.configured_port(), 2222);
         assert_eq!(mgr.list_keys().unwrap().len(), 0);
 
+        let fp = "A1".repeat(32);
+        let other = "B2".repeat(32);
+        mgr.authorize_device_key(&fp, key1).unwrap();
+        mgr.authorize_device_key(&fp, key1).unwrap();
+        assert!(mgr.authorize_device_key(&other, key1).is_err());
+        mgr.revoke_device_keys(&other).unwrap();
+        assert_eq!(mgr.list_keys().unwrap().len(), 1);
+        mgr.revoke_device_keys(&fp.to_ascii_lowercase()).unwrap();
+        assert!(mgr.list_keys().unwrap().is_empty());
         let added1 = mgr.add_key(key1).unwrap();
+        mgr.authorize_device_key(&fp, key1).unwrap();
+        mgr.revoke_device_keys(&fp).unwrap();
+        assert_eq!(mgr.list_keys().unwrap().len(), 1);
         assert_eq!(added1.key_type, "ssh-ed25519");
         assert_eq!(added1.comment, "alice@tablet");
 

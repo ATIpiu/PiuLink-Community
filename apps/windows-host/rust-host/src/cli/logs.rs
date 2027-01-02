@@ -89,7 +89,7 @@ pub(super) fn locate_stream_log_path(config: &HostConfig, explicit_data_dir: boo
 
 pub(super) fn print_stream_log_summary(path: Option<&PathBuf>, line_count: usize, summary: &StreamLogSummary) {
     match path {
-        Some(p) => cli_println!("Stream log: {} (parsed {} lines)", p.display(), line_count),
+        Some(p) => cli_println!("Stream log: {} (parsed {} lines)", piulink_host_core::companion::redact_diag_line(&p.display().to_string()), line_count),
         None => {
             cli_println!("Stream log: not found");
             return;
@@ -132,7 +132,7 @@ pub(crate) fn build_stream_log_json(
         .unwrap_or_default();
     let summary = summarize_stream_log_lines(&lines);
     serde_json::json!({
-        "path": path.as_ref().map(|p| p.display().to_string()),
+        "path": path.as_ref().map(|p| piulink_host_core::companion::redact_diag_line(&p.display().to_string())),
         "found": path.is_some(),
         "lineCount": lines.len(),
         "summary": summary,
@@ -177,7 +177,7 @@ pub(crate) fn build_logs_entries(
                 }
                 return Err(format!(
                     "Failed to read host log '{source_label}' ({}): {err}",
-                    path.display()
+                    piulink_host_core::companion::redact_diag_line(&path.display().to_string())
                 ));
             }
         };
@@ -492,7 +492,7 @@ pub(super) fn read_tail_lines_filtered(
     let matched: Vec<String> = lines
         .into_iter()
         .filter(|line| predicate(line))
-        .map(str::to_string)
+        .map(piulink_host_core::companion::redact_diag_line)
         .collect();
     let start = matched.len().saturating_sub(max_lines);
     Ok(matched[start..].to_vec())
@@ -510,7 +510,7 @@ pub(super) fn cmd_stream_log(args: &mut Vec<String>, as_json: bool, config: &Hos
     let summary = summarize_stream_log_lines(&lines);
     if as_json {
         let payload = serde_json::json!({
-            "path": path.as_ref().map(|p| p.display().to_string()),
+            "path": path.as_ref().map(|p| piulink_host_core::companion::redact_diag_line(&p.display().to_string())),
             "found": path.is_some(),
             "lineCount": lines.len(),
             "summary": summary,

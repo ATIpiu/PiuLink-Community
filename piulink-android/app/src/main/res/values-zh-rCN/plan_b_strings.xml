@@ -107,4 +107,18 @@
     <string name="stream_toast_gamepad_on">虚拟手柄 · 已开启</string>
     <string name="stream_toast_gamepad_off">虚拟手柄 · 已关闭</string>
     <string name="stream_toast_virtual_controls_off">虚拟手柄 / 虚拟按键 · 已关闭</string>
+    <string name="settings_default_virtual_screen_sub">连接任意电脑时默认使用虚拟屏，不打扰主机实体屏幕</string>
+    <string name="settings_smart_display_sub">自动匹配本机屏幕比例，断开串流后恢复电脑原布局</string>
+    <string name="settings_portrait_super_screen_sub">竖屏握持时优先请求竖向虚拟屏分辨率（需开启智能超级屏）</string>
+    <string name="settings_touch_mode_sub">触控板像笔记本一样滑光标；直接触控指哪点哪</string>
+    <string name="settings_local_cursor_sub">在本地直接绘制鼠标指针，大幅降低移动拖尾感</string>
+    <string name="settings_more_input">更多操控设置</string>
+    <string name="settings_pip_sub">切回桌面或回复消息时自动缩成小窗继续保持连接</string>
+    <string name="settings_more_appearance">更多外观设置</string>
+    <string name="settings_host_audio_sub">串流时被控电脑扬声器也同步播放声音</string>
+    <string name="settings_more_audio">更多音频设置</string>
+    <string name="settings_rendezvous_sub">跨网直连时用于协助建立点对点连接的信令节点</string>
+    <string name="settings_tailscale_sub">通过私有虚拟局域网远程访问不在同一 Wi-Fi 下的电脑</string>
+    <string name="settings_custom_res_title">自定义分辨率</string>
+    <string name="settings_custom_res_message">输入偶数宽高（宽 320–8192，高 240–8192）</string>
 </resources>

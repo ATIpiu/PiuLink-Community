@@ -24,9 +24,7 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-};
+use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SW_SHOWNORMAL};
 
 use crate::commands::Prompt;
 use crate::settings::{self};
@@ -52,6 +50,12 @@ unsafe extern "system" fn activation_proc(
         use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
         use windows_sys::Win32::UI::WindowsAndMessaging::WM_NCDESTROY;
         let sender = data as *mut tokio_mpsc::UnboundedSender<UiEvent>;
+        if message == windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE
+            && crate::tray::exit_requested()
+            && (*sender).send(UiEvent::ExitFromTray).is_ok()
+        {
+            return 0;
+        }
         if message == crate::window::ACTIVATE {
             if wparam == 1 { let _ = (*sender).send(UiEvent::OpenHostAccess); }
             return 0;
@@ -95,6 +99,19 @@ mod activation_tests {
     use super::super::modals_connection::derive_device_name;
     use super::super::state::MatteUiState;
     use super::*;
+
+    #[test]
+    fn dismissing_ssh_stops_the_live_terminal() {
+        let (tx, _) = tokio_mpsc::unbounded_channel();
+        let mut state = MatteUiState::new(PathBuf::new(), tx, false);
+        state.open_ssh_device("device-A");
+        let cancelled = Arc::new(AtomicBool::new(false));
+        state.ssh_cancel = Some(cancelled.clone());
+        state.ssh_connected = true;
+        state.navigate_back_home();
+        assert!(!state.ssh_connected);
+        assert!(cancelled.load(Ordering::Acquire));
+    }
 
     #[test]
     fn opening_another_ssh_device_retires_the_prior_terminal() {
@@ -143,7 +160,7 @@ mod activation_tests {
         let old = state.connect_serial;
         state.cancel_active_work();
         state.busy = true;
-        let prompt = || Prompt { id: 1, kind: "authorize".into(), host: "fixture".into(), fingerprint: String::new(),
+        let prompt = || Prompt { clipboard_privacy_filter: None, id: 1, kind: "authorize".into(), host: "fixture".into(), fingerprint: String::new(),
             status: String::new(), sequence: None, text: None };
         let (tx, rx) = std_mpsc::channel();
         assert!(state.pending_for_current_work(old, prompt(), tx).is_none());
@@ -190,16 +207,7 @@ pub fn run_matte_window() {
                 unsafe { windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows(Some(find_controller), (&mut existing as *mut HWND) as isize) };
             }
             if !existing.is_null() {
-                unsafe {
-                    ShowWindow(existing, SW_SHOW);
-                    if IsIconic(existing) != 0 {
-                        ShowWindow(existing, SW_RESTORE);
-                    }
-                    SetForegroundWindow(existing);
-                    if open_host {
-                        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(existing, crate::window::ACTIVATE, 1, 0);
-                    }
-                }
+                crate::tray::restore_and_focus_window(existing, open_host);
                 return;
             }
             std::thread::sleep(Duration::from_millis(30));
@@ -226,12 +234,28 @@ pub fn run_matte_window() {
             }
         }
     };
+    let (work_w, work_h) = unsafe {
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+        };
+        let monitor = MonitorFromPoint(Default::default(), MONITOR_DEFAULTTOPRIMARY);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) != 0 {
+            let dpi = crate::tray::effective_monitor_dpi(monitor).max(96) as f64;
+            let work = info.rcWork;
+            (((work.right - work.left) as f64 * 96.0 / dpi).floor(),
+             ((work.bottom - work.top) as f64 * 96.0 / dpi).floor())
+        } else {
+            (1120.0, 760.0)
+        }
+    };
     let mut wb = WindowBuilder::new()
         .with_title("PiuLink")
         .with_decorations(false)
         .with_visible(!silent)
-        .with_inner_size(LogicalSize::new(1120.0, 760.0))
-        .with_min_inner_size(LogicalSize::new(880.0, 600.0))
+        .with_inner_size(LogicalSize::new(work_w.min(1120.0), work_h.min(760.0)))
+        .with_min_inner_size(LogicalSize::new(work_w.min(880.0), work_h.min(600.0)))
         .with_theme(Some(initial_theme))
         .with_resizable(true);
     if let Some(icon) = icon {

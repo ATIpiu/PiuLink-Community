@@ -53,10 +53,26 @@ pub struct Preparation {
     #[serde(rename = "do")]
     pub run: String,
     pub undo: String,
+    #[serde(deserialize_with = "deserialize_elevation")]
+    pub elevated: bool,
+}
+
+fn elevation_requested(v: &Value) -> bool {
+    match v {
+        Value::Bool(enabled) => *enabled,
+        Value::Number(n) => n.as_u64() == Some(1),
+        Value::String(s) => s.trim() == "1" || s.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+fn deserialize_elevation<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Value::deserialize(d).map(|v| elevation_requested(&v))
 }
 
 #[derive(Clone)]
 pub struct LaunchPlan {
+    pub elevated: bool,
     pub command: String,
     pub directory: String,
     pub output: String,
@@ -111,6 +127,7 @@ impl LaunchPlan {
                 prep.push(Preparation {
                     run: expand(&step.run, env)?,
                     undo: expand(&step.undo, env)?,
+                    elevated: step.elevated,
                 });
             }
         }
@@ -118,6 +135,7 @@ impl LaunchPlan {
             prep.push(Preparation {
                 run: text(step, "do")?,
                 undo: text(step, "undo")?,
+                elevated: elevation_requested(&step["elevated"]),
             });
         }
         let mut detached = Vec::new();
@@ -134,6 +152,7 @@ impl LaunchPlan {
             .unwrap_or(5);
         Ok(Self {
             command: text(entry, "cmd")?,
+            elevated: elevation_requested(&entry["elevated"]),
             directory: text(entry, "working-dir")?.replace('"', ""),
             output: text(entry, "output")?,
             prep,
@@ -236,7 +255,7 @@ impl Catalog {
         fs::read_to_string(&path)
             .ok()
             .and_then(|raw| crate::auto_unlock::parse_prefs_auto_unlock_enabled(&raw))
-            .unwrap_or(true)
+            .unwrap_or(false)
     }
 
     pub fn current_video(&self) -> Arc<crate::engine_config::VideoSettings> {
@@ -363,7 +382,11 @@ fn normalise_settings(mut document: Value) -> Result<Value> {
                 "wait-all",
             ] {
                 if let Some(value) = app[key].as_str() {
-                    app[key] = json!(value == "true");
+                    app[key] = json!(if key == "elevated" {
+                        elevation_requested(&app[key])
+                    } else {
+                        value == "true"
+                    });
                 }
             }
             if let Some(value) = app["exit-timeout"].as_str() {
@@ -382,7 +405,7 @@ fn normalise_settings(mut document: Value) -> Result<Value> {
             if let Some(commands) = app.get_mut("prep-cmd").and_then(Value::as_array_mut) {
                 for cmd in commands {
                     if let Some(value) = cmd["elevated"].as_str() {
-                        cmd["elevated"] = json!(value == "true");
+                        cmd["elevated"] = json!(value.trim() == "1" || value.trim().eq_ignore_ascii_case("true"));
                     }
                 }
             }
@@ -606,6 +629,21 @@ mod tests {
     }
 
     #[test]
+    fn elevated_flags_survive_catalog_and_global_step_expansion() {
+        let env = Arc::new(HashMap::new());
+        let global: Preparation = serde_json::from_value(json!({"undo":"cleanup","elevated":"1"})).unwrap();
+        let plan = LaunchPlan::from_entry(
+            &json!({"cmd":"app.exe","elevated":"true","prep-cmd":[{"do":"init","elevated":1},{}]}),
+            &env, &[global],
+        ).unwrap();
+        assert!(plan.elevated && plan.prep[0].elevated && plan.prep[1].elevated);
+        assert!(!plan.prep[2].elevated);
+        for v in [json!(null), json!(false), json!("false"), json!(0), json!("unknown")] {
+            assert!(!elevation_requested(&v));
+        }
+    }
+
+    #[test]
     fn global_preparation_preserves_json_literals_and_uses_first_assignment() {
         let steps = global_preparation(
             r##"arbitrary = [
@@ -650,14 +688,14 @@ mod tests {
     }
 
     #[test]
-    fn auto_unlock_enabled_reads_live_host_preferences_and_defaults_enabled() {
+    fn auto_unlock_enabled_reads_live_host_preferences_and_defaults_disabled() {
         let temp = tempfile::tempdir().unwrap();
         let engine = temp.path().join("engine");
         let profile = temp.path().join("profile");
         fs::create_dir_all(&engine).unwrap();
         fs::create_dir_all(&profile).unwrap();
         let catalog = Catalog::open(&profile, engine, false).unwrap();
-        assert!(catalog.auto_unlock_enabled());
+        assert!(!catalog.auto_unlock_enabled());
 
         let prefs = profile.join("host-prefs.json");
         fs::write(&prefs, r#"{"autoUnlockEnabled":false}"#).unwrap();
@@ -669,9 +707,9 @@ mod tests {
         fs::write(&prefs, r#"{"autoUnlockEnabled":true,"autoUnlockAgent":false}"#).unwrap();
         assert!(catalog.auto_unlock_enabled());
         fs::write(&prefs, r#"{"sessionGuardian":false}"#).unwrap();
-        assert!(catalog.auto_unlock_enabled());
+        assert!(!catalog.auto_unlock_enabled());
         fs::remove_file(&prefs).unwrap();
-        assert!(catalog.auto_unlock_enabled());
+        assert!(!catalog.auto_unlock_enabled());
     }
 
     #[test]

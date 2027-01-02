@@ -83,6 +83,7 @@ public final class MatteHomeController {
         void scanQr(Intent scanIntent);
         void addManual(String raw);
         default void addManual(String raw, String password) { addManual(raw); }
+        default void addManual(String raw, String password, boolean remember) { addManual(raw, password); }
         void refreshDiscovery();
         void openHistory();
         void openDeviceRoutes(ComputerDetails pc);
@@ -106,6 +107,7 @@ public final class MatteHomeController {
     private final Activity activity;
     private final Callbacks callbacks;
     private final WebView webView;
+    private final java.util.concurrent.atomic.AtomicLong remoteCodeGeneration = new java.util.concurrent.atomic.AtomicLong();
     private final ExecutorService appsExecutor = Executors.newFixedThreadPool(2, r -> {
         Thread t = new Thread(r, "PiuLink-MatteApps");
         t.setDaemon(true);
@@ -342,6 +344,7 @@ public final class MatteHomeController {
 
     public void destroy() {
         pageLoaded = false;
+        remoteCodeGeneration.incrementAndGet();
         appsExecutor.shutdownNow();
         ViewGroup parent = webView.getParent() instanceof ViewGroup ? (ViewGroup) webView.getParent() : null;
         if (parent != null) {
@@ -598,6 +601,7 @@ public final class MatteHomeController {
 
         @JavascriptInterface
         public void cancelConnect() {
+            remoteCodeGeneration.incrementAndGet();
             runOnUi(() -> {
                 callbacks.cancelConnect();
                 setConnectingState(false, "", "");
@@ -659,29 +663,38 @@ public final class MatteHomeController {
 
         @JavascriptInterface
         public void connectByRemoteCode(String rawCode, String password) {
+            connectByRemoteCodeWithRemember(rawCode, password, false);
+        }
+
+        @JavascriptInterface
+        public void connectByRemoteCodeWithRemember(String rawCode, String password, boolean remember) {
+            final long generation = remoteCodeGeneration.incrementAndGet();
             final String input = rawCode != null ? rawCode.trim() : "";
             final String pwd = password != null ? password.trim() : "";
             if (input.isEmpty()) {
-                runOnUi(() -> evalJs("if(window.onHeroConnectError)window.onHeroConnectError(" + jsQuote("请输入 9 位远程代码或地址") + ");"));
+                String msg = activity.getString(R.string.hero_err_empty_code);
+                runOnUi(() -> evalJs("if(window.onHeroConnectError)window.onHeroConnectError(" + jsQuote(msg) + ");"));
                 return;
             }
             final String digits = input.replaceAll("[\\s\\-]", "");
             if (!digits.matches("^\\d{9}$")) {
                 runOnUi(() -> {
+                    if (remoteCodeGeneration.get() != generation) return;
                     clearHeroPendingState();
-                    callbacks.addManual(input, pwd);
+                    callbacks.addManual(input, pwd, remember);
                 });
                 return;
             }
             appsExecutor.execute(() -> {
                 List<String> serverBases = com.limelight.computers.HostInvite.getConfiguredServers(activity);
-                String lastError = "无法解析远程代码，请确认对方已开启主机服务";
+                String lastError = activity.getString(R.string.hero_err_resolve_failed);
                 String invalidHostKeyError = null;
                 boolean sawNotFound = false;
                 String inviteUrl = null;
                 String resolvedHostId = null;
                 String resolvedLanHints = "";
                 for (String serverBase : serverBases) {
+                    if (generation != remoteCodeGeneration.get()) return;
                     String base = com.limelight.computers.HostInvite.normalizeServerBase(serverBase);
                     if (base == null) continue;
                     String ep = base + "v1/resolve-code";
@@ -732,11 +745,11 @@ public final class MatteHomeController {
                             String rawHostKey = obj.optString("hostKey", "").trim();
                             String lanHints = obj.optString("lanHints", "").trim();
                             if (room.isEmpty() || hostId.isEmpty()) {
-                                lastError = "远程代码服务返回数据不完整，请稍后重试";
+                                lastError = activity.getString(R.string.hero_err_incomplete_data);
                                 continue;
                             }
                             if (!rawHostKey.matches(HOST_KEY_HEX_PATTERN)) {
-                                invalidHostKeyError = "远程代码缺少有效的主机身份指纹，请升级对方 PiuLink 主机或改用二维码邀请";
+                                invalidHostKeyError = activity.getString(R.string.hero_err_invalid_host_key);
                                 continue;
                             }
                             String hostKey = rawHostKey.toUpperCase(java.util.Locale.US);
@@ -747,11 +760,11 @@ public final class MatteHomeController {
                             inviteUrl = base + "join#" + room + "." + hostId + "." + hostKey + "." + zeros + "." + safeLanHints;
                             break;
                         } else {
-                            lastError = "远程代码服务返回 HTTP " + code;
+                            lastError = activity.getString(R.string.hero_err_http_code, code);
                         }
                     } catch (Exception e) {
                         LimeLog.warning("connectByRemoteCode failed on " + ep + ": " + e.getMessage());
-                        lastError = "网络异常，无法解析远程代码";
+                        lastError = activity.getString(R.string.hero_err_network);
                     } finally {
                         if (conn != null) conn.disconnect();
                     }
@@ -761,8 +774,9 @@ public final class MatteHomeController {
                 final String finalLanHints = resolvedLanHints;
                 final String finalErr = invalidHostKeyError != null
                         ? invalidHostKeyError
-                        : (sawNotFound ? "未找到该 9 位远程代码，请核对对方主机是否在线" : lastError);
+                        : (sawNotFound ? activity.getString(R.string.hero_err_code_not_found) : lastError);
                 runOnUi(() -> {
+                    if (generation != remoteCodeGeneration.get()) return;
                     if (finalInvite == null) {
                         evalJs("if(window.onHeroConnectError)window.onHeroConnectError(" + jsQuote(finalErr) + ");");
                         showToast(finalErr);
@@ -773,13 +787,9 @@ public final class MatteHomeController {
                         applyFreshLanHints(existing, finalLanHints);
                     }
                     clearHeroPendingState();
-                    if (pwd.isEmpty() && existing != null && existing.state == ComputerDetails.State.ONLINE
-                            && existing.pairState == PairingManager.PairState.PAIRED
-                            && existing.serverCert != null) {
-                        callbacks.connectDesktop(existing, false);
-                    } else {
-                        callbacks.addManual(finalInvite, pwd);
-                    }
+                    // The just-resolved invitation selects this session, even when a stale LAN
+                    // poll still shows the previously paired host as online.
+                    callbacks.addManual(finalInvite, pwd, remember);
                 });
             });
         }
@@ -829,7 +839,7 @@ public final class MatteHomeController {
                             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
                 } catch (Exception e) {
                     LimeLog.warning("MatteHomeController.openExternalUrl failed: " + e.getMessage());
-                    showToast("无法打开外部链接");
+                    showToast(activity.getString(R.string.matte_err_external_url));
                 }
             });
         }
@@ -1076,6 +1086,11 @@ public final class MatteHomeController {
         }
 
         @JavascriptInterface
+        public String getLocaleTag() {
+            return com.limelight.utils.UiHelper.currentLocale(activity).toLanguageTag();
+        }
+
+        @JavascriptInterface
         public String getSettingsJson() {
             SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(activity);
             PreferenceConfiguration cfg = PreferenceConfiguration.readPreferences(activity);
@@ -1085,6 +1100,7 @@ public final class MatteHomeController {
                 String fps = prefs.getString("list_fps", "60");
                 int bitrate = prefs.getInt("seekbar_bitrate_kbps", 0);
                 if (bitrate <= 0) bitrate = cfg.bitrate;
+                obj.put("lang", com.limelight.utils.UiHelper.currentLocale(activity).toLanguageTag());
                 obj.put("resolution", res);
                 obj.put("fps", fps);
                 obj.put("bitrateKbps", bitrate);
@@ -1160,6 +1176,7 @@ public final class MatteHomeController {
                             return;
                         }
                     }
+                    editor.putBoolean("checkbox_smart_display", "auto".equals(trimmed));
                     editor.putString(key, trimmed);
                     val = trimmed;
                     PreferenceConfiguration.noteDisplaySettingsChanged(activity);
@@ -1174,6 +1191,9 @@ public final class MatteHomeController {
                             showToast(activity.getString(R.string.invalid_fps_error));
                             reloadSettings();
                             return;
+                        }
+                        if (fps > 60) {
+                            editor.putBoolean(PreferenceConfiguration.UNLOCK_FPS_STRING, true);
                         }
                     } catch (NumberFormatException ignored) {
                         showToast(activity.getString(R.string.invalid_fps_error));
@@ -1199,6 +1219,7 @@ public final class MatteHomeController {
                 case "seekbar_bitrate_kbps":
                     try {
                         float parsed = Float.parseFloat(val);
+                        editor.putBoolean("checkbox_auto_bitrate", false);
                         if (!Float.isFinite(parsed) || parsed < 500f || parsed > 150000f) {
                             int clamped = Math.max(500, Math.min(150000, Math.round(Float.isFinite(parsed) ? parsed : 20000f)));
                             editor.putInt(key, clamped);
@@ -1253,7 +1274,15 @@ public final class MatteHomeController {
                     }
                     break;
                 }
-                case "checkbox_auto_bitrate":
+                case "checkbox_auto_bitrate": {
+                    boolean auto = Boolean.parseBoolean(val);
+                    editor.putBoolean(key, auto);
+                    if (!auto && prefs.getInt("seekbar_bitrate_kbps", 0) <= 0) {
+                        int currentBitrate = PreferenceConfiguration.readPreferences(activity).bitrate;
+                        editor.putInt("seekbar_bitrate_kbps", Math.max(500, Math.min(150000, currentBitrate)));
+                    }
+                    break;
+                }
                 case "checkbox_local_cursor":
                 case "checkbox_host_audio":
                 case "checkbox_enable_hdr":

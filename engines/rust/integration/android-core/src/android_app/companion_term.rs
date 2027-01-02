@@ -1,7 +1,7 @@
 //! Pure-Rust full-duplex `piulink-terminal-v1` Companion Terminal transport over paired mTLS.
 //! Replaces Java `CompanionTerminalTransport` (`SSLSocket` + `PairedSocketTls`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,14 +24,49 @@ const FRAME_PONG: u8 = 0x05;
 const FRAME_EXIT: u8 = 0x06;
 const FRAME_META: u8 = 0x07;
 const MAX_FRAME_PAYLOAD: usize = 4 * 1024 * 1024;
+const MAX_TERM_OUTPUT: usize = 2 * 1024 * 1024;
+// Keep each JNI reply aligned with CompanionTerminalTransport.PIPE_BUFFER_BYTES.
+const POLL_CHUNK: usize = 64 * 1024;
+const META_BATCH: usize = 64;
 
 #[derive(Default)]
 struct SharedState {
-    output: Vec<u8>,
+    output: VecDeque<u8>,
     meta_jsons: Vec<String>,
     exit_code: Option<i32>,
     closed: bool,
     pending_writes: Vec<(u8, Vec<u8>)>,
+}
+
+// One I/O thread owns the stream. Read output frames incrementally so even a
+// valid 4 MiB frame cannot overrun the queue, and keep flushing outbound input,
+// resize and ping frames while a slow or paused UI applies backpressure.
+fn read_output_chunk(
+    reader: &mut impl Read,
+    state: &Mutex<SharedState>,
+    remaining: &mut usize,
+    scratch: &mut [u8],
+) -> std::io::Result<usize> {
+    let queued = state.lock().unwrap_or_else(|e| e.into_inner()).output.len();
+    let budget = MAX_TERM_OUTPUT
+        .saturating_sub(queued)
+        .min(*remaining)
+        .min(scratch.len());
+    if budget == 0 {
+        return Ok(0);
+    }
+    // Never block poll() on socket I/O. Only the reader adds bytes.
+    let n = reader.read(&mut scratch[..budget])?;
+    if n == 0 {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .output
+        .extend(&scratch[..n]);
+    *remaining -= n;
+    Ok(n)
 }
 
 struct ActiveTermConn {
@@ -193,7 +228,9 @@ pub fn connect(
             if key.eq_ignore_ascii_case("Upgrade") && val.eq_ignore_ascii_case(PROTOCOL) {
                 upgraded = true;
             } else if key.eq_ignore_ascii_case("Connection")
-                && val.split(',').any(|t| t.trim().eq_ignore_ascii_case("Upgrade"))
+                && val
+                    .split(',')
+                    .any(|t| t.trim().eq_ignore_ascii_case("Upgrade"))
             {
                 conn_upgrade = true;
             }
@@ -211,16 +248,13 @@ pub fn connect(
     let stop = Arc::new(AtomicBool::new(false));
     let state = Arc::new(Mutex::new(SharedState::default()));
 
-    conns()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(
-            id.clone(),
-            ActiveTermConn {
-                stop: Arc::clone(&stop),
-                state: Arc::clone(&state),
-            },
-        );
+    conns().lock().unwrap_or_else(|e| e.into_inner()).insert(
+        id.clone(),
+        ActiveTermConn {
+            stop: Arc::clone(&stop),
+            state: Arc::clone(&state),
+        },
+    );
 
     let stop_bg = Arc::clone(&stop);
     let state_bg = Arc::clone(&state);
@@ -242,6 +276,8 @@ fn run_io_loop(
     let mut last_ping = Instant::now();
     let mut hdr_buf = [0u8; 5];
     let mut hdr_pos = 0usize;
+    let mut output_remaining = 0usize;
+    let mut scratch = vec![0u8; POLL_CHUNK];
 
     while !stop.load(Ordering::Relaxed) {
         // Flush queued outbound frames
@@ -265,6 +301,34 @@ fn run_io_loop(
             }
         }
 
+        if output_remaining > 0 {
+            match read_output_chunk(&mut tls, &state, &mut output_remaining, &mut scratch) {
+                Ok(0) => std::thread::sleep(Duration::from_millis(10)),
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => break,
+            }
+            continue;
+        }
+
+        // Bound metadata-only bursts as well. A single valid metadata frame
+        // can still use the protocol's full frame limit.
+        let pause = {
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.meta_jsons.len() >= META_BATCH
+                || st.meta_jsons.iter().map(String::len).sum::<usize>() >= POLL_CHUNK
+        };
+        if pause {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+
         // Read frame header incrementally with 25ms timeout
         match tls.read(&mut hdr_buf[hdr_pos..]) {
             Ok(0) => break,
@@ -275,9 +339,14 @@ fn run_io_loop(
                 }
                 hdr_pos = 0;
                 let frame_type = hdr_buf[0];
-                let len = u32::from_be_bytes([hdr_buf[1], hdr_buf[2], hdr_buf[3], hdr_buf[4]]) as usize;
+                let len =
+                    u32::from_be_bytes([hdr_buf[1], hdr_buf[2], hdr_buf[3], hdr_buf[4]]) as usize;
                 if len > MAX_FRAME_PAYLOAD {
                     break;
+                }
+                if frame_type == FRAME_OUTPUT {
+                    output_remaining = len;
+                    continue;
                 }
                 let mut payload = vec![0u8; len];
                 if len > 0 {
@@ -289,12 +358,6 @@ fn run_io_loop(
                     }
                 }
                 match frame_type {
-                    FRAME_OUTPUT => {
-                        if !payload.is_empty() {
-                            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                            st.output.extend_from_slice(&payload);
-                        }
-                    }
                     FRAME_PING => {
                         let _ = write_frame(&mut tls, FRAME_PONG, &[]);
                     }
@@ -369,9 +432,16 @@ pub fn poll(conn_id: &str) -> TermPollResult {
             closed: true,
         };
     };
-    let mut st = conn.state.lock().unwrap_or_else(|e| e.into_inner());
-    let out = std::mem::take(&mut st.output);
+    let state = Arc::clone(&conn.state);
+    drop(guard);
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    let count = st.output.len().min(POLL_CHUNK);
+    let out: Vec<u8> = st.output.drain(..count).collect();
     let metas = std::mem::take(&mut st.meta_jsons);
+    // Java breaks out of pollLoop on either field. Deliver buffered bytes first.
+    let closed = st.closed && st.output.is_empty();
+    let exit_code = if closed { st.exit_code } else { None };
+    drop(st);
     TermPollResult {
         output_b64: if out.is_empty() {
             String::new()
@@ -379,8 +449,8 @@ pub fn poll(conn_id: &str) -> TermPollResult {
             base64::engine::general_purpose::STANDARD.encode(&out)
         },
         meta_jsons: metas,
-        exit_code: st.exit_code,
-        closed: st.closed,
+        exit_code,
+        closed,
     }
 }
 
@@ -397,6 +467,90 @@ pub fn close(conn_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_backpressure_preserves_frame_and_defers_exit_until_final_chunk() {
+        let state = Arc::new(Mutex::new(SharedState::default()));
+        let id = next_id();
+        conns().lock().unwrap().insert(
+            id.clone(),
+            ActiveTermConn {
+                state: state.clone(),
+                stop: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        let data: Vec<u8> = (0..MAX_FRAME_PAYLOAD - 17)
+            .map(|n| (n % 251) as u8)
+            .collect();
+        let mut reader = data.as_slice();
+        let mut remaining = data.len();
+        let mut buf = vec![0; POLL_CHUNK];
+        let mut received = Vec::new();
+        let mut stalls = 0;
+        while remaining != 0 {
+            let before = reader.len();
+            let n = read_output_chunk(&mut reader, &state, &mut remaining, &mut buf).unwrap();
+            assert!(state.lock().unwrap().output.len() <= MAX_TERM_OUTPUT);
+            if n == 0 {
+                assert_eq!(before, reader.len());
+                assert_eq!(state.lock().unwrap().output.len(), MAX_TERM_OUTPUT);
+                stalls += 1;
+                let result = poll(&id);
+                let chunk = base64::engine::general_purpose::STANDARD
+                    .decode(result.output_b64)
+                    .unwrap();
+                assert_eq!(chunk.len(), POLL_CHUNK);
+                received.extend(chunk);
+            }
+        }
+        assert!(stalls > 0);
+        assert!(reader.is_empty());
+        {
+            let mut st = state.lock().unwrap();
+            st.closed = true;
+            st.exit_code = Some(42);
+            st.meta_jsons.push("{}".to_string());
+        }
+        let mut meta_count = 0;
+        while received.len() < data.len() {
+            let result = poll(&id);
+            meta_count += result.meta_jsons.len();
+            let chunk = base64::engine::general_purpose::STANDARD
+                .decode(result.output_b64)
+                .unwrap();
+            assert!(!chunk.is_empty() && chunk.len() <= POLL_CHUNK);
+            received.extend(chunk);
+            let done = received.len() == data.len();
+            assert_eq!(result.closed, done);
+            assert_eq!(result.exit_code, done.then_some(42));
+        }
+        assert_eq!(received, data);
+        assert_eq!(meta_count, 1);
+        close(&id);
+    }
+
+    #[test]
+    fn partial_output_reads_never_consume_next_header_or_mask_eof() {
+        let state = Mutex::new(SharedState::default());
+        let mut remaining = 3;
+        let mut buf = [0; 8];
+        let mut first = &b"ab"[..];
+        assert_eq!(
+            read_output_chunk(&mut first, &state, &mut remaining, &mut buf).unwrap(),
+            2
+        );
+        let err = read_output_chunk(&mut first, &state, &mut remaining, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(remaining, 1);
+        let mut rest = &b"cnext"[..];
+        assert_eq!(
+            read_output_chunk(&mut rest, &state, &mut remaining, &mut buf).unwrap(),
+            1
+        );
+        assert_eq!(remaining, 0);
+        assert_eq!(rest, b"next");
+        assert_eq!(state.lock().unwrap().output.make_contiguous(), b"abc");
+    }
 
     #[test]
     fn session_id_validation_blocks_path_traversal_and_http_injection() {

@@ -446,7 +446,7 @@ export class DiagnosticUpload {
 
   static async upload(events: string[], appVersion: string = '1.0.0'): Promise<DiagnosticUploadResult> {
     const nowSec = Math.floor(Date.now() / 1000);
-    const structured: DiagnosticEvent[] = [];
+    const structured = DiagnosticUpload.loadEvents(DiagnosticUpload.filesDir);
     for (let i = 0; i < events.length; i++) {
       const raw = events[i].trim();
       if (!raw) continue;
@@ -460,18 +460,7 @@ export class DiagnosticUpload {
       });
     }
     if (structured.length === 0) {
-      const stored = DiagnosticUpload.loadEvents(DiagnosticUpload.filesDir);
-      if (stored.length > 0) {
-        for (let i = 0; i < stored.length; i++) {
-          structured.push(stored[i]);
-        }
-      } else {
-        structured.push({
-          time: nowSec,
-          code: 'app.start',
-          level: 'info'
-        });
-      }
+      structured.push({ time: nowSec, code: 'app.start', level: 'info' });
     }
 
     const body = DiagnosticUpload.buildBoundedBody('harmony-client', appVersion || '1.0.0', structured);

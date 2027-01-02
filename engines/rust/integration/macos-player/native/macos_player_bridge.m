@@ -170,6 +170,7 @@ typedef struct PLWindowHandle PLWindowHandle;
 @property (nonatomic, copy) NSString *markedTextBuf;
 @property (nonatomic, assign) BOOL mouseCaptured;
 @property (nonatomic, assign) CVPixelBufferRef displayedPixelBuffer;
+@property (nonatomic, strong) NSCursor *styledCursor;
 @property (nonatomic, assign) double relAccumX;
 @property (nonatomic, assign) double relAccumY;
 @property (nonatomic, assign) double scrollAccumX;
@@ -198,6 +199,11 @@ struct PLWindowHandle {
     _Atomic uint64_t video_dims;
     _Atomic int32_t zoom_percent;
     int32_t cursor_shape;
+    int32_t cursor_scale;
+    bool local_cursor;
+    bool compact;
+    NSRect normal_frame;
+    NSInteger normal_level;
     _Atomic int32_t mic_state;
     _Atomic bool mic_available;
     bool desktop_mouse_mode;
@@ -324,6 +330,8 @@ static void pl_layout_hud(PLPlayerView *view) {
     pl_layout_hud_with_bar(view, barFrame);
 }
 
+static void pl_sync_system_keys_tap(PLWindowHandle *h);
+
 @implementation PLWindowDelegate
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     (void)sender;
@@ -428,6 +436,7 @@ static int32_t pl_modifier_down_from_event(uint16_t keyCode, NSEventModifierFlag
     (void)notification;
     if (!self.owner) return;
     self.owner->fullscreen = true;
+    pl_sync_system_keys_tap(self.owner);
     if (self.owner->view) {
         NSRect bounds = self.owner->view.bounds;
         NSRect backing = [self.owner->view convertRectToBacking:bounds];
@@ -456,6 +465,7 @@ static int32_t pl_modifier_down_from_event(uint16_t keyCode, NSEventModifierFlag
     (void)notification;
     if (!self.owner) return;
     self.owner->fullscreen = false;
+    pl_sync_system_keys_tap(self.owner);
     if (self.owner->view) {
         NSRect bounds = self.owner->view.bounds;
         NSRect backing = [self.owner->view convertRectToBacking:bounds];
@@ -476,7 +486,6 @@ static int32_t pl_modifier_down_from_event(uint16_t keyCode, NSEventModifierFlag
 }
 
 static void pl_sync_auto_mouse_capture(PLWindowHandle *h);
-static void pl_sync_system_keys_tap(PLWindowHandle *h);
 
 - (void)windowDidBecomeKey:(NSNotification *)notification {
     (void)notification;
@@ -1707,13 +1716,24 @@ static NSButton *pl_make_pill_button(NSString *title, id target, SEL action, BOO
     }
     // Forward Cmd+<key> shortcuts directly to the remote host when the player view is active.
     // Without this, AppKit checks mainMenu or beeps and drops the event before keyDown:.
-    if (hasCmd && self.owner && !self.owner->view_only && self.window.isKeyWindow &&
+    if (hasCmd && self.owner && self.window.isKeyWindow &&
         self.window.firstResponder == self) {
         BOOL isLocalAppChord = (!hasCtrl && !hasOpt && !hasShift) &&
             (event.keyCode == 0x0C /* Q */ || event.keyCode == 0x04 /* H */ || event.keyCode == 0x2E /* M */);
         BOOL captureActive = (self.owner->capture_system_keys_mode == 2) ||
             (self.owner->capture_system_keys_mode == 1 && self.owner->fullscreen);
-        if (!isLocalAppChord || captureActive) {
+        if (isLocalAppChord && (!captureActive || self.owner->view_only)) {
+            // PiuLinkStream has no application menu to handle these equivalents.
+            if (!event.isARepeat) {
+                switch (event.keyCode) {
+                    case 0x0C: [self.window performClose:nil]; break;
+                    case 0x04: [NSApp hide:nil]; break;
+                    case 0x2E: [self.window miniaturize:nil]; break;
+                }
+            }
+            return YES;
+        }
+        if (!self.owner->view_only) {
             [self keyDown:event];
             return YES;
         }
@@ -1938,6 +1958,27 @@ static NSCursor *pl_cursor_for_shape(int32_t shape) {
     }
 }
 
+static NSCursor *pl_window_cursor(PLWindowHandle *h) {
+    if (!h || !h->view) return NSCursor.arrowCursor;
+    if (h->view.styledCursor) return h->view.styledCursor;
+    NSCursor *base = pl_cursor_for_shape(h->cursor_shape);
+    if (h->local_cursor && h->cursor_scale == 100) return base;
+    CGFloat factor = h->cursor_scale / 100.0;
+    NSImage *image = h->local_cursor ? [base.image copy] : [[NSImage alloc] initWithSize:NSMakeSize(1, 1)];
+    NSPoint hotSpot = NSZeroPoint;
+    if (h->local_cursor) {
+        image.size = NSMakeSize(MAX(1, base.image.size.width * factor), MAX(1, base.image.size.height * factor));
+        hotSpot = NSMakePoint(base.hotSpot.x * factor, base.hotSpot.y * factor);
+    } else {
+        // Transparent cursor is scoped to this view. Avoid unbalanced global hide/unhide.
+        [image lockFocus];
+        NSRectFillUsingOperation(NSMakeRect(0, 0, 1, 1), NSCompositingOperationClear);
+        [image unlockFocus];
+    }
+    h->view.styledCursor = [[NSCursor alloc] initWithImage:image hotSpot:hotSpot];
+    return h->view.styledCursor;
+}
+
 - (NSRect)videoContentRectForWidth:(int32_t)raw_vw height:(int32_t)raw_vh {
     NSRect b = self.bounds;
     double bw = b.size.width > 1.0 ? b.size.width : 1.0;
@@ -1987,7 +2028,7 @@ static NSCursor *pl_cursor_for_shape(int32_t shape) {
                 return;
             }
         }
-        [pl_cursor_for_shape(self.owner->cursor_shape) set];
+        [pl_window_cursor(self.owner) set];
         int32_t loaded_vw = 0;
         int32_t loaded_vh = 0;
         pl_load_video_dims(self.owner, &loaded_vw, &loaded_vh);
@@ -2026,6 +2067,7 @@ static NSCursor *pl_cursor_for_shape(int32_t shape) {
 static void pl_sync_auto_mouse_capture(PLWindowHandle *h);
 
 - (void)mouseDown:(NSEvent *)event {
+    if ([self isEventInToolbar:event]) return;
     if (self.owner) {
         self.owner->ungrab_chord_tainted = true;
         if (self.owner->auto_capture_escaped ||
@@ -2034,7 +2076,6 @@ static void pl_sync_auto_mouse_capture(PLWindowHandle *h);
             pl_sync_auto_mouse_capture(self.owner);
         }
     }
-    if ([self isEventInToolbar:event]) return;
     if (!self.mouseCaptured) {
         [self emitMouseMove:event];
     }
@@ -2047,12 +2088,12 @@ static void pl_sync_auto_mouse_capture(PLWindowHandle *h);
     pl_push_event(self.owner, ev);
 }
 - (void)rightMouseDown:(NSEvent *)event {
+    if ([self isEventInToolbar:event]) return;
     if (self.owner && (self.owner->auto_capture_escaped ||
             (!self.owner->mouse_captured && self.owner->cursor_shape == 14))) {
         self.owner->auto_capture_escaped = false;
         pl_sync_auto_mouse_capture(self.owner);
     }
-    if ([self isEventInToolbar:event]) return;
     if (!self.mouseCaptured) {
         [self emitMouseMove:event];
     }
@@ -2122,6 +2163,8 @@ PLWindowHandle *pl_window_create(const char *title_utf8, int32_t width, int32_t 
         atomic_init(&h->zoom_percent, 100);
         h->last_flags = (uint32_t)([NSEvent modifierFlags] & NSEventModifierFlagCapsLock);
         h->cursor_shape = 0;
+        h->cursor_scale = 100;
+        h->local_cursor = true;
         atomic_init(&h->mic_state, 0);
         atomic_init(&h->mic_available, true);
         h->desktop_mouse_mode = desktop_mouse;
@@ -2250,7 +2293,15 @@ int32_t pl_window_poll_events(PLWindowHandle *h, PLWindowEvent *out_buf, int32_t
                                         untilDate:[NSDate distantPast]
                                            inMode:NSDefaultRunLoopMode
                                           dequeue:YES]) != nil) {
-            [NSApp sendEvent:ev];
+            // AppKit drops key-up while Command is down. Deliver it once to the
+            // focused player only. Reserved keys consumed by our tap never reach this queue.
+            if (ev.type == NSEventTypeKeyUp && (ev.modifierFlags & NSEventModifierFlagCommand)
+                && h->window.isKeyWindow && h->view && h->window.firstResponder == h->view
+                && (!ev.window || ev.window == h->window)) {
+                [h->view keyUp:ev];
+            } else {
+                [NSApp sendEvent:ev];
+            }
         }
         [NSApp updateWindows];
         if (h->window && h->view && h->view.barController && !h->mouse_captured) {
@@ -2401,13 +2452,22 @@ static void pl_sync_auto_mouse_capture(PLWindowHandle *h) {
     }
 }
 
+void pl_window_set_cursor_style(PLWindowHandle *h, bool visible, int32_t scale) {
+    if (!h || !h->view) return;
+    h->local_cursor = visible;
+    h->cursor_scale = MAX(1, MIN(200, scale));
+    h->view.styledCursor = nil;
+    if (!h->mouse_captured && h->window.isKeyWindow) [pl_window_cursor(h) set];
+}
+
 void pl_window_set_cursor_shape(PLWindowHandle *h, int32_t shape) {
     if (!h || !h->view) return;
     if (h->cursor_shape == shape) return;
     h->cursor_shape = shape;
+    h->view.styledCursor = nil;
     pl_sync_auto_mouse_capture(h);
     if (!h->mouse_captured) {
-        [pl_cursor_for_shape(shape) set];
+        [pl_window_cursor(h) set];
     }
 }
 
@@ -2424,6 +2484,31 @@ bool pl_window_is_focused(PLWindowHandle *h) {
     return h->window.isKeyWindow || h->window.isMainWindow;
 }
 
+void pl_window_set_fullscreen(PLWindowHandle *h, bool value) {
+    if (!h || !h->window) return;
+    if (((h->window.styleMask & NSWindowStyleMaskFullScreen) != 0) != value) {
+        [h->window toggleFullScreen:nil];
+    }
+}
+
+void pl_window_set_compact(PLWindowHandle *h, bool value) {
+    if (!h || !h->window || h->compact == value || h->fullscreen) return;
+    h->compact = value;
+    if (value) {
+        h->normal_frame = h->window.frame;
+        h->normal_level = h->window.level;
+        NSRect area = (h->window.screen ?: NSScreen.mainScreen).visibleFrame;
+        CGFloat width = MIN(480, NSWidth(area) * 0.45);
+        CGFloat height = width * NSHeight(h->normal_frame) / MAX(1, NSWidth(h->normal_frame));
+        NSRect frame = NSMakeRect(NSMaxX(area) - width - 16, NSMinY(area) + 16, width, height);
+        h->window.level = NSFloatingWindowLevel;
+        [h->window setFrame:[h->window constrainFrameRect:frame toScreen:h->window.screen] display:YES];
+    } else {
+        h->window.level = h->normal_level;
+        [h->window setFrame:h->normal_frame display:YES];
+    }
+}
+
 void pl_window_toggle_fullscreen(PLWindowHandle *h) {
     if (!h || !h->window) return;
     [h->window toggleFullScreen:nil];
@@ -2438,7 +2523,7 @@ static void pl_release_mouse_capture(PLWindowHandle *h, bool openToolbar) {
     h->view.mouseCaptured = NO;
     CGAssociateMouseAndMouseCursorPosition(true);
     [NSCursor unhide];
-    [pl_cursor_for_shape(h->cursor_shape) set];
+    [pl_window_cursor(h) set];
     if (h->view.barController) {
         [h->view.barController syncLabels];
         if (openToolbar) {

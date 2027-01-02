@@ -674,7 +674,7 @@
     <string name="perf_mode_detail">content adaptive %1$s</string>
     <string name="invalid_resolution_error">Invalid resolution (must be even numbers between 320x240 and 8192x8192)</string>
     <string name="invalid_fps_error">Invalid frame rate (must be between 24 and 240 FPS)</string>
-    <string name="custom_port_invalid_toast">Invalid port (enter 0 for default or 1024–65535)</string>
+    <string name="custom_port_invalid_toast">Invalid port (enter 0 for default or 1024–65514)</string>
     <string name="right_dock_config_corrupt">Right dock button config was corrupted and reset; backup kept</string>
     <string name="right_dock_max_items">Maximum 12 buttons</string>
     <string name="right_dock_restored_left_handle">Restored left menu button so the menu stays accessible</string>
@@ -733,5 +733,27 @@
     <string name="stream_toast_gyro_mouse_on">Gyro mouse enabled</string>
     <string name="stream_toast_gyro_mouse_off">Gyro mouse disabled</string>
     <string name="stream_toast_gyro_mouse_unavailable">This device does not have a gyroscope sensor</string>
+    <string name="title_checkbox_native_multi_touch">Native multi-touch passthrough</string>
+    <string name="summary_checkbox_native_multi_touch">Forward native 10-point Windows multi-touch when Trackpad mode is off (two-finger gestures are handled by the remote PC)</string>
+    <string name="title_checkbox_osc_right_stick_mouse_look">Virtual right stick mouse look</string>
+    <string name="summary_checkbox_osc_right_stick_mouse_look">When on-screen gamepad is enabled, use the right stick to move the mouse for camera look or desktop control</string>
+    <string name="hero_err_empty_code">Enter a 9-digit remote code or host address</string>
+    <string name="hero_err_resolve_failed">Could not resolve remote code. Make sure PiuLink Host is running on the PC.</string>
+    <string name="hero_err_incomplete_data">Remote code server returned incomplete data. Try again shortly.</string>
+    <string name="hero_err_invalid_host_key">Remote code lacks a valid host identity fingerprint. Update PiuLink Host or scan its QR invitation.</string>
+    <string name="hero_err_http_code">Remote code service returned HTTP %1$d</string>
+    <string name="hero_err_network">Network error while resolving remote code</string>
+    <string name="hero_err_code_not_found">9-digit remote code not found. Check that the host PC is online.</string>
+    <string name="matte_err_external_url">Unable to open external link</string>
+    <string name="transfer_permanent_trust_required">On the computer, mark this device as permanently trusted before browsing or downloading files.</string>
+    <string name="joint_upload_sent">Host received the diagnostic request.</string>
+    <string name="joint_upload_offline">No paired host route available. Host report skipped.</string>
+    <string name="joint_upload_failed">The host did not confirm the diagnostic request.</string>
+    <string name="transfer_session_only">On this Android version, file transfers need authorization again after the app process exits.</string>
+    <string name="reconnect_quit_confirm">Reconnection stopped. End the current app on the host? Unsaved progress may be lost.</string>
+    <string name="reconnect_quit_host">End host session</string>
+    <string name="reconnect_leave_only">Leave only</string>
+    <string name="file_send_channel">Sending files</string>
+    <string name="file_send_active">Sending files to your computer</string>
 </resources>
 

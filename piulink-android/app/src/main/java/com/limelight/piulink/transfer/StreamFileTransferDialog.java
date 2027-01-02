@@ -35,7 +35,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * - Browse PC folders (Desktop, Downloads, Documents, Drives) and download files to Download/PiuLink
  */
 public final class StreamFileTransferDialog {
-    private static final ExecutorService IO_EXEC = Executors.newSingleThreadExecutor();
+
 
     private StreamFileTransferDialog() {}
 
@@ -49,6 +49,8 @@ public final class StreamFileTransferDialog {
         Handler main = new Handler(Looper.getMainLooper());
         AtomicBoolean closed = new AtomicBoolean(false);
         AtomicReference<Future<?>> activeTask = new AtomicReference<>();
+        AtomicReference<android.os.CancellationSignal> activeSignal = new AtomicReference<>();
+        ExecutorService io = Executors.newSingleThreadExecutor();
         int dp8 = dp(activity, 8);
         int dp12 = dp(activity, 12);
 
@@ -101,26 +103,34 @@ public final class StreamFileTransferDialog {
         listView.setAdapter(adapter);
 
         final String[] currentParent = {null};
-        java.util.function.Consumer<Runnable> postUi = task -> main.post(() -> {
-            if (!closed.get() && !activity.isFinishing() && !activity.isDestroyed()) {
-                task.run();
-            }
-        });
-        java.util.function.Consumer<Runnable> submitIo = task -> {
+        Runnable cancelActive = () -> {
+            android.os.CancellationSignal signal = activeSignal.getAndSet(null);
+            if (signal != null) signal.cancel();
             Future<?> prev = activeTask.getAndSet(null);
             if (prev != null) prev.cancel(true);
-            if (closed.get()) return;
-            activeTask.set(IO_EXEC.submit(task));
         };
+        java.util.function.Consumer<java.util.function.Consumer<android.os.CancellationSignal>> submitIo = task -> {
+            cancelActive.run();
+            if (closed.get()) return;
+            android.os.CancellationSignal signal = new android.os.CancellationSignal();
+            activeSignal.set(signal);
+            activeTask.set(io.submit(() -> task.accept(signal)));
+        };
+        java.util.function.BiConsumer<android.os.CancellationSignal, Runnable> postUi =
+                (signal, task) -> main.post(() -> {
+                    if (!signal.isCanceled() && !closed.get() && !activity.isFinishing() && !activity.isDestroyed()) {
+                        task.run();
+                    }
+                });
 
         final Runnable loadRoots = () -> {
             pathView.setText(R.string.stream_transfer_roots_hint);
             statusView.setVisibility(View.VISIBLE);
             statusView.setText(R.string.stream_transfer_connecting);
-            submitIo.accept(() -> {
+            submitIo.accept(signal -> {
                 try {
                     List<RemoteFileBrowserClient.RootItem> roots = RemoteFileBrowserClient.listRoots(activity, host, computer);
-                    postUi.accept(() -> {
+                    postUi.accept(signal, () -> {
                         displayItems.clear();
                         rowPayloads.clear();
                         currentParent[0] = null;
@@ -133,7 +143,7 @@ public final class StreamFileTransferDialog {
                         if (roots.isEmpty()) statusView.setText(R.string.stream_transfer_no_roots);
                     });
                 } catch (Exception e) {
-                    postUi.accept(() -> {
+                    postUi.accept(signal, () -> {
                         statusView.setVisibility(View.VISIBLE);
                         statusView.setText(activity.getString(R.string.stream_transfer_load_roots_failed, e.getMessage()));
                     });
@@ -146,11 +156,11 @@ public final class StreamFileTransferDialog {
             pathView.setText(dirPath);
             statusView.setVisibility(View.VISIBLE);
             statusView.setText(R.string.stream_transfer_loading_dir);
-            submitIo.accept(() -> {
+            submitIo.accept(signal -> {
                 try {
                     RemoteFileBrowserClient.DirectoryListing listing =
                             RemoteFileBrowserClient.listDirectory(activity, host, computer, dirPath);
-                    postUi.accept(() -> {
+                    postUi.accept(signal, () -> {
                         displayItems.clear();
                         rowPayloads.clear();
                         currentParent[0] = listing.parent;
@@ -170,7 +180,7 @@ public final class StreamFileTransferDialog {
                         if (listing.entries.isEmpty()) statusView.setText(R.string.stream_transfer_empty_dir);
                     });
                 } catch (Exception e) {
-                    postUi.accept(() -> {
+                    postUi.accept(signal, () -> {
                         statusView.setVisibility(View.VISIBLE);
                         statusView.setText(activity.getString(R.string.stream_transfer_open_dir_failed, e.getMessage()));
                     });
@@ -185,8 +195,8 @@ public final class StreamFileTransferDialog {
                 .create();
         dialog.setOnDismissListener(d -> {
             closed.set(true);
-            Future<?> running = activeTask.getAndSet(null);
-            if (running != null) running.cancel(true);
+            cancelActive.run();
+            io.shutdownNow();
         });
 
         uploadBtn.setOnClickListener(v -> {
@@ -212,7 +222,7 @@ public final class StreamFileTransferDialog {
                     statusView.setVisibility(View.VISIBLE);
                     statusView.setText(activity.getString(R.string.stream_transfer_downloading, fe.name));
                     final long[] lastProgressPostMs = {0L};
-                    submitIo.accept(() -> {
+                    submitIo.accept(signal -> {
                         try {
                             String saved = RemoteFileBrowserClient.downloadToDownloads(
                                     activity, host, computer, fe.path, fe.name,
@@ -223,7 +233,7 @@ public final class StreamFileTransferDialog {
                                             return;
                                         }
                                         lastProgressPostMs[0] = now;
-                                        postUi.accept(() -> {
+                                        postUi.accept(signal, () -> {
                                             if (total > 0) {
                                                 int pct = (int) Math.min(100, (done * 100L) / total);
                                                 statusView.setText(activity.getString(
@@ -233,15 +243,15 @@ public final class StreamFileTransferDialog {
                                                         R.string.stream_transfer_downloading_size, fe.name, formatSize(done)));
                                             }
                                         });
-                                    });
-                            postUi.accept(() -> {
+                                    }, signal);
+                            postUi.accept(signal, () -> {
                                 statusView.setText(activity.getString(R.string.stream_transfer_saved, saved));
                                 Toast.makeText(activity,
                                         activity.getString(R.string.stream_transfer_downloaded_toast, saved),
                                         Toast.LENGTH_LONG).show();
                             });
                         } catch (Exception e) {
-                            postUi.accept(() -> {
+                            postUi.accept(signal, () -> {
                                 statusView.setText(activity.getString(R.string.stream_transfer_download_failed, e.getMessage()));
                                 Toast.makeText(activity,
                                         activity.getString(R.string.stream_transfer_download_failed_toast, e.getMessage()),

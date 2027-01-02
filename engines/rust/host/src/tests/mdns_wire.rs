@@ -92,6 +92,58 @@ fn loopback_and_ipv4_mapped_loopback_listeners_are_never_published() {
     }
 }
 
+#[test]
+fn virtual_and_vpn_adapters_are_filtered_out_while_physical_lan_adapters_are_retained() {
+    const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
+    const IF_TYPE_IEEE80211: u32 = 71;
+
+    // Physical Ethernet & Wi-Fi LAN adapters must be kept.
+    assert!(!is_virtual_or_vpn_adapter(
+        IF_TYPE_ETHERNET_CSMACD,
+        "以太网",
+        "Realtek Gaming 2.5GbE Family Controller",
+        Ipv4Addr::new(192, 168, 1, 8),
+    ));
+    assert!(!is_virtual_or_vpn_adapter(
+        IF_TYPE_IEEE80211,
+        "WLAN",
+        "Intel(R) Wi-Fi 6E AX211 160MHz",
+        Ipv4Addr::new(10, 0, 0, 42),
+    ));
+
+    // Clash Meta TUN, StarVPN, Tailscale, WSL vEthernet, and tunnel/loopback types must be excluded.
+    assert!(is_virtual_or_vpn_adapter(
+        IF_TYPE_ETHERNET_CSMACD,
+        "Meta",
+        "Meta Tunnel",
+        Ipv4Addr::new(198, 18, 0, 1),
+    ));
+    assert!(is_virtual_or_vpn_adapter(
+        IF_TYPE_ETHERNET_CSMACD,
+        "StarVPN",
+        "TAP-Windows Adapter V9",
+        Ipv4Addr::new(192, 168, 188, 2),
+    ));
+    assert!(is_virtual_or_vpn_adapter(
+        IF_TYPE_ETHERNET_CSMACD,
+        "Tailscale",
+        "Tailscale Tunnel",
+        Ipv4Addr::new(100, 70, 102, 126),
+    ));
+    assert!(is_virtual_or_vpn_adapter(
+        IF_TYPE_ETHERNET_CSMACD,
+        "vEthernet (WSL (Hyper-V firewall))",
+        "Hyper-V Virtual Ethernet Adapter",
+        Ipv4Addr::new(192, 168, 160, 1),
+    ));
+    assert!(is_virtual_or_vpn_adapter(
+        IF_TYPE_TUNNEL,
+        "Ethernet 9",
+        "Generic Adapter",
+        Ipv4Addr::new(192, 168, 1, 99),
+    ));
+}
+
 #[derive(Debug)]
 struct Observed {
     instance: String,
@@ -133,7 +185,7 @@ unsafe extern "system" fn observed(
     }
 }
 
-fn resolve(name: &str, timeout: Duration) -> Option<Observed> {
+fn resolve(name: &str, index: u32, timeout: Duration) -> Option<Observed> {
     let mut query = wide(name);
     let mut cancel = DNS_SERVICE_CANCEL::default();
     let id = NEXT_RESOLVE.fetch_add(1, Ordering::Relaxed);
@@ -141,6 +193,7 @@ fn resolve(name: &str, timeout: Duration) -> Option<Observed> {
     *RESOLVER.lock().unwrap() = Some((id, sender));
     let request = DNS_SERVICE_RESOLVE_REQUEST {
         Version: DNS_QUERY_REQUEST_VERSION1,
+        InterfaceIndex: index,
         QueryName: query.as_mut_ptr(),
         pResolveCompletionCallback: Some(observed),
         pQueryContext: id as *mut c_void,
@@ -165,9 +218,10 @@ fn windows_registers_resolves_and_removes_an_ephemeral_service() {
     let name = format!("Piulink-test-{}", uuid::Uuid::new_v4().simple());
     let fqdn = format!("{name}.{SERVICE}");
     let host = format!("{}.local", machine_dns_name());
+    let index = publication_targets(local).unwrap()[0].1;
     let publisher = Publisher::start(name, local).unwrap().unwrap();
     let details =
-        resolve(&fqdn, Duration::from_secs(4)).expect("Windows did not resolve the test service");
+        resolve(&fqdn, index, Duration::from_secs(4)).expect("Windows did not resolve the test service");
     assert!(details
         .instance
         .trim_end_matches('.')
@@ -179,7 +233,7 @@ fn windows_registers_resolves_and_removes_an_ephemeral_service() {
     assert_eq!(details.port, local.port());
     drop(publisher);
     assert!(
-        resolve(&fqdn, Duration::from_secs(2)).is_none(),
+        resolve(&fqdn, index, Duration::from_secs(2)).is_none(),
         "test service still resolves after deregistration"
     );
 }

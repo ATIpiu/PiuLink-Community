@@ -16,9 +16,12 @@ import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+import androidx.core.content.ContextCompat;
 import com.limelight.R;
 import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.piulink.DeviceRemarks;
 import com.limelight.utils.TouchDialog;
+import com.limelight.utils.UiHelper;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -80,65 +83,71 @@ public final class CompanionTerminalSessionDialog {
         // Status banner for async feedback / errors
         statusBanner = new TextView(activity);
         statusBanner.setTextSize(13);
+        statusBanner.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_primary));
         statusBanner.setPadding(dp(10), dp(8), dp(10), dp(8));
         statusBanner.setVisibility(View.GONE);
         root.addView(statusBanner, marginParams(-1, -2, 0, 0, 0, dp(10)));
 
         // Top creation card
-        LinearLayout createCard = makeCard(0x18FFFFFF);
-        TextView createHeader = sectionTitle("新建远程终端");
+        LinearLayout createCard = makeCard();
+        TextView createHeader = sectionTitle(activity.getString(R.string.terminal_new_header));
         createCard.addView(createHeader);
 
+        int primaryText = ContextCompat.getColor(activity, R.color.piulink_text_primary);
         RadioGroup modeGroup = new RadioGroup(activity);
         modeGroup.setOrientation(RadioGroup.HORIZONTAL);
         standardRadio = new RadioButton(activity);
         standardRadio.setId(View.generateViewId());
-        standardRadio.setText("标准模式");
+        standardRadio.setText(R.string.terminal_mode_standard_full);
+        standardRadio.setTextColor(primaryText);
         standardRadio.setChecked(true);
         adminRadio = new RadioButton(activity);
         adminRadio.setId(View.generateViewId());
-        adminRadio.setText("管理员模式");
+        adminRadio.setText(R.string.terminal_mode_admin_full);
+        adminRadio.setTextColor(primaryText);
         adminRadio.setPadding(dp(16), 0, 0, 0);
         modeGroup.addView(standardRadio);
         modeGroup.addView(adminRadio);
         createCard.addView(modeGroup, marginParams(-1, -2, 0, dp(6), 0, dp(4)));
 
         openWindowCheck = new CheckBox(activity);
-        openWindowCheck.setText("同步打开远端终端窗口");
+        openWindowCheck.setText(R.string.terminal_sync_open_window);
+        openWindowCheck.setTextColor(primaryText);
         openWindowCheck.setChecked(true);
         createCard.addView(openWindowCheck, marginParams(-1, -2, 0, dp(2), 0, dp(8)));
 
         createButton = new Button(activity);
-        createButton.setText("新建会话");
+        createButton.setText(R.string.terminal_new_session);
         createButton.setAllCaps(false);
         createButton.setBackgroundResource(R.drawable.bg_dialog_primary);
-        createButton.setTextColor(activity.getResources().getColor(R.color.piulink_on_accent));
+        createButton.setTextColor(ContextCompat.getColor(activity, R.color.piulink_on_accent));
         createButton.setOnClickListener(v -> createSession());
         createCard.addView(createButton, new LinearLayout.LayoutParams(-1, -2));
 
         root.addView(createCard, marginParams(-1, -2, 0, 0, 0, dp(14)));
 
         // Live sessions section
-        root.addView(sectionTitle("运行中会话"), marginParams(-1, -2, 0, 0, 0, dp(6)));
+        root.addView(sectionTitle(activity.getString(R.string.terminal_live_sessions)), marginParams(-1, -2, 0, 0, 0, dp(6)));
         liveContainer = new LinearLayout(activity);
         liveContainer.setOrientation(LinearLayout.VERTICAL);
         root.addView(liveContainer, marginParams(-1, -2, 0, 0, 0, dp(14)));
 
         // History sessions section
-        root.addView(sectionTitle("历史会话"), marginParams(-1, -2, 0, 0, 0, dp(6)));
+        root.addView(sectionTitle(activity.getString(R.string.terminal_history_sessions)), marginParams(-1, -2, 0, 0, 0, dp(6)));
         historyContainer = new LinearLayout(activity);
         historyContainer.setOrientation(LinearLayout.VERTICAL);
         root.addView(historyContainer, new LinearLayout.LayoutParams(-1, -2));
 
-        String titleText = computer != null && !TextUtils.isEmpty(computer.name)
-                ? "远程终端 · " + computer.name
-                : "远程终端";
+        String hostDisplay = computer != null ? DeviceRemarks.displayName(activity, computer) : "";
+        String titleText = !TextUtils.isEmpty(hostDisplay)
+                ? activity.getString(R.string.terminal_dialog_title_host, hostDisplay)
+                : activity.getString(R.string.terminal_dialog_title);
 
         dialog = new TouchDialog(activity)
                 .setTitle(titleText)
                 .setView(scroll)
-                .setNeutralButton("刷新", null)
-                .setNegativeButton("关闭", null)
+                .setNeutralButton(R.string.terminal_refresh, null)
+                .setNegativeButton(R.string.terminal_close, null)
                 .create();
         dialog.setOnShowListener(d -> {
             Button refresh = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
@@ -156,15 +165,15 @@ public final class CompanionTerminalSessionDialog {
         adminRadio.setEnabled(data.supportsAdmin);
         if (!data.supportsAdmin) {
             standardRadio.setChecked(true);
-            adminRadio.setText("管理员模式（此主机不支持）");
+            adminRadio.setText(R.string.terminal_mode_admin_unsupported);
         } else {
-            adminRadio.setText("管理员模式");
+            adminRadio.setText(R.string.terminal_mode_admin_full);
         }
 
         liveContainer.removeAllViews();
         List<CompanionTerminalProtocol.SessionInfo> live = data.liveSessions();
         if (live.isEmpty()) {
-            liveContainer.addView(emptyHint("暂无运行中的终端会话"));
+            liveContainer.addView(emptyHint(activity.getString(R.string.terminal_empty_live)));
         } else {
             for (CompanionTerminalProtocol.SessionInfo session : live) {
                 liveContainer.addView(buildLiveCard(session), marginParams(-1, -2, 0, 0, 0, dp(8)));
@@ -174,7 +183,7 @@ public final class CompanionTerminalSessionDialog {
         historyContainer.removeAllViews();
         List<CompanionTerminalProtocol.SessionInfo> history = data.historySessions();
         if (history.isEmpty()) {
-            historyContainer.addView(emptyHint("暂无历史会话记录"));
+            historyContainer.addView(emptyHint(activity.getString(R.string.terminal_empty_history)));
         } else {
             for (CompanionTerminalProtocol.SessionInfo session : history) {
                 historyContainer.addView(buildHistoryCard(session), marginParams(-1, -2, 0, 0, 0, dp(8)));
@@ -182,17 +191,27 @@ public final class CompanionTerminalSessionDialog {
         }
     }
 
+    private String localizedModeBadge(CompanionTerminalProtocol.SessionInfo session) {
+        return activity.getString(session.isAdmin()
+                ? R.string.terminal_mode_admin
+                : R.string.terminal_mode_standard);
+    }
+
     private View buildLiveCard(CompanionTerminalProtocol.SessionInfo session) {
-        LinearLayout card = makeCard(0x14FFFFFF);
+        LinearLayout card = makeCard();
 
         LinearLayout header = new LinearLayout(activity);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
 
+        int primaryText = ContextCompat.getColor(activity, R.color.piulink_text_primary);
+        int secondaryText = ContextCompat.getColor(activity, R.color.piulink_text_secondary);
+
         TextView idView = new TextView(activity);
         idView.setText("#" + session.shortId);
         idView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         idView.setTextSize(14);
+        idView.setTextColor(primaryText);
         header.addView(idView);
 
         header.addView(modeBadgeView(session), marginParams(-2, -2, dp(8), 0, dp(8), 0));
@@ -200,6 +219,7 @@ public final class CompanionTerminalSessionDialog {
         TextView titleView = new TextView(activity);
         titleView.setText(session.displayTitle());
         titleView.setTextSize(14);
+        titleView.setTextColor(primaryText);
         titleView.setSingleLine(true);
         titleView.setEllipsize(TextUtils.TruncateAt.END);
         header.addView(titleView, new LinearLayout.LayoutParams(0, -2, 1f));
@@ -210,17 +230,17 @@ public final class CompanionTerminalSessionDialog {
         if (!when.isEmpty()) meta.append(when);
         if (session.attachedClients > 0) {
             if (meta.length() > 0) meta.append(" · ");
-            meta.append(session.attachedClients).append(" 端已连接");
+            meta.append(activity.getString(R.string.terminal_clients_attached, session.attachedClients));
         }
         if (session.localWindowOpen) {
             if (meta.length() > 0) meta.append(" · ");
-            meta.append("远端窗口已打开");
+            meta.append(activity.getString(R.string.terminal_remote_window_open));
         }
         if (meta.length() > 0) {
             TextView metaView = new TextView(activity);
             metaView.setText(meta.toString());
             metaView.setTextSize(12);
-            metaView.setAlpha(0.75f);
+            metaView.setTextColor(secondaryText);
             card.addView(metaView, marginParams(-1, -2, 0, dp(4), 0, 0));
         }
 
@@ -230,6 +250,7 @@ public final class CompanionTerminalSessionDialog {
             previewView.setText(preview);
             previewView.setTypeface(Typeface.MONOSPACE);
             previewView.setTextSize(12);
+            previewView.setTextColor(primaryText);
             previewView.setMaxLines(2);
             previewView.setEllipsize(TextUtils.TruncateAt.END);
             previewView.setAlpha(0.85f);
@@ -241,9 +262,9 @@ public final class CompanionTerminalSessionDialog {
         LinearLayout actions = new LinearLayout(activity);
         actions.setOrientation(LinearLayout.HORIZONTAL);
 
-        Button attachBtn = smallActionButton("继续连接", v -> launchSession(session));
-        Button windowBtn = smallActionButton("远端窗口", v -> openRemoteWindow(session));
-        Button stopBtn = smallActionButton("结束", v -> confirmDelete(session, false));
+        Button attachBtn = smallActionButton(activity.getString(R.string.terminal_action_attach), v -> launchSession(session));
+        Button windowBtn = smallActionButton(activity.getString(R.string.terminal_remote_window), v -> openRemoteWindow(session));
+        Button stopBtn = smallActionButton(activity.getString(R.string.terminal_action_end), v -> confirmDelete(session, false));
         actions.addView(attachBtn, new LinearLayout.LayoutParams(0, -2, 1f));
         actions.addView(windowBtn, marginParams(0, -2, dp(6), 0, dp(6), 0, 1f));
         actions.addView(stopBtn, new LinearLayout.LayoutParams(0, -2, 1f));
@@ -253,16 +274,20 @@ public final class CompanionTerminalSessionDialog {
     }
 
     private View buildHistoryCard(CompanionTerminalProtocol.SessionInfo session) {
-        LinearLayout card = makeCard(0x0EFFFFFF);
+        LinearLayout card = makeCard();
 
         LinearLayout header = new LinearLayout(activity);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
 
+        int primaryText = ContextCompat.getColor(activity, R.color.piulink_text_primary);
+        int secondaryText = ContextCompat.getColor(activity, R.color.piulink_text_secondary);
+
         TextView idView = new TextView(activity);
         idView.setText("#" + session.shortId);
         idView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         idView.setTextSize(14);
+        idView.setTextColor(primaryText);
         header.addView(idView);
 
         header.addView(modeBadgeView(session), marginParams(-2, -2, dp(8), 0, dp(8), 0));
@@ -270,6 +295,7 @@ public final class CompanionTerminalSessionDialog {
         TextView titleView = new TextView(activity);
         titleView.setText(session.displayTitle());
         titleView.setTextSize(14);
+        titleView.setTextColor(primaryText);
         titleView.setSingleLine(true);
         titleView.setEllipsize(TextUtils.TruncateAt.END);
         header.addView(titleView, new LinearLayout.LayoutParams(0, -2, 1f));
@@ -277,24 +303,24 @@ public final class CompanionTerminalSessionDialog {
 
         StringBuilder meta = new StringBuilder();
         if (session.exitCode != null) {
-            meta.append("退出码 ").append(session.exitCode);
+            meta.append(activity.getString(R.string.terminal_exit_code_label, session.exitCode));
         } else {
-            meta.append("已结束");
+            meta.append(activity.getString(R.string.terminal_ended_label));
         }
         String when = formatTime(session.lastActiveAtUtc.isEmpty() ? session.createdAtUtc : session.lastActiveAtUtc);
         if (!when.isEmpty()) meta.append(" · ").append(when);
         TextView metaView = new TextView(activity);
         metaView.setText(meta.toString());
         metaView.setTextSize(12);
-        metaView.setAlpha(0.75f);
+        metaView.setTextColor(secondaryText);
         card.addView(metaView, marginParams(-1, -2, 0, dp(4), 0, 0));
 
         card.setOnClickListener(v -> viewTranscript(session));
 
         LinearLayout actions = new LinearLayout(activity);
         actions.setOrientation(LinearLayout.HORIZONTAL);
-        Button viewBtn = smallActionButton("查看记录", v -> viewTranscript(session));
-        Button deleteBtn = smallActionButton("删除", v -> confirmDelete(session, true));
+        Button viewBtn = smallActionButton(activity.getString(R.string.terminal_action_view_log), v -> viewTranscript(session));
+        Button deleteBtn = smallActionButton(activity.getString(R.string.terminal_action_delete), v -> confirmDelete(session, true));
         actions.addView(viewBtn, new LinearLayout.LayoutParams(0, -2, 1f));
         actions.addView(deleteBtn, marginParams(0, -2, dp(6), 0, 0, 0, 1f));
         card.addView(actions, marginParams(-1, -2, 0, dp(8), 0, 0));
@@ -306,9 +332,9 @@ public final class CompanionTerminalSessionDialog {
         if (busy) return;
         String mode = adminRadio.isChecked() ? "admin" : "standard";
         boolean openWindow = openWindowCheck.isChecked();
-        setBusy(true, "admin".equals(mode)
-                ? "正在请求管理员终端，请在电脑上确认 UAC 提示…"
-                : "正在创建远程终端会话…");
+        setBusy(true, activity.getString("admin".equals(mode)
+                ? R.string.terminal_creating_admin
+                : R.string.terminal_creating_standard));
         new Thread(() -> {
             try {
                 CompanionTerminalProtocol.SessionInfo created = CompanionTerminalClient.createSession(
@@ -318,14 +344,16 @@ public final class CompanionTerminalSessionDialog {
                     launchSession(created);
                 });
             } catch (Exception error) {
-                runUi(() -> setBusy(false, error.getMessage() != null ? error.getMessage() : "创建会话失败"));
+                runUi(() -> setBusy(false, error.getMessage() != null
+                        ? error.getMessage()
+                        : activity.getString(R.string.terminal_create_failed)));
             }
         }, "PiuLink Terminal Create").start();
     }
 
     private void refreshSessions() {
         if (busy) return;
-        setBusy(true, "正在刷新会话列表…");
+        setBusy(true, activity.getString(R.string.terminal_refreshing));
         new Thread(() -> {
             try {
                 CompanionTerminalProtocol.SessionListResponse latest =
@@ -336,46 +364,53 @@ public final class CompanionTerminalSessionDialog {
                     renderData();
                 });
             } catch (Exception error) {
-                runUi(() -> setBusy(false, "刷新失败：" + (error.getMessage() != null ? error.getMessage() : error.getClass().getSimpleName())));
+                String detail = error.getMessage() != null ? error.getMessage() : error.getClass().getSimpleName();
+                runUi(() -> setBusy(false, activity.getString(R.string.terminal_refresh_failed, detail)));
             }
         }, "PiuLink Terminal Refresh").start();
     }
 
     private void openRemoteWindow(CompanionTerminalProtocol.SessionInfo session) {
         if (busy) return;
-        setBusy(true, "正在电脑端打开终端窗口 #" + session.shortId + "…");
+        setBusy(true, activity.getString(R.string.terminal_opening_window_id, session.shortId));
         new Thread(() -> {
             try {
                 CompanionTerminalClient.openLocalWindow(
                         activity, host, computer != null ? computer.uuid : null, computer, session.id);
                 runUi(() -> {
                     setBusy(false, null);
-                    Toast.makeText(activity, "已在远端电脑打开终端窗口 #" + session.shortId, Toast.LENGTH_SHORT).show();
+                    Toast.makeText(activity, activity.getString(R.string.terminal_opened_remote_window, session.shortId), Toast.LENGTH_SHORT).show();
                     refreshSessions();
                 });
             } catch (Exception error) {
-                runUi(() -> setBusy(false, "打开远端窗口失败：" + (error.getMessage() != null ? error.getMessage() : "请重试")));
+                String detail = error.getMessage() != null ? error.getMessage() : activity.getString(R.string.terminal_please_retry);
+                runUi(() -> setBusy(false, activity.getString(R.string.terminal_open_remote_window_failed, detail)));
             }
         }, "PiuLink Terminal Window").start();
     }
 
     private void confirmDelete(CompanionTerminalProtocol.SessionInfo session, boolean removeHistory) {
         if (busy) return;
-        String title = removeHistory ? "删除历史会话" : "结束运行中会话";
-        String msg = removeHistory
-                ? "确定要删除历史会话 #" + session.shortId + " 的记录吗？"
-                : "确定要结束远端会话 #" + session.shortId + " 吗？该终端内正在运行的进程将被终止。";
+        String title = activity.getString(removeHistory
+                ? R.string.terminal_confirm_delete_history_title
+                : R.string.terminal_confirm_end_live_title);
+        String msg = activity.getString(removeHistory
+                ? R.string.terminal_confirm_delete_history_msg
+                : R.string.terminal_confirm_end_live_msg, session.shortId);
         new TouchDialog(activity)
                 .setTitle(title)
                 .setMessage(msg)
-                .setPositiveButton(removeHistory ? "删除" : "结束", (d, w) -> deleteSession(session, removeHistory))
+                .setPositiveButton(removeHistory ? R.string.terminal_action_delete : R.string.terminal_action_end,
+                        (d, w) -> deleteSession(session, removeHistory))
                 .setNegativeButton(android.R.string.cancel, null)
                 .show();
     }
 
     private void deleteSession(CompanionTerminalProtocol.SessionInfo session, boolean removeHistory) {
         if (dismissed) return;
-        setBusy(true, removeHistory ? "正在删除历史记录…" : "正在结束会话 #" + session.shortId + "…");
+        setBusy(true, removeHistory
+                ? activity.getString(R.string.terminal_deleting_history)
+                : activity.getString(R.string.terminal_ending_session, session.shortId));
         new Thread(() -> {
             try {
                 CompanionTerminalClient.deleteSession(activity, host, computer, session.id, removeHistory);
@@ -387,14 +422,15 @@ public final class CompanionTerminalSessionDialog {
                     renderData();
                 });
             } catch (Exception error) {
-                runUi(() -> setBusy(false, "操作失败：" + (error.getMessage() != null ? error.getMessage() : "请重试")));
+                String detail = error.getMessage() != null ? error.getMessage() : activity.getString(R.string.terminal_please_retry);
+                runUi(() -> setBusy(false, activity.getString(R.string.terminal_action_failed, detail)));
             }
         }, "PiuLink Terminal Delete").start();
     }
 
     private void viewTranscript(CompanionTerminalProtocol.SessionInfo session) {
         if (busy) return;
-        setBusy(true, "正在读取会话 #" + session.shortId + " 记录…");
+        setBusy(true, activity.getString(R.string.terminal_reading_transcript, session.shortId));
         new Thread(() -> {
             try {
                 CompanionTerminalProtocol.TranscriptResponse transcript =
@@ -405,7 +441,8 @@ public final class CompanionTerminalSessionDialog {
                     showTranscriptDialog(session, text);
                 });
             } catch (Exception error) {
-                runUi(() -> setBusy(false, "读取历史记录失败：" + (error.getMessage() != null ? error.getMessage() : "请重试")));
+                String detail = error.getMessage() != null ? error.getMessage() : activity.getString(R.string.terminal_please_retry);
+                runUi(() -> setBusy(false, activity.getString(R.string.terminal_read_transcript_failed, detail)));
             }
         }, "PiuLink Terminal Transcript").start();
     }
@@ -415,15 +452,17 @@ public final class CompanionTerminalSessionDialog {
         TextView view = new TextView(activity);
         view.setTypeface(Typeface.MONOSPACE);
         view.setTextSize(12);
+        view.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_primary));
         view.setTextIsSelectable(true);
         view.setPadding(dp(16), dp(12), dp(16), dp(12));
-        view.setText(content.isEmpty() ? "（无输出内容）" : content);
+        view.setText(content.isEmpty() ? activity.getString(R.string.terminal_transcript_empty) : content);
         scroll.addView(view);
         new TouchDialog(activity)
-                .setTitle("#" + session.shortId + " [" + session.modeBadge() + "] 历史记录")
+                .setTitle(activity.getString(R.string.terminal_transcript_title,
+                        session.shortId, localizedModeBadge(session)))
                 .setView(scroll)
-                .setPositiveButton("关闭", null)
-                .setNeutralButton("删除记录", (d, w) -> confirmDelete(session, true))
+                .setPositiveButton(R.string.terminal_close, null)
+                .setNeutralButton(R.string.terminal_action_delete_log, (d, w) -> confirmDelete(session, true))
                 .show();
     }
 
@@ -475,12 +514,16 @@ public final class CompanionTerminalSessionDialog {
         return !dismissed && !activityFinishing && !activityDestroyed && dialogShowing;
     }
 
-    private LinearLayout makeCard(int bgColor) {
+    private LinearLayout makeCard() {
         LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(12), dp(10), dp(12), dp(10));
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(bgColor);
+        boolean dark = UiHelper.isDarkThemeResolved(activity);
+        bg.setColor(dark
+                ? 0x16FFFFFF
+                : ContextCompat.getColor(activity, R.color.piulink_surface_secondary));
+        bg.setStroke(Math.max(1, dp(1)), ContextCompat.getColor(activity, R.color.piulink_divider));
         bg.setCornerRadius(dp(10));
         card.setBackground(bg);
         return card;
@@ -490,6 +533,7 @@ public final class CompanionTerminalSessionDialog {
         TextView tv = new TextView(activity);
         tv.setText(text);
         tv.setTextSize(15);
+        tv.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_primary));
         tv.setTypeface(null, Typeface.BOLD);
         return tv;
     }
@@ -498,14 +542,14 @@ public final class CompanionTerminalSessionDialog {
         TextView tv = new TextView(activity);
         tv.setText(text);
         tv.setTextSize(13);
-        tv.setAlpha(0.65f);
+        tv.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_secondary));
         tv.setPadding(dp(4), dp(6), dp(4), dp(6));
         return tv;
     }
 
     private TextView modeBadgeView(CompanionTerminalProtocol.SessionInfo session) {
         TextView badge = new TextView(activity);
-        badge.setText(session.modeBadge());
+        badge.setText(localizedModeBadge(session));
         badge.setTextSize(11);
         badge.setTypeface(null, Typeface.BOLD);
         badge.setPadding(dp(6), dp(2), dp(6), dp(2));
@@ -522,9 +566,12 @@ public final class CompanionTerminalSessionDialog {
         btn.setText(label);
         btn.setAllCaps(false);
         btn.setTextSize(12);
+        btn.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_primary));
+        btn.setBackgroundResource(R.drawable.bg_dialog_choice);
         btn.setMinHeight(0);
         btn.setMinimumHeight(dp(36));
         btn.setPadding(dp(8), dp(4), dp(8), dp(4));
+        btn.setStateListAnimator(null);
         btn.setOnClickListener(listener);
         return btn;
     }

@@ -203,7 +203,7 @@ impl Session {
                     described = true;
                     payload.push_str("a=x-ss-general.featureFlags:0\na=x-ss-general.encryptionSupported:7\na=x-ss-general.encryptionRequested:7\n");
                     let mut described_codecs = self.codecs;
-                    if self.hdr == Some(true) || mode.fps > 120 {
+                    if self.hdr == Some(true) || !mode.av1_supported() {
                         described_codecs.av1 = described_codecs.av1.min(1);
                     }
                     described_codecs.describe(&mut payload);
@@ -290,6 +290,10 @@ impl Session {
                 continue;
             }
             if play {
+                self.capture_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .negotiated_codec = offer.map(|mode| mode.codec);
                 self.control
                     .activate(offer.is_some_and(|mode| mode.codec.is_hdr()));
                 return Ok(offer);
@@ -378,7 +382,7 @@ impl Session {
                     if request.in_place
                         && request.desktop.is_none()
                         && request.target.display == current_display
-                        && !(offer.codec == Codec::Av1 && request.target.fps > 120)
+                        && !(offer.codec == Codec::Av1 && !Mode::from(request.target).av1_supported())
                         && display_active(request.target.display)
                         && capture.reconfigure(
                             request.target.width,
@@ -608,8 +612,8 @@ impl Session {
         display_active: &impl Fn(u32) -> bool,
         desktop_modes: &mut display_modes::Leases,
     ) -> Option<CaptureSwitch> {
-        if offer.codec == Codec::Av1 && request.target.fps > 120 {
-            request.finish(Err(DisplaySwitchError::OutputUnavailable));
+        if offer.codec == Codec::Av1 && !Mode::from(request.target).av1_supported() {
+            request.finish(Err(DisplaySwitchError::InvalidMode));
             return None;
         }
         if self.stop.load(Ordering::Acquire) || Instant::now() >= request.deadline {

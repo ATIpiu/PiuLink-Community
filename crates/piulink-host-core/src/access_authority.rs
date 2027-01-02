@@ -318,6 +318,8 @@ pub struct DeviceAccessAuthority {
     last_approval_decision: Option<(Uuid, bool)>,
     revocation_epoch: Arc<AtomicU64>,
     password_epoch: Arc<AtomicU64>,
+    temp_password_epoch: Arc<AtomicU64>,
+    peer_revocation_epochs: Mutex<HashMap<String, u64>>,
 }
 
 impl DeviceAccessAuthority {
@@ -417,6 +419,8 @@ impl DeviceAccessAuthority {
             last_approval_decision: None,
             revocation_epoch: Arc::new(AtomicU64::new(0)),
             password_epoch: Arc::new(AtomicU64::new(0)),
+            temp_password_epoch: Arc::new(AtomicU64::new(0)),
+            peer_revocation_epochs: Mutex::new(HashMap::new()),
         };
         if need_persist_temp {
             let _ = authority.persist();
@@ -594,6 +598,9 @@ impl DeviceAccessAuthority {
         self.state.temp_password = Some((*self.temp_password).clone());
         self.state.temp_password_updated_at_epoch_secs = now_epoch_secs();
         let _ = self.persist();
+        self.prune_untrusted_devices_from_sidecars(false);
+        self.temp_password_epoch.fetch_add(1, Ordering::Release);
+        self.revocation_epoch.fetch_add(1, Ordering::Release);
         (*self.temp_password).clone()
     }
 
@@ -609,6 +616,9 @@ impl DeviceAccessAuthority {
         self.state.temp_password = Some(trimmed.to_string());
         self.state.temp_password_updated_at_epoch_secs = now_epoch_secs();
         self.persist()?;
+        self.prune_untrusted_devices_from_sidecars(false);
+        self.temp_password_epoch.fetch_add(1, Ordering::Release);
+        self.revocation_epoch.fetch_add(1, Ordering::Release);
         Ok(trimmed.to_string())
     }
 
@@ -641,6 +651,21 @@ impl DeviceAccessAuthority {
     pub fn reload_from_disk(&mut self) {
         if let Ok(raw) = fs::read_to_string(&self.path) {
             if let Ok(parsed) = serde_json::from_str::<PersistedAuthorityState>(&raw) {
+                let pwd_changed = parsed.password_hash != self.state.password_hash
+                    || parsed.password_salt != self.state.password_salt;
+                let temp_changed = parsed.temp_password != self.state.temp_password
+                    || parsed.temp_password_updated_at_epoch_secs
+                        != self.state.temp_password_updated_at_epoch_secs;
+                let mut revoked_fps = Vec::new();
+                for old_dev in &self.state.devices {
+                    let still_present_and_same = parsed.devices.iter().any(|d| {
+                        d.fingerprint.eq_ignore_ascii_case(&old_dev.fingerprint)
+                            && (!old_dev.trusted || d.trusted)
+                    });
+                    if !still_present_and_same {
+                        revoked_fps.push(old_dev.fingerprint.to_ascii_uppercase());
+                    }
+                }
                 if let Some(tp) = parsed
                     .temp_password
                     .as_deref()
@@ -650,6 +675,24 @@ impl DeviceAccessAuthority {
                     self.temp_password = Zeroizing::new(tp.to_string());
                 }
                 self.state = parsed;
+                if pwd_changed {
+                    self.password_epoch.fetch_add(1, Ordering::Release);
+                    self.revocation_epoch.fetch_add(1, Ordering::Release);
+                }
+                if temp_changed {
+                    self.temp_password_epoch.fetch_add(1, Ordering::Release);
+                    self.revocation_epoch.fetch_add(1, Ordering::Release);
+                }
+                if !revoked_fps.is_empty() {
+                    let rev = self.revocation_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                    let mut map = self
+                        .peer_revocation_epochs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for fp in revoked_fps {
+                        map.insert(fp, rev);
+                    }
+                }
             }
         }
         let _ = self.sync_runtime_host_identity();
@@ -837,6 +880,7 @@ impl DeviceAccessAuthority {
             dev.trusted = false;
         }
         self.persist()?;
+        self.prune_untrusted_devices_from_sidecars(true);
         self.password_epoch.fetch_add(1, Ordering::Release);
         self.revocation_epoch.fetch_add(1, Ordering::Release);
         Ok(())
@@ -863,6 +907,7 @@ impl DeviceAccessAuthority {
             dev.trusted = false;
         }
         self.persist()?;
+        self.prune_untrusted_devices_from_sidecars(true);
         self.password_epoch.fetch_add(1, Ordering::Release);
         self.revocation_epoch.fetch_add(1, Ordering::Release);
         Ok(())
@@ -884,6 +929,7 @@ impl DeviceAccessAuthority {
             dev.trusted = false;
         }
         self.persist()?;
+        self.prune_untrusted_devices_from_sidecars(true);
         self.password_epoch.fetch_add(1, Ordering::Release);
         self.revocation_epoch.fetch_add(1, Ordering::Release);
         Ok(())
@@ -898,6 +944,63 @@ impl DeviceAccessAuthority {
     /// Monotonically incremented whenever the host password is changed or cleared.
     pub fn password_epoch(&self) -> Arc<AtomicU64> {
         self.password_epoch.clone()
+    }
+
+    /// Monotonically incremented whenever the temporary password is rotated or modified.
+    pub fn temp_password_epoch(&self) -> Arc<AtomicU64> {
+        self.temp_password_epoch.clone()
+    }
+
+    /// Returns `(password_epoch, temp_password_epoch, peer_revocation_epoch)` for binding
+    /// and validating ephemeral 2-hour Companion mTLS grants.
+    pub fn current_auth_epochs(&self, fingerprint: &str) -> (u64, u64, u64) {
+        let pwd = self.password_epoch.load(Ordering::Acquire);
+        let temp = self.temp_password_epoch.load(Ordering::Acquire);
+        let key = fingerprint.trim().to_ascii_uppercase();
+        let peer_rev = self
+            .peer_revocation_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied()
+            .unwrap_or(0);
+        (pwd, temp, peer_rev)
+    }
+
+    fn record_peer_revocation(&self, fingerprint: &str) {
+        let rev = self.revocation_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut map = self
+            .peer_revocation_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert(fingerprint.trim().to_ascii_uppercase(), rev);
+    }
+
+    /// Prunes untrusted device certificates from sibling `state.json` (and `file-transfer.json`
+    /// when `clear_all` is true) so revoked / password-rotated devices cannot bypass `:48011`
+    /// or resume `:48984/launch` using stale certificates.
+    fn prune_untrusted_devices_from_sidecars(&self, clear_all_untrusted_in_state_json: bool) {
+        let Some(dir) = self.path.parent() else {
+            return;
+        };
+        let state_json = dir.join("state.json");
+        let ft_json = dir.join("file-transfer.json");
+        if clear_all_untrusted_in_state_json {
+            let trusted_fps: Vec<String> = self
+                .state
+                .devices
+                .iter()
+                .filter(|d| d.trusted)
+                .map(|d| d.fingerprint.to_ascii_uppercase())
+                .collect();
+            let _ = retain_only_trusted_in_state_json(&state_json, &trusted_fps);
+        }
+        for dev in &self.state.devices {
+            if !dev.trusted {
+                let _ = prune_paired_state_json(&state_json, &dev.fingerprint);
+                let _ = prune_file_transfer_peer(&ft_json, &dev.fingerprint);
+            }
+        }
     }
 
     pub fn invite_enabled(&self) -> bool {
@@ -976,7 +1079,6 @@ impl DeviceAccessAuthority {
     }
 
     pub fn rotate_invite(&mut self) -> Result<String> {
-        let _ = self.sync_runtime_host_identity();
         let prev_revoke = if self.state.invite_enabled {
             self.state
                 .owner_token
@@ -985,6 +1087,7 @@ impl DeviceAccessAuthority {
         } else {
             None
         };
+        let _ = self.sync_runtime_host_identity();
         let mut owner_bytes = Zeroizing::new([0u8; 32]);
         rand::thread_rng().fill_bytes(&mut *owner_bytes);
         let owner_hex = hex_lower(&*owner_bytes);
@@ -1218,12 +1321,11 @@ impl DeviceAccessAuthority {
         dev.trusted = trusted;
         self.persist()?;
         if !trusted {
-            let _ = self
-                .path
-                .parent()
-                .map(|dir| prune_file_transfer_peer(&dir.join("file-transfer.json"), fingerprint))
-                .transpose()?;
-            self.revocation_epoch.fetch_add(1, Ordering::Release);
+            if let Some(dir) = self.path.parent() {
+                let _ = prune_paired_state_json(&dir.join("state.json"), fingerprint);
+                let _ = prune_file_transfer_peer(&dir.join("file-transfer.json"), fingerprint)?;
+            }
+            self.record_peer_revocation(fingerprint);
         }
         Ok(DeviceOutcome::Changed)
     }
@@ -1250,7 +1352,7 @@ impl DeviceAccessAuthority {
             .transpose()?
             .unwrap_or(false);
         if removed_from_authority || removed_from_state_json || removed_from_file_transfer {
-            self.revocation_epoch.fetch_add(1, Ordering::Release);
+            self.record_peer_revocation(fingerprint);
             Ok(DeviceOutcome::Changed)
         } else {
             Ok(DeviceOutcome::Declined)
@@ -1275,6 +1377,53 @@ fn is_generic_device_name(name: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("piulink")
         || trimmed.eq_ignore_ascii_case("unknown")
         || trimmed == "未知设备"
+}
+
+/// Retains only certificates whose DER SHA-256 or SPKI SHA-256 is in `trusted_upper_fps`.
+fn retain_only_trusted_in_state_json(
+    state_json_path: &std::path::Path,
+    trusted_upper_fps: &[String],
+) -> Result<bool> {
+    if !state_json_path.is_file() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(state_json_path)?;
+    let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(false);
+    };
+    let Some(devices) = json
+        .get_mut("root")
+        .and_then(|r| r.get_mut("named_devices"))
+        .and_then(|d| d.as_array_mut())
+    else {
+        return Ok(false);
+    };
+    let before = devices.len();
+    devices.retain(|dev| {
+        let Some(pem) = dev.get("cert").and_then(|c| c.as_str()) else {
+            return false;
+        };
+        let mut cursor = std::io::Cursor::new(pem.as_bytes());
+        let Some(Ok(cert)) = rustls_pemfile::certs(&mut cursor).next() else {
+            return false;
+        };
+        let cert_fp = crate::tls_identity::compute_cert_sha256_upper(&cert);
+        if trusted_upper_fps.iter().any(|t| t.eq_ignore_ascii_case(&cert_fp)) {
+            return true;
+        }
+        if let Ok(spki_fp) = crate::tls_identity::compute_spki_sha256_upper(&cert) {
+            if trusted_upper_fps.iter().any(|t| t.eq_ignore_ascii_case(&spki_fp)) {
+                return true;
+            }
+        }
+        false
+    });
+    if devices.len() == before {
+        return Ok(false);
+    }
+    let bytes = serde_json::to_vec_pretty(&json)?;
+    atomic_write(state_json_path, &bytes)?;
+    Ok(true)
 }
 
 /// Removes any client certificate matching `fingerprint` (by SHA-256 of DER cert

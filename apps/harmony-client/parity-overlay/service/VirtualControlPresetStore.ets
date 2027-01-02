@@ -294,7 +294,7 @@ export function parseKeysPresetData(data: string): KeysLayoutPresetData | null {
       rawCategory === 'tactical' ||
       rawCategory === 'sandbox'
     ) {
-      category = rawCategory;
+      category = rawCategory as 'arpg' | 'souls' | 'mmo' | 'tactical' | 'sandbox';
     }
     const description = typeof parsed['description'] === 'string' ? (parsed['description'] as string) : '';
     const wasdEnabled = parsed['wasdEnabled'] === undefined ? true : Boolean(parsed['wasdEnabled']);
@@ -305,7 +305,7 @@ export function parseKeysPresetData(data: string): KeysLayoutPresetData | null {
     const buttons: VirtualKeyPresetButton[] = [];
     const rawButtons = parsed['buttons'];
     if (Array.isArray(rawButtons)) {
-      for (const entry of rawButtons) {
+      for (const entry of rawButtons as Object[]) {
         if (!entry || typeof entry !== 'object') continue;
         const item = entry as Record<string, Object>;
         if (typeof item['label'] !== 'string') continue;

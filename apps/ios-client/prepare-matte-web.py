@@ -44,6 +44,8 @@ def apply_glass_preview(html: str) -> str:
     )
     html = html[:new_connection_start] + new_connection + html[new_connection_end:]
 
+    # The dashboard and the empty device list use the same scan state as New Connection.
+    html = html.replace("openModal('discovering'); if(native()) native().refreshDiscovery();", "startIOSDiscovery()")
     discovery_end = html.index("  if (state.modal === 'pairing') {", new_connection_start)
     discovery_start = html.index("  if (state.modal === 'discovering') {", new_connection_start)
     html = html[:discovery_start] + '''  if (state.modal === 'discovering') {
@@ -145,18 +147,37 @@ function openModal(kind) {''', "openModal")
 """,
         "settings defaults",
     )
+    # The shared page now provides compact, localized placeholders on both platforms.
+    # Prevent floating #home-scroll-cue from overlapping visible device rows & connect buttons
+    html = replace_once(
+        html,
+        "  const bottomBar = scroller.querySelector('.p-mobile-bottom-bar');\n"
+        "  const barBelowFold = !bottomBar || (bottomBar.getBoundingClientRect().top >= scroller.getBoundingClientRect().bottom - 20);\n"
+        "  const hasMore = overflow > 72 && barBelowFold;\n"
+        "  const nearTop = scroller.scrollTop < 24;\n"
+        "  const visible = hasMore && nearTop;",
+        "  const scrollerBottom = scroller.getBoundingClientRect().bottom;\n"
+        "  const bottomBar = scroller.querySelector('.p-mobile-bottom-bar');\n"
+        "  const barBelowFold = !bottomBar || (bottomBar.getBoundingClientRect().top >= scrollerBottom - 20);\n"
+        "  const devicesSec = document.getElementById('home-devices-section');\n"
+        "  const devicesVisibleAboveFold = devicesSec && devicesSec.getBoundingClientRect().top < scrollerBottom - 24;\n"
+        "  const hasMore = overflow > 72 && barBelowFold && !devicesVisibleAboveFold;\n"
+        "  const nearTop = scroller.scrollTop < 24;\n"
+        "  const visible = hasMore && nearTop;",
+        "updateHomeScrollCue non-overlapping",
+    )
     # Match V6.6 mobile home bottom status strip (16_mobile_home_pcview_v3.jpg):
     # "✓ 本机自查正常 (VideoToolbox 硬解) · 上传日志反馈"
     html = replace_once(
         html,
         """      <div class="p-mobile-feedback-row">
-        <button class="p-btn p-secondary p-feedback-pill pl-interactive" type="button" onclick="if(native()) native().openLogs();">${ico('upload', 15)}<span>上传日志反馈</span></button>
+        <button class="p-btn p-secondary p-feedback-pill pl-interactive" type="button" onclick="if(native()) native().openLogs();">${ico('upload', 15)}<span>${tr('上传日志反馈', 'Upload logs & feedback')}</span></button>
       </div>""",
         """      <div class="p-mobile-feedback-row">
         <div class="p-ios-home-status">
           <button class="p-ios-selfcheck-btn" type="button" onclick="openModal('ios_self_check')"><span class="p-ios-check-ok">✓</span><span>本机自查正常 (VideoToolbox 硬解)</span></button>
           <span aria-hidden="true">·</span>
-          <button type="button" onclick="if(native()) native().openLogs();"><span>上传日志反馈</span></button>
+          <button type="button" onclick="if(native()) native().openLogs();"><span>${tr('上传日志反馈', 'Upload logs & feedback')}</span></button>
         </div>
       </div>""",
         "home feedback strip",
@@ -538,7 +559,7 @@ function openModal(kind) {''', "openModal")
           </button>
           <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().openFullSettings();">
             ${ico('key', 19)}
-            <span><strong>锁屏无感唤醒（自动解锁）</strong><small>为已配对主机配置安全解锁与完整设置</small></span>
+            <span><strong>完整设置</strong><small>打开原生设置以管理连接与串流选项</small></span>
             ${ico('chevronRight', 17)}
           </button>
           <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().openLogs();">
@@ -715,7 +736,7 @@ function openModal(kind) {''', "openModal")
   if (state.modal === 'ios_gamepad') {
     const s = state.settings;
     const curOsc = String(Number(s.onscreenControls || 0));
-    const curHostPad = ['host', 'xbox', 'ps'].includes(s.hostGamepadMode) ? s.hostGamepadMode : 'host';
+    const curHostPad = ['host', 'xbox', 'ps', 'ds5', 'ds4'].includes(s.hostGamepadMode) ? s.hostGamepadMode : 'host';
     const pillRow = (items, current, onSelect) =>
       `<div class="p-flat-seg">${items.map(([val, lbl]) =>
         `<button type="button" class="p-flat-seg-btn${String(current) === String(val) ? ' is-active' : ''}" onclick="${onSelect}('${val}')">${lbl}</button>`
@@ -733,7 +754,7 @@ function openModal(kind) {''', "openModal")
         </div>
         <div class="p-flat-card">
           <div class="p-flat-card-label">主机模拟手柄型号</div>
-          ${pillRow([['host','跟随主机'],['xbox','Xbox'],['ps','PlayStation']], curHostPad, 'setIosHostGamepadMode')}
+          ${pillRow([['host','跟随主机'],['xbox','Xbox'],['ps','PS 自动'],['ds5','DualSense'],['ds4','DualShock 4']], curHostPad, 'setIosHostGamepadMode')}
         </div>
         <div class="p-flat-card">
           <div class="p-setting-row">
@@ -1168,7 +1189,7 @@ function openAppsModal(uuid) {
         "  const val = el ? el.value : '';\n"
         "  if (native()) native().setRemark(state.actionUuid, val);\n"
         "  openModal('device_actions');\n"
-        "  showToast('备注已更新');\n"
+        "  showToast(tr('备注已更新', 'Display name updated'));\n"
         "}",
         "function saveRemark() {\n"
         "  const el = document.getElementById('remark-input');\n"
@@ -1179,7 +1200,7 @@ function openAppsModal(uuid) {
         "  if (native()) native().setRemark(state.actionUuid, val);\n"
         "  renderHome();\n"
         "  openModal('device_actions');\n"
-        "  showToast('备注已更新');\n"
+        "  showToast(tr('备注已更新', 'Display name updated'));\n"
         "}",
         "saveRemark",
     )
@@ -1965,6 +1986,85 @@ function openAppsModal(uuid) {
   padding-left: max(18px, env(safe-area-inset-left, 0px));
   padding-right: max(18px, env(safe-area-inset-right, 0px));
 }
+#piulink-app .p-scroll-cue.is-hidden {
+  display: none !important;
+  pointer-events: none !important;
+}
+#piulink-app .p-hero-code-input { padding-right: 54px; text-overflow: ellipsis; }
+#piulink-app .p-hero-pwd-input { padding-right: 42px; text-overflow: ellipsis; }
+#piulink-app .p-hero-input::placeholder { font-size: 13px; }
+@media (max-width: 540px) {
+  #piulink-app .p-device-row { gap: 8px; }
+  #piulink-app .p-device-main {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    column-gap: 10px;
+    row-gap: 2px;
+    align-items: center;
+    padding: 8px 4px;
+  }
+  #piulink-app .p-device-main .p-dev-thumb {
+    grid-row: 1 / span 2;
+    grid-column: 1;
+  }
+  #piulink-app .p-device-main .p-device-name {
+    grid-row: 1;
+    grid-column: 2;
+    width: 100%;
+    min-width: 0;
+    font-size: 14px;
+  }
+  #piulink-app .p-device-main .p-device-meta {
+    grid-row: 2;
+    grid-column: 2;
+    font-size: 12px;
+  }
+}
+@media (max-height: 480px) {
+  #piulink-app #p-overlay {
+    align-items: center;
+    padding: 6px max(12px, env(safe-area-inset-left, 0px)) 6px max(12px, env(safe-area-inset-right, 0px));
+  }
+  #piulink-app #p-modal,
+  #piulink-app.p-heavy-modal #p-modal {
+    max-width: min(680px, calc(100vw - 24px));
+    width: min(680px, calc(100vw - 24px));
+    min-height: 0;
+    height: auto;
+    max-height: calc(100dvh - 12px);
+    display: flex;
+    flex-direction: column;
+  }
+  #piulink-app #p-modal .p-modal-body,
+  #piulink-app .p-flat-settings-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  #piulink-app .p-flat-settings-head,
+  #piulink-app .p-modal-head {
+    padding: 8px 14px 6px;
+    flex: none;
+  }
+  #piulink-app .p-ios-status-card { display: none; }
+  #piulink-app .p-flat-tabs { margin: 0 14px 4px; padding: 2px; flex: none; }
+  #piulink-app .p-flat-tab { min-height: 28px; font-size: 12.5px; }
+  #piulink-app .p-flat-settings-body { padding: 8px 14px 14px; gap: 8px; }
+  #piulink-app .p-waiting-pill { padding: 7px 12px; margin-bottom: 6px; }
+  #piulink-app .p-approval-actions {
+    display: flex;
+    flex-direction: row;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  #piulink-app .p-approval-actions .p-btn {
+    flex: 1 1 0%;
+    min-height: 38px;
+  }
+  #piulink-app .p-modal-foot { padding: 8px 14px; flex: none; }
+}
 @media (prefers-reduced-motion: reduce) {
   #piulink-app *, #piulink-app *::before, #piulink-app *::after {
     animation: none !important; transition: none !important;
@@ -1990,6 +2090,11 @@ def add_matte_resource(repo: Path, checkout: Path, app_store: bool = False) -> N
             ["git", "-C", str(repo), "show", f"HEAD:{CANONICAL.as_posix()}"]
         ).decode("utf-8")
     html = apply_glass_preview(html)
+    # The iOS web bridge does not provide Windows credential storage.
+    unlock_action = html.index('data-act="open-auto-unlock"')
+    start = html.rindex("${(d.paired || d.hasCert) ? `", 0, unlock_action)
+    end = html.index("</button>` : ''}", unlock_action) + len("</button>` : ''}")
+    html = html[:start] + html[end:]
     if app_store:
         html, removed = re.subn(
             r'\s*<button\b[^>]*openUpdates\(\)[^>]*>.*?</button>',

@@ -486,6 +486,62 @@ fn check_catalog(
     check_catalog_bytes_with_watermark(&data, channel, installed, watermark)
 }
 
+/// Apply the same signature, channel rules and persisted rollback policy to
+/// metadata fetched through Android's system proxy and DNS configuration.
+pub fn verify_external_catalog(
+    data: &[u8],
+    signature: &[u8],
+    channel: &str,
+    installed: &str,
+    cache: &Path,
+) -> Result<Option<Release>, String> {
+    if !cache.is_absolute() || !safe_name(channel) || !channel.starts_with("android-") {
+        return Err("invalid Android update directory or channel".into());
+    }
+    verify_catalog_signature(data, signature)?;
+    let installed = parse_version(installed.trim().trim_start_matches(['v', 'V']))
+        .ok_or_else(|| "invalid installed version".to_string())?;
+    let watermark = load_channel_watermark(&cache.join(channel))?;
+    check_catalog_bytes_with_watermark(data, channel, installed, watermark.as_ref())
+}
+
+/// Accept only the full package bound to the confirmed, freshly verified catalog.
+pub fn accept_external_android_update(
+    data: &[u8],
+    signature: &[u8],
+    channel: &str,
+    installed: &str,
+    cache: &Path,
+    staged: &str,
+    confirmed: (&str, &str),
+) -> Result<UpdateResult, String> {
+    let release = verify_external_catalog(data, signature, channel, installed, cache)?
+        .ok_or_else(|| "already up to date".to_string())?;
+    if confirmed != (release.version.as_str(), release.sha256.as_str()) {
+        return Err("the available release changed; check for updates again".into());
+    }
+    if !safe_name(staged) || !staged.starts_with("android-") || !staged.ends_with(".part") {
+        return Err("invalid staged installer".into());
+    }
+    let source = cache.join(staged);
+    let metadata = fs::symlink_metadata(&source).map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.len() != release.bytes ||
+        digest_file(&source).as_deref() != Some(release.sha256.as_str()) {
+        return Err("installer size or SHA-256 mismatch".into());
+    }
+    let dir = cache.join(channel);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let target = dir.join(&release.name);
+    fs::rename(&source, &target).map_err(|e| e.to_string())?;
+    save_channel_watermark(&dir, &release)?;
+    cleanup_old_cached_installers(&dir, &release.name);
+    Ok(UpdateResult {
+        path: target.to_string_lossy().into_owned(),
+        downloaded: release.bytes,
+        reused: 0,
+    })
+}
+
 #[cfg(test)]
 fn check_catalog_bytes(
     data: &[u8],
@@ -559,6 +615,31 @@ fn load_channel_watermark(channel_dir: &Path) -> Result<Option<ChannelWatermark>
         return Err("corrupted persisted update watermark: invalid version".into());
     }
     Ok(Some(wm))
+}
+
+/// Reject a previously superseded candidate before the desktop client starts
+/// downloading. The caller must have verified the catalog signature.
+pub fn validate_windows_suite_candidate(channel_dir: &Path, release: &Release) -> Result<(), String> {
+    if !channel_tag_allowed("win-suite", &release.tag, &release.version)
+        || (!release.min_compatible_protocol_version.is_empty()
+            && parse_version(&release.min_compatible_protocol_version).is_none())
+    {
+        return Err("invalid Windows suite tag or compatibility version".into());
+    }
+    let candidate = parse_version(&release.version).ok_or("invalid Windows suite version")?;
+    if let Some(wm) = load_channel_watermark(channel_dir)? {
+        let previous = parse_version(&wm.version).ok_or("invalid Windows suite watermark")?;
+        if (release.epoch, candidate) < (wm.epoch, previous) {
+            return Err("Windows suite update rollback rejected".into());
+        }
+    }
+    Ok(())
+}
+
+/// Persist only after the entire Windows installer has passed SHA-256 verification.
+pub fn record_verified_windows_suite(channel_dir: &Path, release: &Release) -> Result<(), String> {
+    validate_windows_suite_candidate(channel_dir, release)?;
+    save_channel_watermark(channel_dir, release)
 }
 
 fn save_channel_watermark(channel_dir: &Path, release: &Release) -> Result<(), String> {

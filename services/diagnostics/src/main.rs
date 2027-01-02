@@ -107,13 +107,17 @@ struct Patterns {
     symbol: Regex,
     report_file: Regex,
     receipt: Regex,
+    pem_block: Regex,
+    pem_header: Regex,
     url: Regex,
+    invite_frag: Regex,
     secret_json: Regex,
     secret_kv: Regex,
     bearer_hdr: Regex,
     email: Regex,
     ipv4: Regex,
     ipv6: Regex,
+    quoted_win_path: Regex,
     win_path: Regex,
     unix_path: Regex,
     unc_path: Regex,
@@ -126,24 +130,49 @@ fn patterns() -> &'static Patterns {
         symbol: Regex::new(r"^[A-Za-z_$][A-Za-z0-9_.$]{0,158}$").unwrap(),
         report_file: Regex::new(r"^[a-f0-9]{20}\.json$").unwrap(),
         receipt: Regex::new(r"^[a-f0-9]{20}$").unwrap(),
-        url: Regex::new(r#"(?i)\b(?:https?|piulink|rtsp|ws|wss)://[^\s"'<>]+"#).unwrap(),
+        pem_block: Regex::new(
+            r"(?is)-----BEGIN [A-Z0-9 _-]+-----.*?-----END [A-Z0-9 _-]+-----",
+        )
+        .unwrap(),
+        pem_header: Regex::new(
+            r"(?i)-----BEGIN (?:[A-Z0-9 _-]*?(?:PRIVATE KEY|CERTIFICATE)|[A-Z0-9 _-]+)-----[A-Za-z0-9+/=_\s-]*",
+        )
+        .unwrap(),
+        url: Regex::new(r#"(?i)(?:https?|piulink|rtsp|ws|wss)://[\x21-\x7e&&[^"'<>]]+"#).unwrap(),
+        invite_frag: Regex::new(
+            r"(?i)(?:/(?:join|invite|pair|web))?#(?:[A-Za-z0-9_-]{12,}(?:\.[A-Za-z0-9_-]{2,}){0,6}|[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]{4,}){2,6})",
+        )
+        .unwrap(),
         secret_json: Regex::new(
-            r#"(?i)"(password|passwd|pwd|secret|secret_key|private_key|token|access_token|refresh_token|cookie|set-cookie|session|session_id|session_key|permit|pin|auth|authorization|x-meshauth|bearer|invite|apikey|api_key|ticket|proof|credential|hmac|signature|jwt)"\s*:\s*"(?:\\.|[^"\\])*""#,
+            r#"(?i)"(password|passwd|pwd|passcode|current_?password|temp_?password|secret|secret_?key|client_?secret|private_?key|public_?key|server_?cert|client_?cert|cert|certificate|transport_?key|token|access_?token|refresh_?token|session_?token|auth_?token|id_?token|x-piulink-token|cookie|set-cookie|session|session_?id|session_?key|permit|pin|pairing_?pin|auth|authorization|x-meshauth|bearer|invite|invite_?code|apikey|api_?key|ticket|lease_?id|proof|credential|hmac|signature|jwt)"\s*:\s*"(?:\\.|[^"\\])*""#,
         )
         .unwrap(),
         secret_kv: Regex::new(
-            r#"(?i)\b(password|passwd|pwd|secret|secret_key|private_key|token|access_token|refresh_token|cookie|set-cookie|session|session_id|session_key|permit|pin|auth|authorization|x-meshauth|bearer|invite|apikey|api_key|ticket|proof|credential|hmac|signature|jwt)\s*([:=])\s*[^\s,;"'&]+"#,
+            r#"(?i)(?-u:\b)(password|passwd|pwd|passcode|current_?password|temp_?password|secret|secret_?key|client_?secret|private_?key|public_?key|server_?cert|client_?cert|cert|certificate|transport_?key|token|access_?token|refresh_?token|session_?token|auth_?token|id_?token|x-piulink-token|cookie|set-cookie|session|session_?id|session_?key|permit|pin|pairing_?pin|auth|authorization|x-meshauth|bearer|invite|invite_?code|apikey|api_?key|ticket|lease_?id|proof|credential|hmac|signature|jwt)\s*([:=])\s*[^\s,;"'&)}\]]+"#,
         )
         .unwrap(),
-        bearer_hdr: Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}").unwrap(),
-        email: Regex::new(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b").unwrap(),
+        bearer_hdr: Regex::new(r"(?i)(?-u:\b)(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}").unwrap(),
+        email: Regex::new(r"(?i)(?-u:\b)[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}(?-u:\b)").unwrap(),
         ipv4: Regex::new(
-            r"\b(?:(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)(?::\d{1,5})?\b",
+            r"(?-u:\b)(?:(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)(?::\d{1,5})?(?-u:\b)",
         )
         .unwrap(),
-        ipv6: Regex::new(r"(?i)\[?(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:%[a-z0-9._-]+)?\]?(?::\d{1,5})?").unwrap(),
-        win_path: Regex::new(r#"(?i)[a-z]:[\\/](?:users|documents and settings)[\\/][^\s"'<>]+"#).unwrap(),
-        unix_path: Regex::new(r#"(?:/Users/|/home/|/root/|/data/user/|/storage/emulated/|/var/mobile/|/private/var/)[^\s"'<>]+"#).unwrap(),
+        ipv6: Regex::new(
+            r"(?i)(?:\[(?:[0-9a-f]{0,4}:){2,7}(?:[0-9a-f]{0,4}|\[ip\])(?:%[a-z0-9._-]+)?\](?::\d{1,5})?|(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}(?:%[a-z0-9._-]+)?|(?:[0-9a-f]{0,4}:){1,6}:(?:[0-9a-f]{0,4}:){0,5}(?:[0-9a-f]{1,4}|\[ip\])(?:%[a-z0-9._-]+)?)",
+        )
+        .unwrap(),
+        quoted_win_path: Regex::new(
+            r#"(?i)(["'])[a-z]:[\\/](?:users|documents and settings)[\\/][^"'\r\n]+(["'])"#,
+        )
+        .unwrap(),
+        win_path: Regex::new(
+            r#"(?i)[a-z]:[\\/](?:users|documents and settings)[\\/](?:[^\s"'<>\\\/:]+(?: [^\s"'<>\\\/:]+){0,3}[\\/])*[^\s"'<>]+"#,
+        )
+        .unwrap(),
+        unix_path: Regex::new(
+            r#"(?:/Users/|/home/|/root/|/data/user/|/storage/emulated/|/var/mobile/|/private/var/)(?:[^\s"'<>\\\/:]+(?: [^\s"'<>\\\/:]+){0,2}/)*[^\s"'<>]+"#,
+        )
+        .unwrap(),
         unc_path: Regex::new(r#"\\\\[^\s"'<>]+"#).unwrap(),
     })
 }
@@ -168,11 +197,15 @@ fn scrub_sensitive(raw: &str) -> String {
         return String::new();
     }
     let p = patterns();
-    let s = p.url.replace_all(raw, "[url]");
-    let s = p.bearer_hdr.replace_all(&s, "Bearer [redacted]");
+    let s = p.pem_block.replace_all(raw, "[redacted]");
+    let s = p.pem_header.replace_all(&s, "[redacted]");
+    let s = p.url.replace_all(&s, "[url]");
+    let s = p.invite_frag.replace_all(&s, "[redacted]");
+    let s = p.bearer_hdr.replace_all(&s, "$1 [redacted]");
     let s = p.secret_json.replace_all(&s, "\"$1\": \"[redacted]\"");
     let s = p.secret_kv.replace_all(&s, "$1$2[redacted]");
     let s = p.email.replace_all(&s, "[email]");
+    let s = p.quoted_win_path.replace_all(&s, "$1[path]$2");
     let s = p.win_path.replace_all(&s, "[path]");
     let s = p.unix_path.replace_all(&s, "[path]");
     let s = p.unc_path.replace_all(&s, "[path]");
@@ -330,6 +363,16 @@ struct Report {
 }
 
 impl Report {
+    fn joint_client_receipt(&self) -> Option<&str> {
+        if !self.platform.ends_with("-host") {
+            return None;
+        }
+        let id = self.description.as_deref()?
+            .strip_prefix("joint-upload correlation=")?
+            .split_ascii_whitespace().next()?;
+        patterns().receipt.is_match(id).then_some(id)
+    }
+
     fn normalize_and_validate(&mut self) -> Result<(), &'static str> {
         let p = patterns();
         if self.schema != 1 {
@@ -704,6 +747,9 @@ struct CollectorState {
     minute: u64,
     total: usize,
     stored: usize,
+    // Immutable reports. Cache negatives too, so regular pruning only
+    // re-reads records that were not already indexed in this process.
+    joint_clients: HashMap<String, Option<String>>,
     peers: HashMap<PeerKey, usize>,
 }
 
@@ -824,6 +870,7 @@ impl Collector {
                 minute: 0,
                 total: 0,
                 stored: 0,
+                joint_clients: HashMap::new(),
                 peers: HashMap::new(),
             }),
             slots: Arc::new(Semaphore::new(slots)),
@@ -894,6 +941,7 @@ impl Collector {
             .checked_sub(Duration::from_secs(RETENTION_SECS))
             .unwrap_or(UNIX_EPOCH);
         let mut count = 0usize;
+        let mut retained = HashSet::new();
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -909,8 +957,18 @@ impl Collector {
                 fs::remove_file(entry.path())?;
             } else {
                 count += 1;
+                let id = name_str.trim_end_matches(".json");
+                if retained.len() < MAX_REPORTS {
+                    retained.insert(id.to_owned());
+                    if !st.joint_clients.contains_key(id) {
+                        if let Some((report, _)) = self.load_report(id) {
+                            st.joint_clients.insert(id.to_owned(), report.joint_client_receipt().map(str::to_owned));
+                        }
+                    }
+                }
             }
         }
+        st.joint_clients.retain(|id, _| retained.contains(id));
         st.stored = count;
         Ok(())
     }
@@ -990,6 +1048,7 @@ impl Collector {
         }
         fs::remove_file(&temp)?;
         st.stored += 1;
+        st.joint_clients.insert(id.clone(), r.joint_client_receipt().map(str::to_owned));
         Ok(id)
     }
 
@@ -1152,6 +1211,42 @@ impl Collector {
             };
             let qr = build_query_report(receipt.to_owned(), mtime, rep, min_level, priority_only);
             return HttpResponse::json(200, &qr);
+        }
+
+        // Correlation is a lookup aid, never an authorization credential.
+        // Read authorization above applies to both sides. Preserve the client
+        // first and bound returned reports like the existing batch endpoint.
+        if let Some(raw) = query.get("correlation") {
+            let id = raw.trim();
+            if !patterns().receipt.is_match(id) || query.contains_key("receipts") {
+                return HttpResponse::bad_request("invalid correlation");
+            }
+            let Some((client, mtime)) = self.load_report(id) else {
+                return HttpResponse::empty(404);
+            };
+            let host_ids: Vec<_> = self.state.lock().unwrap_or_else(|e| e.into_inner())
+                .joint_clients.iter()
+                .filter(|(host_id, client_id)| host_id.as_str() != id && client_id.as_deref() == Some(id))
+                .map(|(host_id, _)| host_id.clone()).collect();
+            let mut reports = vec![build_query_report(id.to_owned(), mtime, client, min_level, priority_only)];
+            // Select by timestamp before loading the bodies. Even repeated
+            // retries with one receipt must keep the batch bounded.
+            let mut hosts = host_ids.into_iter().filter_map(|host_id| {
+                let time = fs::metadata(self.dir.join(format!("{host_id}.json"))).ok()?.modified().ok()?;
+                Some((time, host_id))
+            }).collect::<Vec<_>>();
+            hosts.sort_unstable_by(|a, b| b.cmp(a));
+            for (_, host_id) in hosts {
+                let Some((host, time)) = self.load_report(&host_id) else { continue };
+                if host.joint_client_receipt() != Some(id) {
+                    continue;
+                }
+                reports.push(build_query_report(host_id, time, host, min_level, priority_only));
+                if reports.len() == 8 {
+                    break;
+                }
+            }
+            return HttpResponse::json(200, &QueryBatchResponse { reports, missing: Vec::new() });
         }
 
         // Batch lookup
@@ -2384,6 +2479,104 @@ mod tests {
         let bad_chunk = b"POST /piulink/v1/diagnostics HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXX0\r\n\r\n";
         let err = read_http_request(&bad_chunk[..], IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).err();
         assert!(err.is_some());
+    }
+
+    #[test]
+    fn redacts_cjk_adjacent_urls_ips_kv_ipv6_camel_secrets_pem_and_spaced_paths() {
+        let mixed = concat!(
+            "邀请链接https://piulink.atipiu.org:8443/piulink/join#roomA.hostB.keyC.secretD.extraE ",
+            "无协议片段#room1111.host2222.key3333.sec4444.ext5555 ",
+            "公网地址203.0.113.88连不上 ",
+            "直连peer=[2408:8207:1a2b:3c4d::99]:54321失败 ",
+            "票据ticket=tkt_888 租约leaseId=lease_777 ",
+            "currentPassword=my_pass_123 serverCert: MIIDCert999 privateKey=priv_key_abc ",
+            r#"{"currentPassword":"json_pw","privateKey":"json_pk","serverCert":"json_cert","leaseId":"lease_json"} "#,
+            r"C:\Users\John Doe\AppData\Local\PiuLink\id_rsa ",
+            "\"C:\\Users\\Jane Middle Doe\\Desktop\\my secret.txt\" ",
+            "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----"
+        );
+        let scrubbed = scrub_sensitive(mixed);
+        for forbidden in [
+            "piulink.atipiu.org",
+            "roomA",
+            "secretD",
+            "extraE",
+            "room1111",
+            "sec4444",
+            "ext5555",
+            "203.0.113.88",
+            "2408:8207",
+            "3c4d::99",
+            "54321",
+            "tkt_888",
+            "lease_777",
+            "my_pass_123",
+            "MIIDCert999",
+            "priv_key_abc",
+            "json_pw",
+            "json_pk",
+            "json_cert",
+            "lease_json",
+            "John Doe",
+            "Doe\\AppData",
+            "id_rsa",
+            "Jane Middle Doe",
+            "my secret.txt",
+            "BEGIN PRIVATE KEY",
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC",
+        ] {
+            assert!(
+                !scrubbed.contains(forbidden),
+                "scrub_sensitive leaked {forbidden:?} in: {scrubbed}"
+            );
+        }
+        assert!(scrubbed.contains("邀请链接[url]"));
+        assert!(scrubbed.contains("公网地址[ip]连不上"));
+        assert!(scrubbed.contains("直连peer=[ip]失败"));
+    }
+
+    #[test]
+    fn authenticated_correlation_survives_restart_and_pruning() {
+        let dir = temp_dir("correlation");
+        let token = "synthetic-read-only";
+        let make = || Collector::new(dir.clone(), 2, vec![token.to_string()]);
+        let c = make();
+        let (code, id) = send(&c, "POST", ROUTE_PATH, "application/json", SAMPLE);
+        assert_eq!(code, 201);
+        let host = SAMPLE.replace("android", "windows-host").replace(
+            "\"events\":", &format!("\"description\":\"joint-upload correlation={id} client=android\",\"events\":"));
+        let (code, host_id) = send(&c, "POST", ROUTE_PATH, "application/json", &host);
+        assert_eq!(code, 201);
+        let mut unrelated: Report = serde_json::from_str(&host).unwrap();
+        unrelated.platform = "windows-client".into();
+        c.save(&unrelated).unwrap();
+        let get = |c: &Collector, correlation: &str, authorized: bool| {
+            let mut headers = HashMap::new();
+            if authorized {
+                headers.insert("authorization".to_owned(), format!("Bearer {token}"));
+            }
+            c.handle_request(&HttpRequest {
+                method: "GET".into(), target: format!("{ROUTE_PATH}?correlation={correlation}"),
+                headers, body: vec![], body_too_large: false, remote_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            })
+        };
+        assert_eq!(get(&c, &id, false).status, 401);
+        assert_eq!(get(&c, "malformed", true).status, 400);
+        let restarted = make();
+        restarted.prune(SystemTime::now()).unwrap();
+        for collector in [&c, &restarted] {
+            let response = get(collector, &id, true);
+            assert_eq!(response.status, 200);
+            let v: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+            let reports = v["reports"].as_array().unwrap();
+            assert_eq!(reports.len(), 2);
+            assert_eq!(reports[0]["receipt"], id);
+            assert_eq!(reports[1]["receipt"], host_id);
+        }
+        restarted.prune(SystemTime::now() + Duration::from_secs(RETENTION_SECS + 10)).unwrap();
+        assert_eq!(get(&restarted, &id, true).status, 404);
+        assert!(restarted.state.lock().unwrap().joint_clients.is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

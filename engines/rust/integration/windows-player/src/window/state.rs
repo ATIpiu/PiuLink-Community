@@ -120,10 +120,14 @@ pub(super) fn save_capture_system_keys_preference(mode: &str) {
     let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
         return;
     };
-    let path = std::path::PathBuf::from(local_app_data)
-        .join("PiuLink")
-        .join("Client")
-        .join("default-stream-settings.json");
+    let dir = std::path::PathBuf::from(local_app_data).join("PiuLink").join("Client");
+    if let Ok(id) = std::env::var("PIULINK_PROFILE_ID") {
+        if !id.trim().is_empty() {
+            save_profile_value_to_path(&dir.join("player-key-modes.json"), &id, mode);
+            return;
+        }
+    }
+    let path = dir.join("default-stream-settings.json");
     if let Some(parent) = path.parent() {
         if std::fs::create_dir_all(parent).is_err() {
             return;
@@ -374,7 +378,11 @@ fn normalize_display_mode(mode: &str) -> &'static str {
     }
 }
 
-fn save_profile_display_mode_to_path(
+fn save_profile_display_mode_to_path(path: &std::path::Path, profile_id: &str, mode: &str) {
+    save_profile_value_to_path(path, profile_id, normalize_display_mode(mode));
+}
+
+fn save_profile_value_to_path(
     path: &std::path::Path,
     profile_id: &str,
     mode: &str,
@@ -404,7 +412,7 @@ fn save_profile_display_mode_to_path(
     if let Some(obj) = value.as_object_mut() {
         obj.insert(
             key,
-            serde_json::Value::String(normalize_display_mode(mode).to_string()),
+            serde_json::Value::String(mode.to_string()),
         );
         let Ok(updated) = serde_json::to_string_pretty(&value) else {
             return;

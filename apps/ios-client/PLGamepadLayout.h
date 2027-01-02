@@ -68,7 +68,11 @@ typedef NS_ENUM(NSInteger, PLVirtualControlKind) {
 
 @property (nonatomic, weak, nullable) UIView *targetStreamView;
 @property (nonatomic, assign, readonly) BOOL editing;
+@property (nonatomic, assign) CGFloat topReservedHeight;
 @property (nonatomic, assign) CGFloat bottomReservedHeight;
+@property (nonatomic, assign) CGRect leftObstacleRect;
+@property (nonatomic, assign) CGRect rightObstacleRect;
+@property (nonatomic, assign) CGRect wasdObstacleRect;
 @property (nonatomic, assign, readonly) PLGamepadLayoutPreset activePreset;
 @property (nonatomic, copy, nullable) void (^onEditFinished)(void);
 @property (nonatomic, copy, nullable) void (^onPresetChanged)(PLGamepadLayoutPreset preset);

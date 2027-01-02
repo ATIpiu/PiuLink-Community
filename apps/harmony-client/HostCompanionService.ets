@@ -709,7 +709,7 @@ export class HostCompanionService {
 
     let tcp: socket.TCPSocket | undefined = undefined;
     let tls: socket.TLSSocket | undefined = undefined;
-    let outFile: fileIo.File | undefined = undefined;
+    const incomingFile = new IncomingFileState();
     const tmpPath = `${destPath}.${Date.now()}_${Math.floor(Math.random() * 100000)}.part`;
 
     try {
@@ -791,7 +791,7 @@ export class HostCompanionService {
       };
 
       const writeChunk = (data: Uint8Array): void => {
-        if (data.length === 0 || !outFile) {
+        if (data.length === 0 || !incomingFile.file) {
           return;
         }
         let effective = data;
@@ -808,7 +808,7 @@ export class HostCompanionService {
         const slice = effective.byteOffset === 0 && effective.byteLength === effective.buffer.byteLength
           ? effective.buffer
           : effective.slice(0).buffer;
-        fileIo.writeSync(outFile.fd, slice);
+        fileIo.writeSync(incomingFile.file.fd, slice);
         bytesWritten += effective.length;
         onProgress?.(bytesWritten, expectedLength);
         if (expectedLength >= 0 && bytesWritten >= expectedLength) {
@@ -892,7 +892,7 @@ export class HostCompanionService {
               return;
             }
 
-            outFile = fileIo.openSync(
+            incomingFile.file = fileIo.openSync(
               tmpPath,
               fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC
             );
@@ -969,14 +969,14 @@ export class HostCompanionService {
 
       await donePromise;
 
-      if (outFile) {
+      if (incomingFile.file) {
         try {
-          try { fileIo.fsyncSync(outFile.fd); } catch (_syncErr) {}
-          fileIo.closeSync(outFile);
+          try { fileIo.fsyncSync(incomingFile.file.fd); } catch (_syncErr) {}
+          fileIo.closeSync(incomingFile.file);
         } catch (_e) {
           // ignore
         }
-        outFile = undefined;
+        incomingFile.file = undefined;
       }
 
       if (streamError) {
@@ -1016,9 +1016,9 @@ export class HostCompanionService {
         error: (err as Error).message || '下载失败'
       };
     } finally {
-      if (outFile) {
+      if (incomingFile.file) {
         try {
-          fileIo.closeSync(outFile);
+          fileIo.closeSync(incomingFile.file);
         } catch (_e) {
           // ignore
         }
@@ -1081,6 +1081,7 @@ export class HostCompanionService {
     const stageBaseDir = `${cacheDir || filesDir}/piulink_upload_tmp`;
     HostCompanionService.cleanupStaleUploadStaging(cacheDir);
     let stagedPath = '';
+    let stagedDir = '';
     let inFile: fileIo.File | undefined = undefined;
     let outFile: fileIo.File | undefined = undefined;
 
@@ -1124,7 +1125,11 @@ export class HostCompanionService {
         } catch (_spaceErr) {
           // ignore if statvfs is unavailable on this path
         }
-        stagedPath = `${stageBaseDir}/${Date.now()}_${Math.floor(Math.random() * 100000)}_${safeFileName}`;
+        // The native sender uses the basename as the remote display name.
+        const uniqueDir = `${stageBaseDir}/${Date.now()}_${Math.floor(Math.random() * 100000)}`;
+        fileIo.mkdirSync(uniqueDir);
+        stagedDir = uniqueDir;
+        stagedPath = `${stagedDir}/${safeFileName}`;
         outFile = fileIo.openSync(
           stagedPath,
           fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC
@@ -1214,6 +1219,19 @@ export class HostCompanionService {
           Logger.warn(TAG, `Failed to remove staged upload file: ${(unlinkErr as Error).message || String(unlinkErr)}`);
         }
       }
+      if (stagedDir) {
+        try {
+          fileIo.rmdirSync(stagedDir);
+        } catch (_ignored) {
+          Logger.warn(TAG, 'Failed to remove staged upload directory');
+        }
+      }
     }
   }
+}
+
+
+// Created by the receive callback and closed by the request completion path.
+class IncomingFileState {
+  file?: fileIo.File;
 }

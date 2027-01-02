@@ -4,6 +4,13 @@
 #include <string>
 #include <BootstrapperApplicationTypes.h>
 
+// Chained MSI properties are evaluated after both packages have been planned.
+// Keep each registered root independent of changes to the common picker.
+inline std::wstring RoleInstallRoot(const std::wstring& registeredRoot,
+                                    const std::wstring& commonRoot) {
+    return registeredRoot.empty() ? commonRoot : registeredRoot;
+}
+
 // Burn plans the related bundles before planning the two chained MSI packages.
 struct UpgradePlan {
     std::set<std::wstring, std::less<>> olderBundles;

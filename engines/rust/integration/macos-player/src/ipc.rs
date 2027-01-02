@@ -108,6 +108,13 @@ pub enum IpcCommand {
     SetMode { width: u32, height: u32, fps: u32 },
     SetZoom(u16),
     ToggleViewOnly,
+    SetViewOnly(bool),
+    SetMuted(bool),
+    SetFullscreen(bool),
+    SetCompact(bool),
+    SetLocalCursor(bool),
+    SetCursorScale(i32),
+    SetHud(u8),
     ToggleMic,
     SetMic(bool),
     SendShortcut { modifiers: i32, keycode: i32 },
@@ -273,6 +280,13 @@ pub fn parse_control_line(line: &[u8]) -> Option<IpcCommand> {
                 .percent(),
         )),
         "toggleViewOnly" => Some(IpcCommand::ToggleViewOnly),
+        "setViewOnly" => Some(IpcCommand::SetViewOnly(msg.value != 0)),
+        "setMuted" => Some(IpcCommand::SetMuted(msg.value != 0)),
+        "setFullscreen" => Some(IpcCommand::SetFullscreen(msg.value != 0)),
+        "setCompact" => Some(IpcCommand::SetCompact(msg.value != 0)),
+        "setLocalCursor" => Some(IpcCommand::SetLocalCursor(msg.value != 0)),
+        "setCursorScale" => Some(IpcCommand::SetCursorScale(msg.value.clamp(1, 200))),
+        "setHud" if (0..=2).contains(&msg.value) => Some(IpcCommand::SetHud(msg.value as u8)),
         "toggleMic" => Some(IpcCommand::ToggleMic),
         "setMic" => Some(IpcCommand::SetMic(msg.value != 0)),
         "sendShortcut" if msg.keycode > 0 => Some(IpcCommand::SendShortcut {
@@ -512,6 +526,19 @@ mod tests {
         let bad_ver = br#"{"protocolVersion":2,"command":"setDisplays","displays":[]}"#;
         assert_eq!(parse_control_line(bad_ver), None);
 
+        for (command, value, expected) in [
+            ("setViewOnly", 1, IpcCommand::SetViewOnly(true)),
+            ("setViewOnly", 0, IpcCommand::SetViewOnly(false)),
+            ("setMuted", 1, IpcCommand::SetMuted(true)),
+            ("setFullscreen", 1, IpcCommand::SetFullscreen(true)),
+            ("setCompact", 0, IpcCommand::SetCompact(false)),
+            ("setLocalCursor", 0, IpcCommand::SetLocalCursor(false)),
+            ("setCursorScale", 900, IpcCommand::SetCursorScale(200)),
+            ("setHud", 2, IpcCommand::SetHud(2)),
+        ] {
+            let line = serde_json::json!({"protocolVersion":1, "command": command, "value": value});
+            assert_eq!(parse_control_line(line.to_string().as_bytes()), Some(expected));
+        }
         let zoom_line = br#"{"protocolVersion":1,"command":"setZoom","value":150}"#;
         assert_eq!(parse_control_line(zoom_line), Some(IpcCommand::SetZoom(150)));
 

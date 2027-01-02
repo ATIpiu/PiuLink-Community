@@ -24,11 +24,83 @@ use piulink_linux_player::{
 };
 use serde::Serialize;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+static SIGNAL_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_termination_signal(_sig: libc::c_int) {
+    SIGNAL_STOP_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+fn install_termination_signal_handlers() {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_termination_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        let _ = libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        let _ = libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+#[cfg(not(unix))]
+fn install_termination_signal_handlers() {}
+
+enum StartupOutcome {
+    Code(i32),
+    SignalInterrupted,
+    TimedOut { stuck_in_io: bool },
+}
+
+fn run_start_connection_bounded(
+    params: StartParams,
+    headless_deadline: Option<Instant>,
+    stop_flag: &AtomicBool,
+    stop_fn: impl Fn(),
+) -> StartupOutcome {
+    let (tx, rx) = mpsc::channel::<i32>();
+    thread::spawn(move || {
+        let rc = session::start_connection(params);
+        let _ = tx.send(rc);
+    });
+
+    loop {
+        if stop_flag.load(Ordering::Acquire) {
+            stop_fn();
+            let _ = rx.recv_timeout(Duration::from_millis(300));
+            return StartupOutcome::SignalInterrupted;
+        }
+        if let Some(deadline) = headless_deadline {
+            let now = Instant::now();
+            if now >= deadline {
+                stop_fn();
+                let joined = rx.recv_timeout(Duration::from_millis(180)).is_ok();
+                return StartupOutcome::TimedOut {
+                    stuck_in_io: !joined,
+                };
+            }
+            let wait = (deadline - now).min(Duration::from_millis(25));
+            match rx.recv_timeout(wait) {
+                Ok(rc) => return StartupOutcome::Code(rc),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return StartupOutcome::Code(-1),
+            }
+        } else {
+            match rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(rc) => return StartupOutcome::Code(rc),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return StartupOutcome::Code(-1),
+            }
+        }
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -495,6 +567,12 @@ impl LocalPointerBarState {
 }
 
 fn run_session(cfg: PlayerConfig) -> ExitCode {
+    SIGNAL_STOP_REQUESTED.store(false, Ordering::Release);
+    install_termination_signal_handlers();
+    let started = Instant::now();
+    let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
+    let headless_deadline = cfg.headless.then(|| started + timeout);
+
     let mut ipc = cfg
         .ipc_socket
         .as_deref()
@@ -557,7 +635,50 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
         });
     }
 
-    let start_rc = session::start_connection(build_start_params(&cfg));
+    let codecs = probe_ffmpeg();
+    let mut params = build_start_params(&cfg);
+    params.supported_video_formats =
+        cfg.decodable_video_formats(codecs.h264, codecs.hevc, codecs.av1);
+    if params.supported_video_formats == 0 {
+        eprintln!("piulink-linux-player: no usable software decoder for {}", cfg.codec);
+        return ExitCode::FAILURE;
+    }
+    let start_rc = match run_start_connection_bounded(
+        params,
+        headless_deadline,
+        &SIGNAL_STOP_REQUESTED,
+        session::stop_connection,
+    ) {
+        StartupOutcome::Code(rc) => rc,
+        StartupOutcome::SignalInterrupted => {
+            session::stop_connection();
+            if cfg.json_stats {
+                let snap = bridge.snapshot(0);
+                if let Ok(json) = serde_json::to_string_pretty(&snap) {
+                    println!("{json}");
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
+        StartupOutcome::TimedOut { stuck_in_io } => {
+            let snap = bridge.snapshot(0);
+            if cfg.json_stats {
+                if let Ok(json) = serde_json::to_string_pretty(&snap) {
+                    println!("{json}");
+                }
+            }
+            eprintln!(
+                "piulink-linux-player: timed out after {}s during connection startup (stage: {})",
+                cfg.timeout_secs, snap.last_stage
+            );
+            if stuck_in_io {
+                // Underlying socket connect/read is still blocked in kernel syscall on an
+                // unresponsive or non-RTSP endpoint; exit process promptly to honor --timeout-secs.
+                std::process::exit(10);
+            }
+            return ExitCode::from(10);
+        }
+    };
     if start_rc != 0 {
         let snap = bridge.snapshot(0);
         if cfg.json_stats {
@@ -576,8 +697,6 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
         };
     }
 
-    let started = Instant::now();
-    let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
     let mut hud_mode = if cfg.show_performance_overlay {
         piulink_client_app::HudMode::Simple
     } else {
@@ -650,6 +769,10 @@ fn run_session(cfg: PlayerConfig) -> ExitCode {
     }
 
     loop {
+        if SIGNAL_STOP_REQUESTED.load(Ordering::Acquire) {
+            break;
+        }
+
         // Check remote/engine termination
         if let Some(code) = bridge.terminated_code() {
             if code != 0 {
@@ -1866,5 +1989,44 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn startup_watchdog_interrupts_on_signal_or_headless_timeout() {
+        let stop_called = Arc::new(AtomicBool::new(false));
+        let stop_called_ref = Arc::clone(&stop_called);
+        let sig_flag = AtomicBool::new(true);
+        let outcome = run_start_connection_bounded(
+            build_start_params(&PlayerConfig {
+                endpoint: "127.0.0.1:1".into(),
+                ..PlayerConfig::default()
+            }),
+            Some(Instant::now() + Duration::from_secs(5)),
+            &sig_flag,
+            move || {
+                stop_called_ref.store(true, Ordering::Release);
+            },
+        );
+        assert!(matches!(outcome, StartupOutcome::SignalInterrupted));
+        assert!(stop_called.load(Ordering::Acquire));
+
+        let timeout_stop = Arc::new(AtomicBool::new(false));
+        let timeout_stop_ref = Arc::clone(&timeout_stop);
+        let no_sig = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let timed_out = run_start_connection_bounded(
+            build_start_params(&PlayerConfig {
+                endpoint: "127.0.0.1:1".into(),
+                ..PlayerConfig::default()
+            }),
+            Some(Instant::now()),
+            &no_sig,
+            move || {
+                timeout_stop_ref.store(true, Ordering::Release);
+            },
+        );
+        assert!(matches!(timed_out, StartupOutcome::TimedOut { .. }));
+        assert!(timeout_stop.load(Ordering::Acquire));
+        assert!(t0.elapsed() < Duration::from_secs(1));
     }
 }

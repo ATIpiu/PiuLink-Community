@@ -9,6 +9,7 @@ use piulink_client_app::{
     Resolution,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
@@ -46,6 +47,8 @@ pub struct LinuxDisplay {
     pub bounds: DisplayBounds,
     #[serde(default)]
     pub scale_percent: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_scale: Option<String>,
     #[serde(default)]
     pub transform: Option<u32>,
     #[serde(default)]
@@ -53,6 +56,30 @@ pub struct LinuxDisplay {
 }
 
 impl LinuxDisplay {
+    // The internal connector ID is also used in restoration journals. Only
+    // translate at the Companion boundary, where Windows requires a UUID.
+    pub(crate) fn companion_id(&self, host_fingerprint: &str) -> String {
+        if self.backend != DisplayBackend::X11 || !self.device_id.starts_with("linux-x11-") {
+            return self.device_id.clone();
+        }
+        let digest = Sha256::new()
+            .chain_update(b"PiuLink/X11/display/v1\0")
+            .chain_update(host_fingerprint.to_ascii_uppercase())
+            .chain_update([0])
+            .chain_update(self.connector.as_bytes())
+            .finalize();
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        bytes[6] = (bytes[6] & 0x0f) | 0x80; // application-defined UUIDv8
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        Uuid::from_bytes(bytes).to_string()
+    }
+
+    pub(crate) fn matches_companion_id(&self, host_fingerprint: &str, id: &str) -> bool {
+        self.device_id == id || (self.backend == DisplayBackend::X11
+            && self.companion_id(host_fingerprint).eq_ignore_ascii_case(id))
+    }
+
     pub fn to_companion_display(&self, is_selected: bool) -> DisplayInfo {
         let mut modes: Vec<DisplayMode> = self
             .modes
@@ -149,7 +176,8 @@ pub fn build_companion_inventory(
 
     CompanionInventory {
         exclusive_display: has_virtual,
-        supports_session_displays: has_virtual || vkms_ready,
+        supports_session_displays: has_virtual || vkms_ready
+            || displays.iter().any(|d| x11_capture_region(displays, d).is_some()),
         supports_session_output_keys: true,
         supports_virtual_desktop_resize: has_virtual || vkms_ready,
         supports_window_gathering: false,
@@ -158,6 +186,21 @@ pub fn build_companion_inventory(
         virtual_refresh_rates,
         displays: companion_displays,
     }
+}
+
+pub(crate) fn wire_inventory(
+    displays: &[LinuxDisplay],
+    selected_device_id: Option<&str>,
+    host_fingerprint: &str,
+) -> CompanionInventory {
+    let mut inv = build_companion_inventory(displays, selected_device_id);
+    for (screen, wire) in displays.iter().zip(&mut inv.displays) {
+        if screen.backend == DisplayBackend::X11 {
+            wire.device_id = screen.companion_id(host_fingerprint);
+            wire.session_output_key = Some(format!("{:x}", Sha256::digest(wire.device_id.as_bytes())));
+        }
+    }
+    inv
 }
 
 /// Parses `xrandr --query` output into all active Linux displays.
@@ -205,6 +248,7 @@ pub fn parse_xrandr_query(query: &str, headless: bool) -> Vec<LinuxDisplay> {
                             height,
                         },
                         scale_percent: None,
+                        exact_scale: None,
                         transform: None,
                         modes: Vec::new(),
                     });
@@ -450,6 +494,7 @@ pub fn parse_niri_outputs_json(raw: &str, focused_output: Option<&str>) -> Resul
                 height: logical.height,
             },
             scale_percent: None,
+            exact_scale: None,
             transform: None,
             modes,
         });
@@ -633,13 +678,58 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Option<Outpu
     })
 }
 
+/// Pass only validated RandR geometry to the separate streaming process.
+/// Coordinates are relative to the X11 root, not to the primary monitor.
+pub fn x11_capture_region(displays: &[LinuxDisplay], selected: &LinuxDisplay) -> Option<[u32; 6]> {
+    if selected.backend != DisplayBackend::X11 {
+        return None;
+    }
+    let mut size = [0, 0];
+    let mut count = 0;
+    for screen in displays.iter().filter(|s| s.backend == DisplayBackend::X11) {
+        let b = &screen.bounds;
+        size[0] = size[0].max(u32::try_from(b.x).ok()?.checked_add(b.width)?);
+        size[1] = size[1].max(u32::try_from(b.y).ok()?.checked_add(b.height)?);
+        count += 1;
+    }
+    let b = &selected.bounds;
+    let x = u32::try_from(b.x).ok()?;
+    let y = u32::try_from(b.y).ok()?;
+    (count > 1 && b.width > 0 && b.height > 0 && x.checked_add(b.width)? <= size[0]
+        && y.checked_add(b.height)? <= size[1] && size[0].max(size[1]) <= 32768)
+        .then_some([x, y, b.width, b.height, size[0], size[1]])
+}
+
+#[test]
+fn x11_capture_region_uses_the_selected_monitor_inside_root() {
+    let displays = parse_xrandr_query(
+        "A connected primary 1280x720+0+0\nB connected 1280x720+1280+0\n", false);
+    assert_eq!(x11_capture_region(&displays, &displays[1]), Some([1280, 0, 1280, 720, 2560, 720]));
+    assert_eq!(x11_capture_region(&displays[..1], &displays[0]), None);
+    let inv = wire_inventory(&displays, Some(&displays[1].device_id), "host-a");
+    assert!(inv.supports_session_displays);
+    let second = inv.selected_display().unwrap();
+    assert!(Uuid::parse_str(&second.device_id).is_ok());
+    assert_eq!(second.session_output_key.as_ref().unwrap().len(), 64);
+    assert_eq!(second.device_id, displays[1].companion_id("HOST-A"));
+    assert_ne!(second.device_id, displays[1].companion_id("host-b"));
+    assert_ne!(second.device_id, inv.displays[0].device_id);
+    assert!(displays[1].matches_companion_id("host-a", "linux-x11-B"));
+    assert!(displays[1].matches_companion_id("host-a", &second.device_id));
+    assert!(!displays[1].matches_companion_id("host-b", &second.device_id));
+}
+
 /// Discovers live displays on Linux via Niri, GNOME Mutter (Wayland), or X11,
 /// merges any active kernel DRM virtual displays (`vkms` / `Virtual-*`), and
 /// falls back to a safe synthetic display only when no real outputs exist.
 pub fn detect_displays_or_fallback() -> Vec<LinuxDisplay> {
+    detect_displays_for_session("")
+}
+
+pub fn detect_displays_for_session(mode: &str) -> Vec<LinuxDisplay> {
     let mut displays = Vec::new();
 
-    if std::env::var("PIULINK_CAPTURE_BACKEND").ok().as_deref() == Some("niri")
+    if mode == "niri" || std::env::var("PIULINK_CAPTURE_BACKEND").ok().as_deref() == Some("niri")
         || std::env::var_os("NIRI_SOCKET").is_some()
     {
         let mut cmd = Command::new("niri");
@@ -767,7 +857,13 @@ fn mode_tuple_tail(chunk: &str, mpos: usize) -> &str {
     &chunk[mpos..end]
 }
 
-fn mutter_effective_dim(dim: u32, scale_percent: Option<u32>) -> i32 {
+fn mutter_effective_dim(dim: u32, scale_percent: Option<u32>, exact_scale: Option<&str>) -> i32 {
+    if let Some(exact) = exact_scale
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|s| s.is_finite() && (0.5..=4.0).contains(s))
+    {
+        return (f64::from(dim) / exact).round().max(1.0) as i32;
+    }
     scale_percent
         .filter(|&s| (50..=400).contains(&s))
         .map(|s| ((f64::from(dim) * 100.0) / f64::from(s)).round() as i32)
@@ -784,8 +880,8 @@ fn reflow_mutter_sibling_x(displays: &mut [LinuxDisplay]) {
     let mut placed: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(displays.len());
     for idx in order {
         let d = &mut displays[idx];
-        let eff_w = mutter_effective_dim(d.width, d.scale_percent);
-        let eff_h = mutter_effective_dim(d.height, d.scale_percent);
+        let eff_w = mutter_effective_dim(d.width, d.scale_percent, d.exact_scale.as_deref());
+        let eff_h = mutter_effective_dim(d.height, d.scale_percent, d.exact_scale.as_deref());
         for _ in 0..=placed.len() {
             let mut moved = false;
             for &(px, px_end, py, py_end) in &placed {
@@ -923,6 +1019,7 @@ pub fn parse_mutter_display_state(raw: &str) -> Vec<LinuxDisplay> {
                     height: cur_h,
                 },
                 scale_percent: None,
+                exact_scale: None,
                 transform: None,
                 modes,
             });
@@ -946,13 +1043,22 @@ pub fn parse_mutter_display_state(raw: &str) -> Vec<LinuxDisplay> {
             if fields.len() >= 5 {
                 let lx = fields[0].strip_prefix("int32").unwrap_or(fields[0]).trim().parse::<i32>().ok();
                 let ly = fields[1].strip_prefix("int32").unwrap_or(fields[1]).trim().parse::<i32>().ok();
-                let lscale = fields[2]
+                let raw_scale_tok = fields[2]
                     .strip_prefix("double")
                     .unwrap_or(fields[2])
-                    .trim()
+                    .trim();
+                let parsed_scale = raw_scale_tok
                     .parse::<f64>()
                     .ok()
-                    .map(|s| (s * 100.0).round().clamp(50.0, 400.0) as u32);
+                    .filter(|s| s.is_finite() && (0.5..=4.0).contains(s));
+                let lscale = parsed_scale.map(|s| (s * 100.0).round().clamp(50.0, 400.0) as u32);
+                let lexact_scale = parsed_scale.map(|s| {
+                    if raw_scale_tok.contains('.') {
+                        raw_scale_tok.to_string()
+                    } else {
+                        format!("{s:.1}")
+                    }
+                });
                 let ltransform = fields[3]
                     .strip_prefix("uint32")
                     .unwrap_or(fields[3])
@@ -973,6 +1079,9 @@ pub fn parse_mutter_display_state(raw: &str) -> Vec<LinuxDisplay> {
                     }
                     if lscale.is_some() {
                         d.scale_percent = lscale;
+                    }
+                    if lexact_scale.is_some() {
+                        d.exact_scale = lexact_scale;
                     }
                     if ltransform.is_some() {
                         d.transform = ltransform;
@@ -1037,6 +1146,37 @@ struct MutterLiveMode {
     height: u32,
     fps: f64,
     is_current: bool,
+    supported_scales: Vec<(f64, String)>,
+}
+
+fn parse_mutter_scale_token(raw_tok: &str) -> Option<(f64, String)> {
+    let trimmed = raw_tok.trim().strip_prefix("double").unwrap_or(raw_tok).trim();
+    let val = trimmed.parse::<f64>().ok()?;
+    if !val.is_finite() || !(0.25..=8.0).contains(&val) {
+        return None;
+    }
+    let formatted = if trimmed.contains('.') || trimmed.contains('e') || trimmed.contains('E') {
+        trimmed.to_string()
+    } else {
+        format!("{val:.1}")
+    };
+    Some((val, formatted))
+}
+
+fn parse_mode_supported_scales(mode_tail: &str) -> Vec<(f64, String)> {
+    let dict_start = mode_tail.find('{').unwrap_or(mode_tail.len());
+    let head = &mode_tail[..dict_start];
+    let Some(open_br) = head.find('[') else {
+        return Vec::new();
+    };
+    let Some(close_rel) = head[open_br + 1..].find(']') else {
+        return Vec::new();
+    };
+    let inner = &head[open_br + 1..open_br + 1 + close_rel];
+    inner
+        .split(',')
+        .filter_map(parse_mutter_scale_token)
+        .collect()
 }
 
 fn parse_mutter_live_modes(raw: &str) -> BTreeMap<String, Vec<MutterLiveMode>> {
@@ -1071,13 +1211,16 @@ fn parse_mutter_live_modes(raw: &str) -> BTreeMap<String, Vec<MutterLiveMode>> {
                             .trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.')
                             .parse::<f64>()
                             .unwrap_or(60.0);
-                        let is_current = mode_tuple_tail(chunk, mpos).contains("'is-current': <true>");
+                        let tail = mode_tuple_tail(chunk, mpos);
+                        let is_current = tail.contains("'is-current': <true>");
+                        let supported_scales = parse_mode_supported_scales(tail);
                         modes.push(MutterLiveMode {
                             id: mode_id.to_string(),
                             width: w,
                             height: h,
                             fps,
                             is_current,
+                            supported_scales,
                         });
                     }
                 }
@@ -1090,12 +1233,12 @@ fn parse_mutter_live_modes(raw: &str) -> BTreeMap<String, Vec<MutterLiveMode>> {
     map
 }
 
-fn resolve_mutter_mode_id<'a>(
+fn resolve_mutter_live_mode<'a>(
     modes: &'a [MutterLiveMode],
     requested_mode_id: &str,
-) -> Option<&'a str> {
+) -> Option<&'a MutterLiveMode> {
     if let Some(exact) = modes.iter().find(|m| m.id == requested_mode_id) {
-        return Some(exact.id.as_str());
+        return Some(exact);
     }
     let (res_part, rate_part) = requested_mode_id.split_once('@')?;
     let (w_s, h_s) = res_part.split_once('x')?;
@@ -1116,7 +1259,7 @@ fn resolve_mutter_mode_id<'a>(
         }
     }
     if let Some((m, _)) = best {
-        return Some(m.id.as_str());
+        return Some(m);
     }
     if let Some(current) = modes
         .iter()
@@ -1126,16 +1269,61 @@ fn resolve_mutter_mode_id<'a>(
             "[piulink-linux-display] Mutter mode '{requested_mode_id}' not matched within 1.5Hz; falling back to current mode '{}' (effective_fps={:.3}, reason=no_close_fps_match)",
             current.id, current.fps
         );
-        return Some(current.id.as_str());
+        return Some(current);
     }
     if let Some(first) = modes.iter().find(|m| m.width == width && m.height == height) {
         eprintln!(
             "[piulink-linux-display] Mutter mode '{requested_mode_id}' not matched within 1.5Hz; falling back to first matching resolution mode '{}' (effective_fps={:.3}, reason=resolution_only_fallback)",
             first.id, first.fps
         );
-        return Some(first.id.as_str());
+        return Some(first);
     }
     None
+}
+
+fn snap_mutter_scale_for_mode<'a>(
+    mode: &'a MutterLiveMode,
+    requested_scale_raw: &str,
+) -> Option<&'a str> {
+    if mode.supported_scales.is_empty() {
+        return None;
+    }
+    let (req_val, _) = parse_mutter_scale_token(requested_scale_raw)?;
+    if let Some((_, exact)) = mode
+        .supported_scales
+        .iter()
+        .find(|(_, s)| s == requested_scale_raw.trim())
+    {
+        return Some(exact.as_str());
+    }
+    mode.supported_scales
+        .iter()
+        .min_by(|(a, _), (b, _)| {
+            (a - req_val)
+                .abs()
+                .partial_cmp(&(b - req_val).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(_, s)| s.as_str())
+}
+
+fn find_logical_monitor_scale_span(arg: &str, search_from: usize, list_start: usize) -> Option<(usize, usize)> {
+    let slice = &arg[search_from..list_start];
+    let tuple_open_rel = slice.rfind('(')?;
+    let tuple_body_start = search_from + tuple_open_rel + 1;
+    let header = &arg[tuple_body_start..list_start];
+    let c1 = header.find(',')?;
+    let c2_rel = header[c1 + 1..].find(',')?;
+    let c2 = c1 + 1 + c2_rel;
+    let c3_rel = header[c2 + 1..].find(',')?;
+    let c3 = c2 + 1 + c3_rel;
+
+    let raw_field = &header[c2 + 1..c3];
+    let lead_ws = raw_field.len() - raw_field.trim_start().len();
+    let trail_ws = raw_field.len() - raw_field.trim_end().len();
+    let start = tuple_body_start + c2 + 1 + lead_ws;
+    let end = tuple_body_start + c3 - trail_ws;
+    (start < end).then_some((start, end))
 }
 
 fn rewrite_mutter_logical_monitors_modes(
@@ -1145,7 +1333,7 @@ fn rewrite_mutter_logical_monitors_modes(
     if live_modes.is_empty() || !arg.contains("[('") {
         return arg.to_string();
     }
-    let mut out = String::with_capacity(arg.len());
+    let mut out = String::with_capacity(arg.len() + 32);
     let mut cursor = 0usize;
     while let Some(rel) = arg[cursor..].find("[('") {
         let start = cursor + rel;
@@ -1162,14 +1350,29 @@ fn rewrite_mutter_logical_monitors_modes(
         let mode_end = mode_start + mode_end_rel;
         let requested_mode = &arg[mode_start..mode_end];
 
-        out.push_str(&arg[cursor..mode_start]);
-        if let Some(modes) = live_modes.get(connector) {
-            if let Some(resolved) = resolve_mutter_mode_id(modes, requested_mode) {
-                out.push_str(resolved);
-            } else {
-                out.push_str(requested_mode);
+        let resolved_live_mode = live_modes
+            .get(connector)
+            .and_then(|modes| resolve_mutter_live_mode(modes, requested_mode));
+
+        if let Some(live_mode) = resolved_live_mode {
+            if let Some((scale_start, scale_end)) =
+                find_logical_monitor_scale_span(arg, cursor, start)
+            {
+                let requested_scale = &arg[scale_start..scale_end];
+                if let Some(snapped_scale) = snap_mutter_scale_for_mode(live_mode, requested_scale)
+                {
+                    out.push_str(&arg[cursor..scale_start]);
+                    out.push_str(snapped_scale);
+                    out.push_str(&arg[scale_end..mode_start]);
+                    out.push_str(&live_mode.id);
+                    cursor = mode_end;
+                    continue;
+                }
             }
+            out.push_str(&arg[cursor..mode_start]);
+            out.push_str(&live_mode.id);
         } else {
+            out.push_str(&arg[cursor..mode_start]);
             out.push_str(requested_mode);
         }
         cursor = mode_end;
@@ -1224,16 +1427,24 @@ fn format_mutter_logical_monitors(displays: &[LinuxDisplay]) -> String {
         let is_primary = d.is_primary || (idx == 0 && !displays.iter().any(|x| x.is_primary));
         let mode_id = format!("{}x{}@{}.000", d.width, d.height, d.refresh_rate.max(30));
         let connector = d.connector.replace('\'', "");
-        let scale = d
-            .scale_percent
-            .filter(|&s| (50..=400).contains(&s))
-            .map(|s| f64::from(s) / 100.0)
-            .unwrap_or(1.0);
-        let scale_str = if (scale - 1.0).abs() < 0.001 {
-            "1.0".to_string()
-        } else {
-            format!("{scale:.2}")
-        };
+        let scale_str = d
+            .exact_scale
+            .as_deref()
+            .and_then(parse_mutter_scale_token)
+            .filter(|(s, _)| (0.5..=4.0).contains(s))
+            .map(|(_, formatted)| formatted)
+            .unwrap_or_else(|| {
+                let scale = d
+                    .scale_percent
+                    .filter(|&s| (50..=400).contains(&s))
+                    .map(|s| f64::from(s) / 100.0)
+                    .unwrap_or(1.0);
+                if (scale - 1.0).abs() < 0.001 {
+                    "1.0".to_string()
+                } else {
+                    format!("{scale:.2}")
+                }
+            });
         let transform = d.transform.unwrap_or(0);
         entries.push(format!(
             "({}, {}, {}, uint32 {}, {}, [('{}', '{}', {{}})])",
@@ -1425,6 +1636,7 @@ pub fn detect_drm_virtual_displays() -> Vec<LinuxDisplay> {
                 height: chosen_mode.height,
             },
             scale_percent: None,
+            exact_scale: None,
             transform: None,
             modes,
         });
@@ -1671,6 +1883,7 @@ pub fn plan_virtual_display_mode_commands(
                         height,
                     },
                     scale_percent: None,
+                    exact_scale: None,
                     transform: None,
                     modes: vec![DisplayMode { width, height, fps }],
                 });
@@ -1789,6 +2002,7 @@ pub fn fallback_virtual_display() -> LinuxDisplay {
             height: 1080,
         },
         scale_percent: None,
+        exact_scale: None,
         transform: None,
         modes: vec![
             DisplayMode {
@@ -2313,6 +2527,16 @@ pub fn validate_selection(display: &LinuxDisplay, req: &DisplaySelectionRequest)
     if req.exclusive && !display.is_virtual {
         bail!("display_mode_unavailable: exclusive mode requires virtual display");
     }
+    if display.backend == DisplayBackend::Headless && display.is_virtual {
+        // A synthetic source has no physical connector to reconfigure. Only
+        // accept a complete advertised mode, never a width/height cross-product.
+        let width = req.width.unwrap_or(display.width);
+        let height = req.height.unwrap_or(display.height);
+        let fps = req.fps.filter(|&f| f > 0).unwrap_or(display.refresh_rate);
+        if display.modes.iter().any(|m| m.width == width && m.height == height && m.fps == fps) {
+            return Ok(());
+        }
+    }
     if let Some(w) = req.width {
         if w != display.width {
             bail!("display_mode_unavailable: width {w} != {}", display.width);
@@ -2360,6 +2584,7 @@ mod tests {
                 height: 1080,
             },
             scale_percent: None,
+            exact_scale: None,
             transform: None,
             modes: vec![DisplayMode {
                 width: 1920,
@@ -2585,5 +2810,61 @@ mod tests {
         let plan = plan_mutter_apply_command(None, &[disp]).expect("mutter plan");
         assert!(resolve_mutter_command_args(&plan, None).is_err());
         assert!(resolve_mutter_command_args(&plan, Some("malformed")).is_err());
+    }
+
+    #[test]
+    fn mutter_fractional_scale_preserves_exact_f64_and_snaps_legacy_rounded_or_switched_modes() {
+        let live_state = "(uint32 1, [\
+            (('eDP-1', 'CSO', '0x076d', '0x00000000'), [\
+                ('2560x1600@59.994', 2560, 1600, 59.993923187255859, 1.6666666269302368, [1.0, 1.25, 1.3333333730697632, 1.6666666269302368, 2.0, 2.5, 2.6666667461395264, 3.3333332538604736], {'is-current': <true>, 'is-preferred': <true>}),\
+                ('1280x720@59.994', 1280, 720, 59.993923187255859, 1.0, [1.0, 1.25, 1.3333333730697632], {})\
+            ], {})\
+        ], [\
+            (0, 0, 1.6666666269302368, uint32 0, true, [('eDP-1', 'CSO', '0x076d', '0x00000000')], @a{sv} {})\
+        ], {})";
+
+        let parsed = parse_mutter_display_state(live_state);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].scale_percent, Some(167));
+        assert_eq!(
+            parsed[0].exact_scale.as_deref(),
+            Some("1.6666666269302368")
+        );
+        assert_eq!(
+            mutter_effective_dim(2560, parsed[0].scale_percent, parsed[0].exact_scale.as_deref()),
+            1536
+        );
+
+        let fresh_plan = plan_mutter_apply_command(None, &parsed).unwrap();
+        assert!(
+            fresh_plan.args[10].contains("1.6666666269302368"),
+            "fresh plan must preserve exact scale: {:?}",
+            fresh_plan.args
+        );
+        let fresh_resolved = resolve_mutter_command_args(&fresh_plan, Some(live_state)).unwrap();
+        assert_eq!(
+            fresh_resolved[10],
+            "[(0, 0, 1.6666666269302368, uint32 0, true, [('eDP-1', '2560x1600@59.994', {})])]"
+        );
+
+        let mut legacy_disp = parsed[0].clone();
+        legacy_disp.exact_scale = None;
+        let legacy_plan = plan_mutter_apply_command(None, &[legacy_disp]).unwrap();
+        assert!(legacy_plan.args[10].contains("1.67"));
+        let legacy_resolved = resolve_mutter_command_args(&legacy_plan, Some(live_state)).unwrap();
+        assert_eq!(
+            legacy_resolved[10],
+            "[(0, 0, 1.6666666269302368, uint32 0, true, [('eDP-1', '2560x1600@59.994', {})])]"
+        );
+
+        let mut switched_disp = parsed[0].clone();
+        switched_disp.width = 1280;
+        switched_disp.height = 720;
+        let switch_plan = plan_mutter_apply_command(None, &[switched_disp]).unwrap();
+        let switch_resolved = resolve_mutter_command_args(&switch_plan, Some(live_state)).unwrap();
+        assert_eq!(
+            switch_resolved[10],
+            "[(0, 0, 1.3333333730697632, uint32 0, true, [('eDP-1', '1280x720@59.994', {})])]"
+        );
     }
 }

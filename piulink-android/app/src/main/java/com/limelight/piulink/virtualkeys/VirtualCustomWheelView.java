@@ -23,6 +23,7 @@ import com.limelight.R;
 public final class VirtualCustomWheelView extends View {
     public interface EditListener {
         void onSelected(VirtualKeyItem item);
+        void onEditGestureFinished(VirtualKeyItem item);
         void onDragged(VirtualKeyItem item, float newXPercent, float newYPercent);
     }
 
@@ -310,18 +311,22 @@ public final class VirtualCustomWheelView extends View {
 
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
-                dragPointerId = MotionEvent.INVALID_POINTER_ID;
+                finishDrag();
                 return true;
 
             case MotionEvent.ACTION_POINTER_UP:
-                if (event.getPointerId(event.getActionIndex()) == dragPointerId) {
-                    dragPointerId = MotionEvent.INVALID_POINTER_ID;
-                }
+                if (event.getPointerId(event.getActionIndex()) == dragPointerId) finishDrag();
                 return true;
 
             default:
                 return false;
         }
+    }
+
+    private void finishDrag() {
+        if (dragPointerId == MotionEvent.INVALID_POINTER_ID) return;
+        dragPointerId = MotionEvent.INVALID_POINTER_ID;
+        if (editListener != null) editListener.onEditGestureFinished(item);
     }
 
     private boolean handlePlayTouch(MotionEvent event) {

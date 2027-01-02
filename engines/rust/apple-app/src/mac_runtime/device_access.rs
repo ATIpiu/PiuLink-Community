@@ -150,7 +150,7 @@ impl MacRuntime {
     }
 
     pub fn set_session_guardian(&self, enabled: bool) -> Result<(), String> {
-        let reply = self.send_ipc("Session guardian reply ", |id| {
+        let reply = self.send_ipc("Session reply ", |id| {
             format!("session-guardian {id} {}", if enabled { "true" } else { "false" })
         })?;
         ensure_ipc_ok(&reply)
@@ -265,7 +265,13 @@ impl MacRuntime {
     }
 
     pub fn disconnect_session(&self) -> Result<(), String> {
-        let reply = self.send_ipc("Disconnect reply ", |id| format!("disconnect-session {id}"))?;
+        let status = self.send_ipc("Session reply ", |id| format!("session {id}"))?;
+        ensure_ipc_ok(&status)?;
+        let snapshot: Value = serde_json::from_str(&status).map_err(|e| e.to_string())?;
+        let session = snapshot.pointer("/session/id").and_then(Value::as_str)
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .ok_or_else(|| "当前没有活跃的远端串流会话。".to_owned())?;
+        let reply = self.send_ipc("Session reply ", |id| format!("disconnect-session {id} {session}"))?;
         ensure_ipc_ok(&reply)
     }
 }

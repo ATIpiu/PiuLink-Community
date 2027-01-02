@@ -317,6 +317,8 @@ fn build_gstreamer_video_args(
                 "nvh265enc".into(),
                 "preset=low-latency-hq".into(),
                 "zerolatency=true".into(),
+                "bframes=0".into(),
+                "aud=true".into(),
                 format!("bitrate={bitrate_kbps}"),
                 format!("gop-size={gop}"),
             ]);
@@ -325,6 +327,8 @@ fn build_gstreamer_video_args(
                 "vah265enc".into(),
                 format!("bitrate={bitrate_kbps}"),
                 "rate-control=cbr".into(),
+                "b-frames=0".into(),
+                "aud=true".into(),
                 format!("key-int-max={gop}"),
             ]);
         } else {
@@ -332,6 +336,7 @@ fn build_gstreamer_video_args(
                 "x265enc".into(),
                 "tune=zerolatency".into(),
                 "speed-preset=ultrafast".into(),
+                "option-string=aud=1:bframes=0:repeat-headers=1".into(),
                 format!("bitrate={bitrate_kbps}"),
                 format!("key-int-max={gop}"),
             ]);
@@ -349,6 +354,8 @@ fn build_gstreamer_video_args(
                 "nvh264enc".into(),
                 "preset=low-latency-hq".into(),
                 "zerolatency=true".into(),
+                "bframes=0".into(),
+                "aud=true".into(),
                 format!("bitrate={bitrate_kbps}"),
                 format!("gop-size={gop}"),
             ]);
@@ -357,6 +364,8 @@ fn build_gstreamer_video_args(
                 "vah264enc".into(),
                 format!("bitrate={bitrate_kbps}"),
                 "rate-control=cbr".into(),
+                "b-frames=0".into(),
+                "aud=true".into(),
                 format!("key-int-max={gop}"),
             ]);
         } else {
@@ -402,12 +411,28 @@ fn try_run_gstreamer_video(
         encoder,
     );
 
-    Command::new("gst-launch-1.0")
-        .args(&args)
+    let mut cmd = Command::new("gst-launch-1.0");
+    cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
+        .stderr(Stdio::inherit());
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let expected_ppid = unsafe { libc::getpid() };
+        unsafe {
+            cmd.pre_exec(move || {
+                // Bind gst-launch-1.0 lifetime strictly to its parent helper process so
+                // killing piulink-linux-host immediately kills gst-launch-1.0 and closes pipe:1.
+                let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                if libc::getppid() != expected_ppid {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+    }
+    cmd.status()
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]

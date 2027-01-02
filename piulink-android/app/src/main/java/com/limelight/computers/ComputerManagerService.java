@@ -380,14 +380,20 @@ public class ComputerManagerService extends Service {
                                 ComputerDetails prechecked = null;
                                 int generation = networkGeneration.get();
                                 if (precheckSavedHosts && tuple.computer.serverCert != null &&
-                                        tuple.precheckedGeneration != generation && precheckSlots.tryAcquire()) {
+                                        tuple.precheckedGeneration != generation &&
+                                        (tuple.lastPrecheckGeneration != generation ||
+                                                SystemClock.elapsedRealtime() >= tuple.retryPrecheckAtMs) &&
+                                        precheckSlots.tryAcquire()) {
                                     try {
-                                        tuple.precheckedGeneration = generation;
+                                        tuple.lastPrecheckGeneration = generation;
                                         prechecked = binder.probeDesktopRoute(new ComputerDetails(tuple.computer), null, 10_000);
                                         if (generation != networkGeneration.get()) continue;
                                         if (prechecked != null) {
+                                            tuple.precheckedGeneration = generation;
                                             tuple.verified = new VerifiedHomeRoute(prechecked, generation);
                                             LimeLog.info("PiuLink startup route precheck verified a paired Host");
+                                        } else {
+                                            tuple.retryPrecheckAtMs = SystemClock.elapsedRealtime() + 30_000L;
                                         }
                                     } finally {
                                         precheckSlots.release();
@@ -438,7 +444,9 @@ public class ComputerManagerService extends Service {
                     // Enforce the poll data TTL
                     long verifiedAt = tuple.lastSuccessfulPollMs;
                     ComputerDetails.AddressTuple address = tuple.computer.activeAddress;
-                    if (address != null && DirectInviteTunnel.isEndpoint(address.address)) {
+                    if (address != null && ComputerDetails.isLoopbackAddress(address.address)) {
+                        // A dead tunnel must not inherit the old LAN poll TTL.
+                        // Only a matching retained, authenticated path may stay online.
                         verifiedAt = DirectInviteTunnel.retainedVerificationTime(
                                 ComputerManagerService.this, tuple.computer.uuid, address);
                     }
@@ -576,10 +584,17 @@ public class ComputerManagerService extends Service {
             String savedPin = com.limelight.piulink.access.DeviceAccessFlow.pinnedKey(ComputerManagerService.this, found.uuid);
             String pin = savedPin;
             if (pin == null) {
-                try { pin = com.limelight.piulink.access.DeviceAccessFlow.discoverKey(ComputerManagerService.this, address.address,
-                        com.limelight.piulink.access.DeviceAccessFlow.companionPort(ComputerManagerService.this, found.uuid, address.address)); }
-                catch (IOException notAvailable) {
-                    if (confirmedPin != null || askOwner || password != null) throw notAvailable;
+                int companionPort = com.limelight.piulink.access.DeviceAccessFlow.companionPort(
+                        ComputerManagerService.this, found.uuid, address.address, address.port);
+                try {
+                    pin = com.limelight.piulink.access.DeviceAccessFlow.discoverKey(
+                            ComputerManagerService.this, address.address, companionPort);
+                } catch (IOException notAvailable) {
+                    if (confirmedPin != null || askOwner || password != null || found.deviceAccessRequired
+                            || address.port != NvHTTP.DEFAULT_HTTP_PORT) {
+                        throw new com.limelight.piulink.access.DeviceAccessFlow.CompanionUnreachableException(
+                                companionPort, notAvailable);
+                    }
                     if (expectedId != null) return addHistoricalAddress(expectedId, address) ? found.uuid : null;
                     ComputerDetails legacy = new ComputerDetails();
                     legacy.manualAddress = address;
@@ -605,7 +620,7 @@ public class ComputerManagerService extends Service {
                 if (progress != null) progress.accept(com.limelight.R.string.invite_authorizing);
                 LimeLog.info(askOwner ? "PiuLink requesting Host approval" : "PiuLink checking device access");
                 int companionPort = com.limelight.piulink.access.DeviceAccessFlow.companionPort(
-                        ComputerManagerService.this, found.uuid, found.activeAddress.address);
+                        ComputerManagerService.this, found.uuid, found.activeAddress.address, found.activeAddress.port);
                 com.limelight.piulink.access.DeviceAccessClient.Result access =
                         com.limelight.piulink.access.DeviceAccessFlow.authorize(ComputerManagerService.this,
                                 found.activeAddress.address, companionPort,
@@ -786,7 +801,7 @@ public class ComputerManagerService extends Service {
         }
 
         private ComputerDetails verifyDesktopEndpoint(ComputerDetails saved, ComputerDetails.AddressTuple address) {
-            if (DirectInviteTunnel.isEndpoint(address.address) &&
+            if (ComputerDetails.isLoopbackAddress(address.address) &&
                     !address.equals(DirectInviteTunnel.preferred(ComputerManagerService.this, saved.uuid))) return null;
             long t0 = SystemClock.elapsedRealtime();
             try {
@@ -811,6 +826,8 @@ public class ComputerManagerService extends Service {
                 }
                 peer.activeAddress = address;
                 peer.serverCert = saved.serverCert;
+                com.limelight.piulink.access.DeviceAccessFlow.noteVerifiedCompanionPort(
+                        ComputerManagerService.this, saved.uuid, address.address, peer.companionPort);
                 DirectInviteTunnel.retainVerified(ComputerManagerService.this, saved.uuid, address,
                         idManager.getUniqueId());
                 LimeLog.info("[route-probe] endpoint OK ms=" +
@@ -1265,9 +1282,14 @@ public class ComputerManagerService extends Service {
                 // Never merge distinct hosts solely by display name, as two independent
                 // machines may legitimately share the same hostname.
                 if (isSameHostIdentity(tuple.computer, details)) {
-                    // Update the saved computer with potentially new details
-                    tuple.computer.update(details);
-                    if (justPolled) tuple.lastSuccessfulPollMs = SystemClock.elapsedRealtime();
+                    // Follow the same list -> network lock order as removal and
+                    // route invalidation. An in-flight poll must finish first.
+                    synchronized (tuple.networkLock) {
+                        tuple.computer.update(details);
+                        tuple.verified = null;
+                        tuple.precheckedGeneration = -1;
+                        if (justPolled) tuple.lastSuccessfulPollMs = SystemClock.elapsedRealtime();
+                    }
 
                     // Start a polling thread if polling is active
                     if (pollingActive && tuple.thread == null) {
@@ -1527,6 +1549,8 @@ public class ComputerManagerService extends Service {
     }
 
     private ComputerDetails tryPollIp(ComputerDetails details, ComputerDetails.AddressTuple address, boolean[] unreachable) {
+        if (ComputerDetails.isLoopbackAddress(address.address) &&
+                !DirectInviteTunnel.isCurrentEndpoint(this, address)) return null;
         try {
             // If the current address's port number matches the active address's port number, we can also assume
             // the HTTPS port will also match. This assumption is currently safe because Sunshine sets all ports
@@ -1597,7 +1621,13 @@ public class ComputerManagerService extends Service {
                 return null;
             }
 
-            com.limelight.piulink.access.DeviceAccessFlow.noteCompanionPort(newDetails.uuid, address.address, newDetails.companionPort);
+            if (details.serverCert != null && newDetails.pairState == PairingManager.PairState.PAIRED) {
+                com.limelight.piulink.access.DeviceAccessFlow.noteVerifiedCompanionPort(
+                        this, newDetails.uuid, address.address, newDetails.companionPort);
+            } else {
+                com.limelight.piulink.access.DeviceAccessFlow.noteCompanionPort(
+                        newDetails.uuid, address.address, newDetails.companionPort);
+            }
             return newDetails;
         } catch (XmlPullParserException e) {
             LimeLog.warning("Host poll XML parse failed at " + address + ": " + e.getMessage());
@@ -1635,8 +1665,9 @@ public class ComputerManagerService extends Service {
 
     private void startParallelPollThread(ParallelPollTuple tuple, java.util.concurrent.Semaphore completions) {
         String addressKey = tuple.address.toString();
-        boolean activeTunnel = DirectInviteTunnel.isEndpoint(tuple.address.address);
-        if (!addressProbeBackoff.shouldProbe(addressKey, activeTunnel)) {
+        boolean activeTunnel = DirectInviteTunnel.isCurrentEndpoint(this, tuple.address);
+        if ((!activeTunnel && ComputerDetails.isLoopbackAddress(tuple.address.address)) ||
+                !addressProbeBackoff.shouldProbe(addressKey, activeTunnel)) {
             tuple.complete = true;
             tuple.returnedDetails = null;
             LimeLog.info("Skipping backed-off Host address " + tuple.address + " for " +
@@ -1676,6 +1707,8 @@ public class ComputerManagerService extends Service {
         java.util.Collections.addAll(candidates, selected, details.localAddress, details.activeAddress,
                 details.manualAddress, details.remoteAddress, details.ipv6Address);
         candidates.remove(null);
+        candidates.removeIf(candidate -> ComputerDetails.isLoopbackAddress(candidate.address) &&
+                !candidate.equals(DirectInviteTunnel.preferred(this, details.uuid)));
         ComputerDetails result = pollAddresses(details, new ArrayList<>(candidates), Long.MAX_VALUE,
                 id != null && details.state != ComputerDetails.State.ONLINE);
         if (selected != null && id != null && (result == null || !selected.equals(result.activeAddress))) {
@@ -2265,6 +2298,8 @@ class PollingTuple {
     public volatile long lastSuccessfulPollMs;
     public volatile VerifiedHomeRoute verified;
     public int precheckedGeneration = -1; // guarded by networkLock
+    public int lastPrecheckGeneration = -1;
+    public long retryPrecheckAtMs;
 
     public PollingTuple(ComputerDetails computer, Thread thread) {
         this.computer = computer;

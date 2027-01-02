@@ -530,6 +530,8 @@ unsafe fn wndproc_inner(
             state.stop.store(true, Ordering::Release);
             if state.menu_open.get() {
                 state.pending_close.set(true);
+                // Wake the panel's GetMessage even when WM_CLOSE was sent synchronously.
+                PostMessageW(window, WM_NULL, 0, 0);
                 EndMenu();
                 return 0;
             }
@@ -761,7 +763,9 @@ unsafe fn wndproc_inner(
                 && wparam == VK_F4 as usize
                 && (!state.playing.get()
                     || state.view_only()
-                    || state.key_policy.get() == crate::system_keys::Policy::Never)
+                    || !state.key_policy.get().captures(
+                        state.windowed.get().is_some() || state.borderless_window.get().is_some(),
+                    ))
             {
                 return DefWindowProcW(window, message, wparam, lparam);
             }

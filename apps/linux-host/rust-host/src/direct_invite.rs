@@ -79,6 +79,8 @@ pub struct DirectSidecarStart {
     pub client_id: String,
     pub lease: DirectSidecarLease,
     pub reverse_file_transfer: bool,
+    pub tcp_ports: Vec<u16>,
+    pub udp_ports: Vec<u16>,
 }
 
 struct ActivePunch {
@@ -736,6 +738,17 @@ pub fn build_sidecar_start_json(
     ticket: &str,
     secret: &[u8],
 ) -> Result<String> {
+    build_sidecar_start_for_port(service_base, offer_id, ticket, secret, crate::host_state::DEFAULT_HTTP_PORT)
+}
+
+fn build_sidecar_start_for_port(
+    service_base: &str,
+    offer_id: &str,
+    ticket: &str,
+    secret: &[u8],
+    http_port: u16,
+) -> Result<String> {
+    let ports = crate::host_state::DerivedPorts::from_http_port(http_port);
     if secret.len() != 32 {
         bail!("Transport secret must be 32 bytes");
     }
@@ -752,6 +765,8 @@ pub fn build_sidecar_start_json(
             host_client_id: "host".to_string(),
         },
         reverse_file_transfer: true,
+        tcp_ports: vec![ports.https, ports.http, ports.rtsp, ports.companion, ports.file_transfer],
+        udp_ports: vec![ports.video, ports.control, ports.audio, ports.rtsp],
     };
     serde_json::to_string(&payload).context("serialize piulink-direct start payload")
 }
@@ -785,6 +800,16 @@ fn is_lan_hint_addr(raw: &str) -> bool {
             v6.to_ipv4_mapped().is_none() && (v6.segments()[0] & 0xfe00) == 0xfc00
         }
     }
+}
+
+pub(crate) fn with_http_port(addresses: Vec<String>, port: u16) -> Vec<String> {
+    if port == crate::host_state::DEFAULT_HTTP_PORT {
+        return addresses;
+    }
+    addresses.into_iter().filter_map(|addr| {
+        let ip = addr.parse::<IpAddr>().ok()?;
+        Some(std::net::SocketAddr::new(ip, port).to_string())
+    }).collect()
 }
 
 /// Builds a `~`-delimited LAN hints string (up to 4 addresses, max 192 bytes)
@@ -985,6 +1010,7 @@ fn sleep_interruptible_pair(duration: Duration, stop_a: &AtomicBool, stop_b: &At
 }
 
 struct InviteSnapshot {
+    http_port: u16,
     has_password: bool,
     public_enabled: bool,
     invite_enabled: bool,
@@ -1003,6 +1029,7 @@ fn load_invite_snapshot(state_path: &Path) -> Option<InviteSnapshot> {
     let has_password = data.has_any_password();
     let remote_code = data.remote_code();
     Some(InviteSnapshot {
+        http_port: data.active_http_port(),
         has_password,
         public_enabled: data.allow_public_direct,
         invite_enabled: data.invite.enabled,
@@ -1235,6 +1262,7 @@ fn run_server_worker(
         };
 
         let host_id = snap.host_id;
+        let http_port = crate::host_state::read_active_port(&paths).unwrap_or(snap.http_port);
         let public_enabled = snap.public_enabled;
 
         if last_owner
@@ -1265,7 +1293,7 @@ fn run_server_worker(
                 .unwrap_or(true),
         };
         if should_publish {
-            let candidates = collect_local_candidate_ips();
+            let candidates = with_http_port(collect_local_candidate_ips(), http_port);
             let lan_hints = build_lan_hints(&candidates);
             match publish_presence(
                 &agent,
@@ -1451,6 +1479,7 @@ fn run_server_worker(
                                         pending,
                                         secret,
                                         &service_base_clone,
+                                        http_port,
                                         public_enabled,
                                         &exe_clone,
                                         &slot_cancel,
@@ -1494,6 +1523,7 @@ fn serve_offer(
     pending: PendingOffer,
     secret: Zeroizing<Vec<u8>>,
     service_base: &str,
+    http_port: u16,
     public_enabled: bool,
     direct_exe: &Path,
     slot_cancel: &Arc<AtomicBool>,
@@ -1529,11 +1559,12 @@ fn serve_offer(
         }
     };
 
-    let start_json = match build_sidecar_start_json(
+    let start_json = match build_sidecar_start_for_port(
         service_base,
         &pending.offer.id,
         &pending.ticket,
         &secret,
+        http_port,
     ) {
         Ok(j) => j,
         Err(err) => {
@@ -1692,6 +1723,16 @@ mod tests {
         assert!(is_candidate_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10))));
         assert!(is_candidate_ip(IpAddr::V6("fd00::1".parse().unwrap())));
         assert!(is_candidate_ip(IpAddr::V6("2001:db8::1".parse().unwrap())));
+    }
+
+    #[test]
+    fn custom_port_matches_invite_hints_and_sidecar_listeners() {
+        let addresses = with_http_port(vec!["192.168.1.2".into(), "fd01::1".into()], 50100);
+        assert_eq!(build_lan_hints(&addresses), "192.168.1.2:50100~[fd01::1]:50100");
+        let raw = build_sidecar_start_for_port("https://example.org", "offer", "ticket", &[0; 32], 50100).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["tcpPorts"], serde_json::json!([50095, 50100, 50121, 48011, 48012]));
+        assert_eq!(v["udpPorts"], serde_json::json!([50109, 50110, 50111, 50121]));
     }
 
     #[test]

@@ -101,8 +101,8 @@ public final class BackgroundStreamService extends Service {
             }
         } catch (IllegalStateException | SecurityException unavailable) {
             LimeLog.warning("Could not promote the background stream service to foreground: " + unavailable.getClass().getSimpleName());
-            Intent denied = new Intent(ACTION_FOREGROUND_DENIED)
-                    .setPackage(getPackageName())
+            Intent denied = new Intent(this, BackgroundStreamActionReceiver.class)
+                    .setAction(ACTION_FOREGROUND_DENIED)
                     .putExtra(EXTRA_SESSION, session);
             sendBroadcast(denied);
             handler.post(() -> android.widget.Toast.makeText(

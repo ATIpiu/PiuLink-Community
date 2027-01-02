@@ -14,6 +14,7 @@ fn main() {
             .flag("-Werror")
             .compile("piulink_macos_shell");
         println!("cargo:rustc-link-lib=framework=Cocoa");
+        println!("cargo:rustc-link-lib=framework=CoreImage");
         println!("cargo:rustc-link-lib=framework=WebKit");
         println!("cargo:rustc-link-lib=framework=ApplicationServices");
     }

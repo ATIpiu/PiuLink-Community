@@ -179,7 +179,9 @@ fn local_access_password_policy_only_blocks_public_invite_and_trusted_devices_wi
     // Set a host password: now invite, public/P2P, trustDevice, AND local settings all succeed.
     let mut set_pwd = WireRequest::simple("setPassword");
     set_pwd.new_password = Some("SafeHostPass123!".into());
-    assert!(rt.handle_request(set_pwd).state.unwrap().has_password);
+    let changed = rt.handle_request(set_pwd).state.unwrap();
+    assert!(changed.has_password);
+    assert!(!changed.public_enabled, "setting a password must preserve the public opt-out");
 
     let mut pref_after = WireRequest::simple("setHostPref");
     pref_after.pref_name = Some("autoStart".into());
@@ -441,6 +443,53 @@ fn revocation_commands_immediately_invalidate_active_sessions_and_rotate_transfe
     assert_ne!(token_after_clear, token_after_set);
     assert_eq!(events.lock().unwrap().len(), 4);
     assert_eq!(events.lock().unwrap().last(), Some(&None));
+
+    // 5. rotateTempPassword & setTempPassword also fire global revocation (None) and clear active_stream_count.
+    rt.active_stream_count = 1;
+    assert!(rt.handle_request(WireRequest::simple("rotateTempPassword")).error.is_none());
+    assert_eq!(rt.active_stream_count, 0);
+    assert_eq!(events.lock().unwrap().len(), 5);
+    assert_eq!(events.lock().unwrap().last(), Some(&None));
+
+    rt.active_stream_count = 1;
+    let mut set_temp = WireRequest::simple("setTempPassword");
+    set_temp.new_password = Some("temp99".to_string());
+    assert!(rt.handle_request(set_temp).error.is_none());
+    assert_eq!(rt.active_stream_count, 0);
+    assert_eq!(events.lock().unwrap().len(), 6);
+    assert_eq!(events.lock().unwrap().last(), Some(&None));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn web_access_service_url_prefers_domain_and_status_refreshes_physical_display_cache() {
+    let servers = vec![
+        "https://47.93.41.226:8443/piulink/".to_string(),
+        "https://atipiu.org:8443/piulink/".to_string(),
+    ];
+    assert_eq!(
+        super::runtime::select_web_access_service_url(&servers),
+        "https://atipiu.org:8443/piulink/"
+    );
+    let ip_only = vec!["https://47.93.41.226:8443".to_string()];
+    assert_eq!(
+        super::runtime::select_web_access_service_url(&ip_only),
+        "https://47.93.41.226:8443/piulink/"
+    );
+
+    let dir = std::env::temp_dir().join(format!("piulink-la-phys-refresh-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = HostConfig::new(dir.clone());
+    let auth = DeviceAccessAuthority::open(dir.join("device-access.json")).unwrap();
+    let rec = DisplayRecoveryJournal::new(dir.join("recovery.json"));
+    let mut rt = HostRuntimeState::new(cfg, auth, rec, Arc::new(AtomicBool::new(false)));
+
+    let live_phys = crate::companion::has_active_physical_display();
+    rt.cached_has_physical_display = !live_phys;
+    let reply = rt.handle_request(WireRequest::simple("status"));
+    assert_eq!(reply.state.unwrap().has_physical_display, live_phys);
+    assert_eq!(rt.cached_has_physical_display, live_phys);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

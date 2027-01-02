@@ -25,19 +25,34 @@ static NSString *PLGamepadKey(NSData *certificate) {
     return pin.length == 64 ? [@"PiuLink.HostGamepad." stringByAppendingString:pin] : nil;
 }
 
-NSString *PLRequestedGamepad(NSData *certificate, NSArray<NSString *> *available) {
-    NSString *key = PLGamepadKey(certificate);
-    NSString *choice = key ? [NSUserDefaults.standardUserDefaults stringForKey:key] : nil;
-    if ([choice isEqualToString:@"default"]) return nil;
-    if (choice && [available containsObject:choice]) return choice;
-    // Fall back to global Matte preference PiuLink.HostGamepadMode when no per-host override exists.
-    NSString *globalMode = [NSUserDefaults.standardUserDefaults stringForKey:@"PiuLink.HostGamepadMode"];
-    if ([globalMode isEqualToString:@"xbox"] && [available containsObject:@"x360"]) return @"x360";
-    if ([globalMode isEqualToString:@"ps"]) {
-        if ([available containsObject:@"ds5"]) return @"ds5";
-        if ([available containsObject:@"ds4"]) return @"ds4";
+static NSString *PLHostDeviceMode(NSString *hostUUID, NSString *name) {
+    if (!hostUUID.length) return nil;
+    NSString *key = [@"PiuLink.HostStreamPrefs." stringByAppendingString:hostUUID.lowercaseString];
+    id mode = [NSUserDefaults.standardUserDefaults dictionaryForKey:key][name];
+    return [mode isKindOfClass:NSString.class] ? mode : nil;
+}
+
+NSString *PLRequestedGamepadForHost(NSData *certificate, NSArray<NSString *> *available, NSString *hostUUID) {
+    NSString *mode = PLHostDeviceMode(hostUUID, @"hostGamepadMode");
+    if (!mode) {
+        NSString *key = PLGamepadKey(certificate);
+        NSString *choice = key ? [NSUserDefaults.standardUserDefaults stringForKey:key] : nil;
+        if (key && [NSUserDefaults.standardUserDefaults doubleForKey:@"PiuLink.HostGamepadModeUpdated"] >
+            [NSUserDefaults.standardUserDefaults doubleForKey:[key stringByAppendingString:@".updated"]]) choice = nil;
+        if ([choice isEqualToString:@"default"]) return nil;
+        if (choice && [available containsObject:choice]) return choice;
+        mode = [NSUserDefaults.standardUserDefaults stringForKey:@"PiuLink.HostGamepadMode"];
     }
-    return nil;
+    if ([mode isEqualToString:@"xbox"]) mode = @"x360";
+    if ([mode isEqualToString:@"ps"]) {
+        // Preserve the previous automatic PlayStation preference.
+        mode = [available containsObject:@"ds5"] ? @"ds5" : @"ds4";
+    }
+    return mode && [available containsObject:mode] ? mode : nil;
+}
+
+NSString *PLRequestedGamepad(NSData *certificate, NSArray<NSString *> *available) {
+    return PLRequestedGamepadForHost(certificate, available, nil);
 }
 
 static void PLAnchor(UIAlertController *sheet, UIViewController *owner, UIView *source) {
@@ -59,6 +74,7 @@ void PLChooseGamepad(UIViewController *owner, UIView *source, NSData *certificat
         NSString *title = [mode isEqual:selected] ? [names[mode] stringByAppendingString:@" ✓"] : names[mode];
         [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
             [NSUserDefaults.standardUserDefaults setObject:mode forKey:key];
+            [NSUserDefaults.standardUserDefaults setDouble:NSDate.date.timeIntervalSince1970 forKey:[key stringByAppendingString:@".updated"]];
         }]];
     }
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
@@ -324,11 +340,8 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
     // this category if it is still the category we installed.
     AVAudioSessionCategoryOptions options = AVAudioSessionCategoryOptionDefaultToSpeaker |
         AVAudioSessionCategoryOptionAllowBluetoothA2DP | AVAudioSessionCategoryOptionMixWithOthers;
-#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
-    options |= AVAudioSessionCategoryOptionAllowBluetoothHFP;
-#else
-    options |= AVAudioSessionCategoryOptionAllowBluetooth;
-#endif
+    // Retain A2DP for playback and use the device input. Enabling HFP here
+    // forces even stereo-only playback into the lower-bandwidth call profile.
     if (![session setCategory:AVAudioSessionCategoryPlayAndRecord mode:AVAudioSessionModeDefault options:options error:nil])
         return NO;
     return [session setActive:YES error:nil];
@@ -427,6 +440,7 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
     uint16_t _port;
     PLMicCapture *_current;
     dispatch_queue_t _worker;
+    NSUInteger _routeChangeGeneration;
 }
 - (instancetype)initWithAddress:(NSString *)address port:(uint16_t)port certificate:(NSData *)cert lease:(NSString *)lease {
     if (!address.length || !port || !cert.length || ![[NSUUID alloc] initWithUUIDString:lease]) return nil;
@@ -465,8 +479,12 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
     dispatch_async(dispatch_get_main_queue(), ^{
         PLMicCapture *capture = self->_current;
         if (!capture || capture.cancelled) return;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            [capture restartAudioQueue];
+        NSUInteger generation = ++self->_routeChangeGeneration;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (generation != self->_routeChangeGeneration || capture != self->_current || capture.cancelled) return;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                [capture restartAudioQueue];
+            });
         });
     });
 }
@@ -680,7 +698,8 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
             while (targetVC.presentedViewController && !targetVC.presentedViewController.isBeingDismissed) {
                 targetVC = targetVC.presentedViewController;
             }
-            NSString *preferredBackend = [NSUserDefaults.standardUserDefaults stringForKey:@"PiuLink.HostMicBackend"];
+            NSString *preferredBackend = PLHostDeviceMode(self.hostUUID, @"hostMicBackend")
+                ?: [NSUserDefaults.standardUserDefaults stringForKey:@"PiuLink.HostMicBackend"];
             if (([preferredBackend isEqualToString:@"wasapi"] || [preferredBackend isEqualToString:@"usbip"]) &&
                 [backends containsObject:preferredBackend]) {
                 [AVAudioSession.sharedInstance requestRecordPermission:^(BOOL granted) {

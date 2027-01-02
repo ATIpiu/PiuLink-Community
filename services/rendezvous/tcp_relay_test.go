@@ -4,11 +4,35 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"testing"
 	"time"
 )
+
+func TestTCPRelayDisconnectedWaiterReleasesRoom(t *testing.T) {
+	s := newTCPRelayServer()
+	h := tcpRelayHello{Version: 1, Role: "host", LeaseID: "11111111-2222-3333-4444-555555555555", Ticket: "0123456789abcdef"}
+	for i := 0; i < 2; i++ {
+		client, server := net.Pipe()
+		done := make(chan struct{})
+		go func() { defer close(done); s.handleConn(context.Background(), server) }()
+		if err := json.NewEncoder(client).Encode(h); err != nil {
+			t.Fatal(err)
+		}
+		client.Close()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("stale waiter")
+		}
+		if len(s.waiting) != 0 || len(s.byPeer) != 0 || s.activeConns.Load() != 0 {
+			t.Fatal("room or peer quota leaked")
+		}
+	}
+}
 
 func TestTCPRelayPairsHostAndSourceBidirectionally(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -144,5 +168,96 @@ func TestTCPRelayRejectsTicketMismatch(t *testing.T) {
 	_ = json.Unmarshal(line, &ack)
 	if ack.OK || ack.Error != "ticket mismatch" {
 		t.Fatalf("expected ticket mismatch, got %+v", ack)
+	}
+}
+
+func TestTCPRelayWaiterGoroutineExitsAfterSessionClose(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	srv := newTCPRelayServer()
+	go func() { _ = srv.serve(ctx, ln) }()
+	time.Sleep(20 * time.Millisecond)
+
+	baselineGoroutines := runtime.NumGoroutine()
+
+	for i := 0; i < 16; i++ {
+		leaseID := fmt.Sprintf("11111111-2222-3333-4444-%012d", i)
+		ticket := "0123456789abcdef0123456789abcdef"
+
+		hostConn, err := net.DialTimeout("tcp", ln.Addr().String(), 3*time.Second)
+		if err != nil {
+			t.Fatalf("iter %d dial host: %v", i, err)
+		}
+		rawHost, _ := json.Marshal(tcpRelayHello{
+			Version:     1,
+			LeaseID:     leaseID,
+			Ticket:      ticket,
+			Role:        "host",
+			Fingerprint: "FP",
+		})
+		if _, err := hostConn.Write(append(rawHost, '\n')); err != nil {
+			t.Fatalf("iter %d write host hello: %v", i, err)
+		}
+		// Ensure host enters waiting map first so it takes the waiter branch.
+		time.Sleep(5 * time.Millisecond)
+
+		srcConn, err := net.DialTimeout("tcp", ln.Addr().String(), 3*time.Second)
+		if err != nil {
+			t.Fatalf("iter %d dial src: %v", i, err)
+		}
+		rawSrc, _ := json.Marshal(tcpRelayHello{
+			Version: 1,
+			LeaseID: leaseID,
+			Ticket:  ticket,
+			Role:    "source",
+		})
+		if _, err := srcConn.Write(append(rawSrc, '\n')); err != nil {
+			t.Fatalf("iter %d write src hello: %v", i, err)
+		}
+
+		hostR := bufio.NewReader(hostConn)
+		srcR := bufio.NewReader(srcConn)
+		if _, err := hostR.ReadBytes('\n'); err != nil {
+			t.Fatalf("iter %d host ack: %v", i, err)
+		}
+		if _, err := srcR.ReadBytes('\n'); err != nil {
+			t.Fatalf("iter %d src ack: %v", i, err)
+		}
+
+		if _, err := srcConn.Write([]byte("ping")); err != nil {
+			t.Fatalf("iter %d src write: %v", i, err)
+		}
+		buf := make([]byte, 4)
+		if _, err := io.ReadFull(hostR, buf); err != nil {
+			t.Fatalf("iter %d host read: %v", i, err)
+		}
+
+		_ = srcConn.Close()
+		_ = hostConn.Close()
+	}
+
+	// Server ctx is STILL active; all handleConn (including waiter) goroutines must exit promptly.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.activeConns.Load() == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if active := srv.activeConns.Load(); active != 0 {
+		t.Fatalf("leaked %d active TCP relay handleConn goroutines while server ctx remained open", active)
+	}
+	runtime.GC()
+	time.Sleep(20 * time.Millisecond)
+	afterGoroutines := runtime.NumGoroutine()
+	if afterGoroutines > baselineGoroutines+3 {
+		t.Fatalf("goroutine leak after 16 closed TCP relay sessions: baseline=%d after=%d", baselineGoroutines, afterGoroutines)
 	}
 }

@@ -22,6 +22,7 @@ static const NSUInteger kPLBottomMaxLabelLength = 32;
 @property (nonatomic, assign, readwrite) char armedModifiers;
 @property (nonatomic, assign) BOOL expandedExtras;
 @property (nonatomic, assign) CGPoint dragOffset;
+@property (nonatomic, strong) NSLayoutConstraint *scrollWidthFitConstraint;
 @end
 
 @implementation PLBottomShortcutBarView
@@ -91,6 +92,10 @@ static const NSUInteger kPLBottomMaxLabelLength = 32;
         _scrollView.showsVerticalScrollIndicator = NO;
         _scrollView.alwaysBounceHorizontal = YES;
         _scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+        [_scrollView setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
+                                                     forAxis:UILayoutConstraintAxisHorizontal];
+        [_scrollView setContentHuggingPriority:UILayoutPriorityDefaultLow
+                                       forAxis:UILayoutConstraintAxisHorizontal];
 
         _pillStack = [[UIStackView alloc] init];
         _pillStack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -117,6 +122,10 @@ static const NSUInteger kPLBottomMaxLabelLength = 32;
                                         action:@selector(toggleCollapse)];
         [_outerStack addArrangedSubview:_collapseButton];
 
+        _scrollWidthFitConstraint = [_scrollView.frameLayoutGuide.widthAnchor constraintEqualToAnchor:_pillStack.widthAnchor];
+        _scrollWidthFitConstraint.priority = UILayoutPriorityDefaultHigh;
+        NSLayoutConstraint *minScrollWidth = [_scrollView.widthAnchor constraintGreaterThanOrEqualToConstant:120];
+        minScrollWidth.priority = UILayoutPriorityDefaultHigh - 1;
         [NSLayoutConstraint activateConstraints:@[
             [_glassView.topAnchor constraintEqualToAnchor:self.topAnchor],
             [_glassView.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
@@ -127,6 +136,8 @@ static const NSUInteger kPLBottomMaxLabelLength = 32;
             [_outerStack.leadingAnchor constraintEqualToAnchor:_glassView.contentView.leadingAnchor constant:6],
             [_outerStack.trailingAnchor constraintEqualToAnchor:_glassView.contentView.trailingAnchor constant:-6],
             [_scrollView.heightAnchor constraintEqualToConstant:34],
+            _scrollWidthFitConstraint,
+            minScrollWidth,
             [_pillStack.topAnchor constraintEqualToAnchor:_scrollView.contentLayoutGuide.topAnchor],
             [_pillStack.bottomAnchor constraintEqualToAnchor:_scrollView.contentLayoutGuide.bottomAnchor],
             [_pillStack.leadingAnchor constraintEqualToAnchor:_scrollView.contentLayoutGuide.leadingAnchor],
@@ -296,6 +307,8 @@ static const NSUInteger kPLBottomMaxLabelLength = 32;
         return attrs;
     };
     UIButton *btn = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
+    [btn setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [btn setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     btn.tag = (NSInteger)mask;
     btn.accessibilityLabel = [NSString stringWithFormat:PLClientText(@"Sticky %@ modifier", @"粘滞 %@ 修饰键"), title];
     [btn addTarget:self action:@selector(handleModifierChipTap:) forControlEvents:UIControlEventTouchUpInside];
@@ -360,6 +373,8 @@ static const NSUInteger kPLBottomMaxLabelLength = 32;
         return attrs;
     };
     UIButton *btn = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
+    [btn setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [btn setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     btn.tag = tag;
     [btn addTarget:self action:@selector(handlePillTap:) forControlEvents:UIControlEventTouchUpInside];
     if (isCustom) {
@@ -444,16 +459,61 @@ static const NSUInteger kPLBottomMaxLabelLength = 32;
     cfg.image = [UIImage systemImageNamed:symbol withConfiguration:sym];
     self.collapseButton.configuration = cfg;
     void (^apply)(void) = ^{
+        self.scrollWidthFitConstraint.active = !collapsed;
         self.dragGripView.hidden = collapsed;
         self.scrollView.hidden = collapsed;
         self.moreButton.hidden = collapsed;
         self.addButton.hidden = collapsed;
         [self layoutIfNeeded];
+        [self clampToSafeArea];
     };
     if (animated && !PLMatteReducedMotion()) {
         [UIView animateWithDuration:0.22 animations:apply];
     } else {
         apply();
+    }
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [self clampToSafeArea];
+}
+
+- (void)safeAreaInsetsDidChange {
+    [super safeAreaInsetsDidChange];
+    [self clampToSafeArea];
+}
+
+- (void)resetDragOffset {
+    self.dragOffset = CGPointZero;
+    self.transform = CGAffineTransformIdentity;
+}
+
+- (void)clampToSafeArea {
+    UIView *container = self.superview;
+    if (!container || CGRectIsEmpty(container.bounds) || CGRectIsEmpty(self.bounds)) return;
+    CGRect safeRect = UIEdgeInsetsInsetRect(container.bounds, container.safeAreaInsets);
+    if (CGRectIsEmpty(safeRect)) {
+        safeRect = container.safeAreaLayoutGuide.layoutFrame;
+    }
+    CGRect allowed = CGRectInset(safeRect, 6.0, 6.0);
+    if (CGRectIsEmpty(allowed) || allowed.size.width < 40.0 || allowed.size.height < 36.0) return;
+
+    CGSize barSize = self.bounds.size;
+    CGRect baseFrame = CGRectMake(self.center.x - barSize.width * 0.5,
+                                  self.center.y - barSize.height * 0.5,
+                                  barSize.width,
+                                  barSize.height);
+    CGFloat minDx = CGRectGetMinX(allowed) - CGRectGetMinX(baseFrame);
+    CGFloat maxDx = CGRectGetMaxX(allowed) - CGRectGetMaxX(baseFrame);
+    CGFloat minDy = CGRectGetMinY(allowed) - CGRectGetMinY(baseFrame);
+    CGFloat maxDy = CGRectGetMaxY(allowed) - CGRectGetMaxY(baseFrame);
+
+    CGFloat clampedX = (minDx > maxDx) ? (minDx + maxDx) * 0.5 : MAX(minDx, MIN(maxDx, self.dragOffset.x));
+    CGFloat clampedY = (minDy > maxDy) ? (minDy + maxDy) * 0.5 : MAX(minDy, MIN(maxDy, self.dragOffset.y));
+    if (fabs(clampedX - self.dragOffset.x) > 0.25 || fabs(clampedY - self.dragOffset.y) > 0.25) {
+        self.dragOffset = CGPointMake(clampedX, clampedY);
+        self.transform = CGAffineTransformMakeTranslation(clampedX, clampedY);
     }
 }
 
@@ -463,11 +523,10 @@ static const NSUInteger kPLBottomMaxLabelLength = 32;
         CGPoint delta = [pan translationInView:self.superview];
         [pan setTranslation:CGPointZero inView:self.superview];
         self.dragOffset = CGPointMake(self.dragOffset.x + delta.x, self.dragOffset.y + delta.y);
-        CGFloat maxDx = MAX(40, CGRectGetWidth(self.superview.bounds) * 0.42);
-        CGFloat maxUp = MAX(60, CGRectGetHeight(self.superview.bounds) * 0.72);
-        self.dragOffset = CGPointMake(MAX(-maxDx, MIN(maxDx, self.dragOffset.x)),
-                                      MAX(-maxUp, MIN(24, self.dragOffset.y)));
         self.transform = CGAffineTransformMakeTranslation(self.dragOffset.x, self.dragOffset.y);
+        [self clampToSafeArea];
+    } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
+        [self clampToSafeArea];
     }
 }
 

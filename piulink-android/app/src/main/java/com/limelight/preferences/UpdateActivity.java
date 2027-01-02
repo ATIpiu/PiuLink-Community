@@ -106,8 +106,16 @@ public class UpdateActivity extends ThemedActivity {
         busy(getString(R.string.update_preparing));
         new Thread(() -> {
             try {
-                JSONObject result = new JSONObject(NativeTunnel.prepareConfirmedUpdate(channel, BuildConfig.VERSION_NAME,
-                        new File(getCacheDir(), "updates").getAbsolutePath(), getApplicationInfo().sourceDir, version, sha256));
+                File cache = new File(getCacheDir(), "updates");
+                String prepared;
+                try {
+                    prepared = NativeTunnel.prepareConfirmedUpdate(channel, BuildConfig.VERSION_NAME,
+                            cache.getAbsolutePath(), getApplicationInfo().sourceDir, version, sha256);
+                } catch (java.io.IOException nativeFailure) {
+                    prepared = AndroidUpdateChecker.prepareViaAndroid(channel, BuildConfig.VERSION_NAME,
+                            cache, version, sha256);
+                }
+                JSONObject result = new JSONObject(prepared);
                 File apk = new File(result.getString("path"));
                 String text = getString(R.string.update_available, version) + "\n" + getString(R.string.update_verified,
                         result.getLong("downloaded") / 1048576.0, result.getLong("reused") / 1048576.0);
@@ -123,7 +131,11 @@ public class UpdateActivity extends ThemedActivity {
             return;
         }
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {
-            startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+            } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
+                offer(getString(R.string.update_incomplete), getString(R.string.update_retry), this::install);
+            }
             return;
         }
         busy(getString(R.string.update_installing));
@@ -154,7 +166,12 @@ public class UpdateActivity extends ThemedActivity {
         int code = result.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
         if (code == PackageInstaller.STATUS_PENDING_USER_ACTION) {
             Intent confirm = result.getParcelableExtra(Intent.EXTRA_INTENT);
-            if (confirm != null) startActivity(confirm);
+            try {
+                if (confirm == null) throw new android.content.ActivityNotFoundException();
+                startActivity(confirm);
+            } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
+                offer(getString(R.string.update_incomplete), getString(R.string.update_retry), this::install);
+            }
         } else offer(code == PackageInstaller.STATUS_SUCCESS ? getString(R.string.update_done) : getString(R.string.update_incomplete),
                 getString(android.R.string.ok), this::finish);
         return true;

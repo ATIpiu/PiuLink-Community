@@ -200,7 +200,7 @@ impl Host {
                 "discovery": readiness.discovery,
                 "deviceAccess": self.authority.enabled(),
                 "clipboard": self.clipboard.is_some(),
-                "microphone": self.microphone.is_some(),
+                "microphone": self.microphone.get().is_some(),
                 "virtualDisplays": self.virtual_displays.lock().unwrap_or_else(|e| e.into_inner()).available(),
                 "superScreenIsolate": self.super_screen_isolate_enabled(),
                 "gamepad": crate::gamepad_native::authorized(),
@@ -211,7 +211,7 @@ impl Host {
     }
 
     pub(super) fn microphone_status(&self) -> Value {
-        let device = self.microphone.as_ref();
+        let device = self.ready_microphone();
         json!({
             "ok": true,
             "enabled": device.is_some(),

@@ -1,5 +1,6 @@
 import { bundleManager, common, ConfigurationConstant } from '@kit.AbilityKit';
-import { fileIo as fs, fileUri, picker, statvfs } from '@kit.CoreFileKit';
+import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
+import statvfs from '@ohos.file.statvfs';
 import { checkRelease, HapRelease, HapResult, prepareRelease, mib } from '../service/ReleaseUpdate';
 
 @Component
@@ -96,7 +97,7 @@ struct UpdatePage {
         targetDir = '';
       }
       try {
-        const freeBytes = await statvfs.getFreeSize(targetDir || this.ctx().filesDir);
+        const freeBytes: number = await statvfs.getFreeSize(targetDir || this.ctx().filesDir);
         if (freeBytes >= 0 && freeBytes < srcStat.size + 1024 * 1024) {
           this.status = '保存失败：目标存储空间不足（需要至少 ' + mib(srcStat.size) + ' MiB）。';
           return;

@@ -15,7 +15,7 @@ def level(row):
     code = row["code"]
     if code in ("legacy.warning", "stream.android.video_stalled") or code.endswith(("cleanup_failed", "notification_failed")):
         return "warning"
-    if (code.startswith(("connect.", "crash.", "exit.")) or code.endswith((".error", "_failed", ".failed", "_unhandled"))
+    if (code == "host.crash" or code.startswith(("connect.", "crash.", "exit.")) or code.endswith((".error", "_failed", ".failed", "_unhandled"))
             or code in ("legacy.severe", "legacy.error", "transfer.host.failed", "pair.rejected",
                         "host.service_stopped", "host.port_blocked", "host.credential_missing", "host.gpu_error")):
         return "error"
@@ -81,8 +81,8 @@ else:
     for _, file in sorted(files, key=lambda item: item[0], reverse=True):
         try:
             data = json.loads(file.read_bytes())
-            crash = any(row["code"].startswith(("crash.", "exit.")) for row in data["events"])
-            connection = any(row["code"].startswith("connect.") for row in data["events"])
+            crash = any(row["code"] == "host.crash" or row["code"].startswith(("crash.", "exit.")) for row in data["events"])
+            connection = any(row["code"].startswith(("connect.", "p2p.", "pair.")) for row in data["events"])
             if (args.platform and args.platform != data["platform"] or args.crashes and not crash
                     or args.connections and not connection):
                 continue

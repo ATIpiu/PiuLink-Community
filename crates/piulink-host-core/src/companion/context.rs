@@ -25,6 +25,14 @@ pub(super) struct SessionDisplayLease {
     pub last_touched: Instant,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AuthorizedPeerGrant {
+    pub granted_at: Instant,
+    pub password_epoch: u64,
+    pub temp_password_epoch: u64,
+    pub peer_revocation_epoch: u64,
+}
+
 const SESSION_DISPLAY_LEASE_TTL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone)]
@@ -73,7 +81,7 @@ pub struct CompanionContext {
         Arc<Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>,
     pub(super) microphone_in_use_probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub(super) text_focus_probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
-    pub(super) authorized_peers: Arc<Mutex<HashMap<String, Instant>>>,
+    pub(crate) authorized_peers: Arc<Mutex<HashMap<String, AuthorizedPeerGrant>>>,
     #[cfg(test)]
     pub(super) test_arm_stream_launch:
         Option<Arc<dyn Fn(&str, &str, std::net::IpAddr) -> anyhow::Result<()> + Send + Sync>>,
@@ -637,11 +645,60 @@ impl CompanionContext {
         false
     }
 
+    /// Records an ephemeral 2-hour Companion authorization grant for `fingerprint`,
+    /// bound to the current `password_epoch`, `temp_password_epoch`, and `peer_revocation_epoch`.
+    pub fn authorize_peer(&self, fingerprint: &str) {
+        let key = fingerprint.trim().to_ascii_uppercase();
+        if key.is_empty() {
+            return;
+        }
+        let (password_epoch, temp_password_epoch, peer_revocation_epoch) =
+            if let Some(auth) = &self.authority {
+                let guard = auth.lock().unwrap_or_else(|e| e.into_inner());
+                guard.current_auth_epochs(&key)
+            } else {
+                (0, 0, 0)
+            };
+        let mut grants = self
+            .authorized_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        grants.insert(
+            key,
+            AuthorizedPeerGrant {
+                granted_at: Instant::now(),
+                password_epoch,
+                temp_password_epoch,
+                peer_revocation_epoch,
+            },
+        );
+    }
+
+    /// Immediately invalidates ephemeral Companion authorization grants for `peer_fingerprint`
+    /// (`None` clears all ephemeral grants, e.g. on permanent/temporary password change).
+    pub fn invalidate_authorized_peers(&self, peer_fingerprint: Option<&str>) {
+        let mut grants = self
+            .authorized_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match peer_fingerprint.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(fp) => {
+                grants.remove(&fp.to_ascii_uppercase());
+            }
+            None => {
+                grants.clear();
+            }
+        }
+    }
+
     pub(super) fn is_paired_peer(&self, fingerprint: &str) -> bool {
         let mut present_in_authority = false;
+        let mut cur_epochs = (0u64, 0u64, 0u64);
         if let Some(auth) = &self.authority {
             let mut guard = auth.lock().unwrap_or_else(|e| e.into_inner());
             guard.reload_from_disk();
+            let _ = guard.maybe_rotate_expired_temp_password();
+            cur_epochs = guard.current_auth_epochs(fingerprint);
             if let Some(existing) = guard
                 .devices()
                 .iter()
@@ -655,20 +712,28 @@ impl CompanionContext {
         }
         // Devices that just passed password auth or AllowOnce approval in this Host process
         // (trusted = false) are authorized for companion display/session APIs only while their
-        // ephemeral 2-hour grant is active. Once expired or after a host restart, do NOT fall
-        // through to state.json, which would silently turn AllowOnce into permanent access.
+        // ephemeral 2-hour grant is active AND no password rotation / trust revocation occurred.
+        // Once expired, rotated, revoked, or after a host restart, do NOT fall through to
+        // state.json, which would silently turn AllowOnce/old-password into permanent access.
         if present_in_authority {
             let key = fingerprint.to_ascii_uppercase();
             let mut grants = self
                 .authorized_peers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(&granted_at) = grants.get(&key) {
-                if granted_at.elapsed() < Duration::from_secs(7200) {
+            if let Some(&grant) = grants.get(&key) {
+                if grant.granted_at.elapsed() < Duration::from_secs(7200)
+                    && grant.password_epoch == cur_epochs.0
+                    && grant.temp_password_epoch == cur_epochs.1
+                    && grant.peer_revocation_epoch == cur_epochs.2
+                {
                     return true;
                 }
                 grants.remove(&key);
             }
+            return false;
+        }
+        if cur_epochs.2 > 0 {
             return false;
         }
         self.is_paired_in_state_json(fingerprint)

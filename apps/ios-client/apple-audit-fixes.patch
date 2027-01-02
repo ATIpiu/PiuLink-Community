@@ -1404,7 +1404,7 @@ index 7bd0bb6..716d752 100644
 +                    // A committed session is borrowed and never owned by a later request.
 +                    if (directAttempt && attempt) directAttempt = attempt;
 +                    borrowed = directGeneration;
-+                    result = [Utils addressAndPortToAddressPortString:@"127.0.0.1" port:PLGameStreamDedicatedHTTPPort];
++                    result = [directSession localAddressForTCPPort:PLGameStreamDedicatedHTTPPort];
 +                    return;
 +                }
 +                NSString *connectedHost = [self hostID:directHost];
@@ -1465,7 +1465,7 @@ index 7bd0bb6..716d752 100644
 -        if (!directSession && message) *message = error.localizedDescription;
 -        return directSession ? [Utils addressAndPortToAddressPortString:@"127.0.0.1" port:PLGameStreamDedicatedHTTPPort] : nil;
 +        if (!started) errorMessage = error.localizedDescription;
-+        else result = [Utils addressAndPortToAddressPortString:@"127.0.0.1" port:PLGameStreamDedicatedHTTPPort];
++        else result = [started localAddressForTCPPort:PLGameStreamDedicatedHTTPPort];
 +    };
 +    if (dispatch_get_specific(&PLDirectTunnelQueueKey) != NULL) {
 +        work();
@@ -1539,7 +1539,7 @@ index 7bd0bb6..716d752 100644
 +        if (![directSession alive] || !directHost.length) return nil;
 +        NSString *connected = [self hostID:directHost];
 +        if (!connected.length || [uuid caseInsensitiveCompare:connected] != NSOrderedSame) return nil;
-+        return [Utils addressAndPortToAddressPortString:@"127.0.0.1" port:PLGameStreamDedicatedHTTPPort];
++        return [directSession localAddressForTCPPort:PLGameStreamDedicatedHTTPPort];
 +    }
 +}
 +

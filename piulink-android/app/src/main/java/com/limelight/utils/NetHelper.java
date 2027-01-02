@@ -275,7 +275,7 @@ public class NetHelper {
         // actually owns the process default network and binding has not failed.
         Network network = getBindableLocalNetworkForAddress(context, address);
         if (network != null) {
-            http.setSocketFactory(network.getSocketFactory());
+            http.setDirectNetwork(network);
             LimeLog.info("Bound host request for " + address + " to direct Wi-Fi/Ethernet network");
             return network;
         }

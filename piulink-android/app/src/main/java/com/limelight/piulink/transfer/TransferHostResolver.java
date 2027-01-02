@@ -50,7 +50,8 @@ public final class TransferHostResolver implements AutoCloseable {
             ensureOpen();
             String cleanHost = NetHelper.stripIpv6Zone(candidate.address);
             String authority = NetHelper.formatAuthorityHost(cleanHost);
-            int companionPort = com.limelight.piulink.access.DeviceAccessFlow.companionPort(context, computer.uuid, cleanHost);
+            int companionPort = com.limelight.piulink.access.DeviceAccessFlow.companionPort(
+                    context, computer.uuid, cleanHost, candidate.port);
             URL url = new URL("https://" + authority + ":" + companionPort + "/v1/transfer/pair");
             Network network = NetHelper.getBindableLocalNetworkForAddress(context, cleanHost);
             for (;;) {

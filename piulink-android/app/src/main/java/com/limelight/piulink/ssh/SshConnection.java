@@ -20,6 +20,16 @@ public final class SshConnection implements TerminalTransport {
     public interface TrustPrompt { boolean accept(String endpoint, String fingerprint); }
 
     private volatile String sessionId;
+    private volatile boolean ended;
+    private final String initialCommand;
+
+    public SshConnection() { initialCommand = null; }
+
+    SshConnection(boolean windows) {
+        initialCommand = PersistentShell.command(windows);
+    }
+
+    @Override public boolean sessionEnded() { return ended; }
     private volatile String host;
     private volatile int port;
     private volatile String user;
@@ -56,6 +66,7 @@ public final class SshConnection implements TerminalTransport {
             rpc.put("host", host);
             rpc.put("port", port);
             rpc.put("user", user);
+            if (initialCommand != null) rpc.put("initialCommand", initialCommand);
             rpc.put("privatePem", privatePem);
             if (expectedKey != null) {
                 rpc.put("expectedHostKeyB64", expectedKey);
@@ -100,7 +111,14 @@ public final class SshConnection implements TerminalTransport {
             } else {
                 sid = data.getString("sessionId");
             }
-            this.sessionId = sid;
+            synchronized (this) {
+                if (!cancelled.get()) {
+                    this.sessionId = sid;
+                    return;
+                }
+            }
+            closeRustSession(sid);
+            throw new IOException("Connection cancelled");
         } finally {
             this.privatePem = null;
         }
@@ -154,7 +172,10 @@ public final class SshConnection implements TerminalTransport {
                             pipeOut.flush();
                         }
                     }
-                    if (data.optBoolean("closed", false)) break;
+                    if (data.optBoolean("closed", false)) {
+                        ended = true;
+                        break;
+                    }
                     if (b64.isEmpty()) {
                         Thread.sleep(25);
                     }
@@ -211,8 +232,11 @@ public final class SshConnection implements TerminalTransport {
     public void detach() {
         input = null;
         privatePem = null;
-        String old = sessionId;
-        sessionId = null;
+        String old;
+        synchronized (this) {
+            old = sessionId;
+            sessionId = null;
+        }
         closeRustSession(old);
         Thread t = pollThread;
         pollThread = null;

@@ -275,17 +275,25 @@ fn need_keyframe_drains_ready_promoted_idr_without_spurious_request_idr() {
     let mut last_idr_req = Instant::now() - Duration::from_secs(1);
     let mut disconnected = false;
 
-    // Receiver starts needing a keyframe. P-frame 1 shard 0 arrives, then complete IDR 2 arrives in next_frame.
-    let mut f1_s0 =
-        make_modern_video_shard(1, 1, 0, 2, packet_size as usize, &[0, 0, 0, 1, 0x41]);
-    assert!(matches!(receiver.push(&mut f1_s0), ReceiveEvent::Pending));
-    let mut f2_idr =
-        make_modern_video_shard(2, 2, 0, 1, packet_size as usize, &[0, 0, 0, 1, 0x65]);
-    assert!(matches!(receiver.push(&mut f2_idr), ReceiveEvent::Pending));
+    // Frame 1 IDR establishes baseline (`needs_keyframe = false`, `completed = Some(1)`).
+    let mut f0_idr =
+        make_modern_video_shard(1, 2, 0, 1, packet_size as usize, &[0, 0, 0, 1, 0x65]);
+    assert!(matches!(receiver.push(&mut f0_idr), ReceiveEvent::Frame(u) if u.keyframe));
+    let mut needs_idr = false;
 
-    // P-frame 1 shard 1 completes P-frame 1 -> emits NeedKeyframe and promotes ready IDR 2 to receiver.frame.
-    let mut f1_s1 = make_modern_video_shard(1, 1, 1, 2, packet_size as usize, &[0xbb]);
-    let ev1 = receiver.push(&mut f1_s1);
+    // Frame 2 is lost on wire; P-frame 3 shard 0 arrives (`gap = 2 <= 4`, so `needs_keyframe` stays false),
+    // then complete IDR 4 arrives behind incomplete P-frame 3 in `receiver.frames`.
+    let mut f3_s0 =
+        make_modern_video_shard(3, 1, 0, 2, packet_size as usize, &[0, 0, 0, 1, 0x41]);
+    assert!(matches!(receiver.push(&mut f3_s0), ReceiveEvent::Pending));
+    let mut f4_idr =
+        make_modern_video_shard(4, 2, 0, 1, packet_size as usize, &[0, 0, 0, 1, 0x65]);
+    assert!(matches!(receiver.push(&mut f4_idr), ReceiveEvent::Pending));
+
+    // P-frame 3 shard 1 completes P-frame 3 -> gap 1->3 sets `needs_keyframe = true` and emits NeedKeyframe
+    // while ready IDR 4 sits at the head of `receiver.frames`.
+    let mut f3_s1 = make_modern_video_shard(3, 1, 1, 2, packet_size as usize, &[0xbb]);
+    let ev1 = receiver.push(&mut f3_s1);
     assert!(matches!(ev1, ReceiveEvent::NeedKeyframe));
 
     let next = handle_receive_event(
@@ -299,7 +307,7 @@ fn need_keyframe_drains_ready_promoted_idr_without_spurious_request_idr() {
         &stopped,
         &mut disconnected,
     );
-    assert!(matches!(&next, Some(ReceiveEvent::Frame(u)) if u.number == 2 && u.keyframe));
+    assert!(matches!(&next, Some(ReceiveEvent::Frame(u)) if u.number == 4 && u.keyframe));
     assert!(
         cmd_rx.receiver.try_recv().is_err(),
         "must not emit spurious RequestIdr when pop_ready() yields an IDR"
@@ -319,7 +327,7 @@ fn need_keyframe_drains_ready_promoted_idr_without_spurious_request_idr() {
     assert!(after_idr.is_none());
     assert!(!needs_idr);
     let queued = decode_queue.try_pop().unwrap();
-    assert_eq!(queued.unit.number, 2);
+    assert_eq!(queued.unit.number, 4);
     assert!(queued.unit.keyframe);
 }
 
@@ -598,4 +606,160 @@ fn monotonic_millis_is_non_decreasing_and_not_unix_epoch_wall_clock() {
         (unix_ms - t1).abs() > 1_000_000_000,
         "monotonic_millis ({t1}) looks like Unix wall-clock ({unix_ms})"
     );
+}
+
+#[test]
+fn callback_reentrancy_stop_connection_and_rapid_reconnect_do_not_deadlock_or_misreport_dns() {
+    let _test_guard = super::ENGINE_GLOBAL_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    use crate::platform::{register_platform_bridge, AudioSink, ClientPlatformBridge, VideoSink};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc,
+    };
+    use std::time::{Duration, Instant};
+
+    struct ReentrantStopBridge {
+        stop_on_stage: bool,
+        stage_starts: AtomicUsize,
+        stage_failures: AtomicUsize,
+    }
+
+    impl ClientPlatformBridge for ReentrantStopBridge {
+        fn cl_stage_starting(&self, _stage: i32) {
+            self.stage_starts.fetch_add(1, Ordering::SeqCst);
+            if self.stop_on_stage {
+                super::stop_connection();
+            }
+        }
+        fn cl_stage_complete(&self, _stage: i32) {}
+        fn cl_stage_failed(&self, _stage: i32, _error_code: i32) {
+            self.stage_failures.fetch_add(1, Ordering::SeqCst);
+        }
+        fn cl_connection_started(&self) {
+            super::stop_connection();
+        }
+        fn cl_connection_terminated_async(&self, _error_code: i32) {}
+        fn cl_rumble(&self, _controller: u16, _low_freq: u16, _high_freq: u16) {}
+        fn cl_connection_status_update(&self, _status: i32) {}
+        fn cl_set_hdr_mode(&self, _enabled: bool, _metadata_le_bytes: Option<&[u8]>) {}
+        fn cl_rumble_triggers(&self, _controller: u16, _left: u16, _right: u16) {}
+        fn cl_set_motion_event_state(&self, _controller: u16, _motion_type: u8, _report_rate_hz: u16) {}
+        fn cl_set_controller_led(&self, _controller: u16, _r: u8, _g: u8, _b: u8) {}
+        fn dr_setup(&self, _video_format: i32, _width: i32, _height: i32, _redraw_rate: i32) -> i32 {
+            0
+        }
+        fn dr_start(&self) {}
+        fn dr_stop(&self) {}
+        fn dr_cleanup(&self) {}
+        fn open_video_sink(&self) -> Option<Box<dyn VideoSink>> {
+            None
+        }
+        fn ar_init(&self, _audio_config: i32, _sample_rate: i32, _samples_per_frame: i32) -> i32 {
+            0
+        }
+        fn ar_start(&self) {}
+        fn ar_stop(&self) {}
+        fn ar_cleanup(&self) {}
+        fn open_audio_sink(&self, _default_pcm_len: usize) -> Option<Box<dyn AudioSink>> {
+            None
+        }
+    }
+
+    fn make_params(address: &str) -> super::StartParams {
+        super::StartParams {
+            address: address.to_owned(),
+            app_version: "7.1.450.-1".to_owned(),
+            rtsp_session_url: None,
+            server_codec_modes: 1,
+            width: 1280,
+            height: 720,
+            fps: 60,
+            bitrate_kbps: 10_000,
+            packet_size: 1024,
+            streaming_remotely: 0,
+            audio_configuration: 0x0003_02ca,
+            supported_video_formats: 1,
+            client_refresh_rate_x100: 6000,
+            ri_aes_key: [0x11; 16],
+            ri_key_id: 1,
+            video_capabilities: 0,
+            color_space: 0,
+            color_range: 0,
+        }
+    }
+
+    super::stop_connection();
+
+    // 1. Reentrant stop_connection() inside cl_stage_starting must return -4 immediately without deadlocking!
+    let reentrant_bridge = Arc::new(ReentrantStopBridge {
+        stop_on_stage: true,
+        stage_starts: AtomicUsize::new(0),
+        stage_failures: AtomicUsize::new(0),
+    });
+    assert!(register_platform_bridge(reentrant_bridge.clone()));
+    let t0 = Instant::now();
+    let rc = super::start_connection(make_params("127.0.0.1"));
+    assert_eq!(rc, -4, "reentrant stop_connection inside callback must abort cleanly with -4");
+    assert!(t0.elapsed() < Duration::from_secs(1));
+    assert!(reentrant_bridge.stage_starts.load(Ordering::SeqCst) >= 1);
+
+    // 2. Non-blocking stop_connection() while a background connect thread is stalled in RTSP + immediate reconnect.
+    let passive_bridge = Arc::new(ReentrantStopBridge {
+        stop_on_stage: false,
+        stage_starts: AtomicUsize::new(0),
+        stage_failures: AtomicUsize::new(0),
+    });
+    assert!(register_platform_bridge(passive_bridge.clone()));
+
+    let stalled_rtsp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stalled_port = stalled_rtsp.local_addr().unwrap().port();
+    let (accepted_tx, accepted_rx) = mpsc::channel();
+    let hold_flag = Arc::new(AtomicBool::new(true));
+    let hold_flag_srv = hold_flag.clone();
+    let srv_thread = std::thread::spawn(move || {
+        let (sock, _) = stalled_rtsp.accept().unwrap();
+        let _ = accepted_tx.send(());
+        while hold_flag_srv.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(sock);
+    });
+
+    let rtsp_url = format!("rtsp://127.0.0.1:{stalled_port}");
+    let mut slow_params = make_params("127.0.0.1");
+    slow_params.rtsp_session_url = Some(rtsp_url);
+    let bg_connect = std::thread::spawn(move || super::start_connection(slow_params));
+
+    // Wait deterministically until background thread is blocked waiting on RTSP reply.
+    accepted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // UI thread calls stop_connection(): must NOT block waiting for RTSP timeout!
+    let stop_t0 = Instant::now();
+    super::stop_connection();
+    assert!(
+        stop_t0.elapsed() < Duration::from_millis(200),
+        "stop_connection blocked UI thread for {:?}",
+        stop_t0.elapsed()
+    );
+
+    // Immediately re-registering callbacks (C ABI reconnect path) must succeed (`true`)!
+    assert!(
+        register_platform_bridge(reentrant_bridge.clone()),
+        "register_platform_bridge must succeed immediately after stop_connection()"
+    );
+
+    // Rapid reconnect must NOT fail with un-staged -2!
+    let reconnect_rc = super::start_connection(make_params("127.0.0.1"));
+    assert_ne!(
+        reconnect_rc, -2,
+        "rapid reconnect must never return spurious -2 lifecycle lock failure"
+    );
+
+    let bg_rc = bg_connect.join().unwrap();
+    assert_eq!(bg_rc, -4, "cancelled background connect must unwind cleanly with -4");
+    hold_flag.store(false, Ordering::Release);
+    let _ = srv_thread.join();
+    super::stop_connection();
 }

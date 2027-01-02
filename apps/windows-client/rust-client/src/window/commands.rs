@@ -22,7 +22,7 @@ impl Window {
                 && matches!(id, HOME | SETTINGS);
             let stream_settings = self.can_apply_running_settings()
                 && ((notification == BN_CLICKED as u16
-                    && (matches!(id, SAVE_SETTINGS | ADVANCED_PROFILE)
+                    && (matches!(id, SAVE_SETTINGS | ADVANCED_PROFILE | MORE_RESOLUTIONS)
                         || preset_index(id).is_some()))
                     || (notification == EN_CHANGE as u16
                         && matches!(id, RESOLUTION_FIELD | FPS_FIELD)));

@@ -277,13 +277,36 @@ pub fn format_invite_link(
     Ok(format!("{service_base}join#{room}.{host_id_d}"))
 }
 
-/// Formats an invite link with Device Access & `hostKey` SPKI pinning:
-/// `<serviceBase>join#<room>.<hostId>.<hostKey>.<accessSecret>.`
-pub fn format_invite_link_with_host_key(
+/// Collects up to 4 RFC1918 / CGNAT LAN IPv4 addresses formatted as `~`-delimited
+/// `localHints` for the 5th fragment segment of PiuLink `join#` invite links.
+pub fn detect_local_ipv4_hints() -> Vec<String> {
+    let mut hints = Vec::new();
+    for cand in crate::direct_invite::collect_local_candidate_ips() {
+        if let Ok(v4) = cand.trim().parse::<std::net::Ipv4Addr>() {
+            let o = v4.octets();
+            let is_lan_or_cgnat = v4.is_private() || (o[0] == 100 && (64..=127).contains(&o[1]));
+            if is_lan_or_cgnat && !crate::direct_invite::is_clash_fake_ipv4(v4) {
+                let s = v4.to_string();
+                if !hints.contains(&s) {
+                    hints.push(s);
+                    if hints.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    hints
+}
+
+/// Formats an invite link with Device Access, `hostKey` SPKI pinning, and explicit `localHints`:
+/// `<serviceBase>join#<room>.<hostId>.<hostKey>.<accessSecret>.<localHints>`
+pub fn format_invite_link_with_host_key_and_hints(
     host_id: &str,
     owner_token: &str,
     service_url: &str,
     host_key: &str,
+    local_hints: &[String],
 ) -> Result<String> {
     let normalized_key = host_key.trim().to_ascii_uppercase();
     if normalized_key.len() != 64 || !normalized_key.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -291,7 +314,48 @@ pub fn format_invite_link_with_host_key(
     }
     let base = format_invite_link(host_id, owner_token, service_url)?;
     let access_secret = compute_invite_access_secret(owner_token, host_id)?;
-    Ok(format!("{base}.{normalized_key}.{access_secret}."))
+    let mut filtered = Vec::new();
+    for raw in local_hints {
+        let addr = raw.trim();
+        let parsed = addr.parse::<std::net::Ipv4Addr>().ok().map(|ip| (ip, ip.to_string()))
+            .or_else(|| {
+                let socket = addr.parse::<std::net::SocketAddrV4>().ok()?;
+                crate::host_state::is_valid_custom_port(socket.port())
+                    .then(|| (*socket.ip(), socket.to_string()))
+            });
+        if let Some((v4, s)) = parsed {
+            let o = v4.octets();
+            let is_lan_or_cgnat = v4.is_private() || (o[0] == 100 && (64..=127).contains(&o[1]));
+            if is_lan_or_cgnat && !crate::direct_invite::is_clash_fake_ipv4(v4) {
+                if !filtered.contains(&s) {
+                    filtered.push(s);
+                    if filtered.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let hints_str = filtered.join("~");
+    Ok(format!("{base}.{normalized_key}.{access_secret}.{hints_str}"))
+}
+
+/// Formats an invite link with Device Access, `hostKey` SPKI pinning, and live LAN `localHints`:
+/// `<serviceBase>join#<room>.<hostId>.<hostKey>.<accessSecret>.<localHints>`
+pub fn format_invite_link_with_host_key(
+    host_id: &str,
+    owner_token: &str,
+    service_url: &str,
+    host_key: &str,
+) -> Result<String> {
+    let live_hints = detect_local_ipv4_hints();
+    format_invite_link_with_host_key_and_hints(
+        host_id,
+        owner_token,
+        service_url,
+        host_key,
+        &live_hints,
+    )
 }
 
 pub struct InviteManager;
@@ -314,11 +378,14 @@ impl InviteManager {
                 .owner_token
                 .as_deref()
                 .and_then(|owner_token| {
-                    format_invite_link_with_host_key(
+                    format_invite_link_with_host_key_and_hints(
                         &data.host_id,
                         owner_token,
                         &service_url,
                         &data.host_fingerprint,
+                        &crate::direct_invite::with_http_port(
+                            detect_local_ipv4_hints(), store.running_http_port(),
+                        ),
                     )
                     .ok()
                 })
@@ -391,7 +458,10 @@ impl InviteManager {
         let custom_port = store.data().custom_port;
         let fp = store.host_fingerprint().to_string();
         let host_id = store.host_id().to_string();
-        let link = format_invite_link_with_host_key(&host_id, &owner_token, &service_url, &fp)?;
+        let hints = crate::direct_invite::with_http_port(detect_local_ipv4_hints(), store.running_http_port());
+        let link = format_invite_link_with_host_key_and_hints(
+            &host_id, &owner_token, &service_url, &fp, &hints,
+        )?;
 
         let inv = &mut store.data_mut().invite;
         inv.enabled = true;
@@ -821,7 +891,7 @@ mod tests {
 
         let (link, _) = InviteManager::enable(&mut store).unwrap();
         let frag = link.split_once("join#").unwrap().1;
-        let parts: Vec<&str> = frag.split('.').collect();
+        let parts: Vec<&str> = frag.splitn(5, '.').collect();
         assert_eq!(parts.len(), 5);
         assert_eq!(parts[2], store.host_fingerprint());
 
@@ -848,9 +918,42 @@ mod tests {
         let reopened = HostStateStore::open(paths.clone()).unwrap();
         assert_eq!(reopened.host_fingerprint(), rotated.fingerprint);
         let status_link = InviteManager::status(&reopened).link.unwrap();
-        let rotated_parts: Vec<&str> = status_link.split_once("join#").unwrap().1.split('.').collect();
+        let rotated_parts: Vec<&str> = status_link
+            .split_once("join#")
+            .unwrap()
+            .1
+            .splitn(5, '.')
+            .collect();
         assert_eq!(rotated_parts[2], rotated.fingerprint);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invite_link_embeds_filtered_local_ipv4_hints() {
+        let host_id = "07e4d4f9-8e17-42bd-8372-d22e753cf3a9";
+        let owner = "11".repeat(32);
+        let host_key = "AB".repeat(32);
+        let hints = vec![
+            "192.168.1.30".to_string(),
+            "198.18.0.1".to_string(), // Clash fake IP -> filtered out
+            "8.8.8.8".to_string(),    // Public IP -> filtered out
+            "100.90.1.2".to_string(), // Tailscale/CGNAT -> kept
+            "192.168.1.30".to_string(), // Duplicate -> deduplicated
+        ];
+        let link = format_invite_link_with_host_key_and_hints(
+            host_id,
+            &owner,
+            OFFICIAL_INVITE_SERVICE,
+            &host_key,
+            &hints,
+        )
+        .unwrap();
+        let frag = link.split_once("join#").unwrap().1;
+        let parts: Vec<&str> = frag.splitn(5, '.').collect();
+        assert_eq!(parts.len(), 5);
+        assert_eq!(parts[1], host_id);
+        assert_eq!(parts[2], host_key);
+        assert_eq!(parts[4], "192.168.1.30~100.90.1.2");
     }
 }

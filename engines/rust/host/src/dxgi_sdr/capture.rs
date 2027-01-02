@@ -133,7 +133,7 @@ pub struct Desktop {
     formats: Vec<DXGI_FORMAT>,
     format: Option<DXGI_FORMAT>,
     rotation: u32,
-    hdr: bool,
+    linear_cursor: bool,
     sdr_white_scale: Option<f32>,
     desktop: Option<ID3D11Texture2D>,
     cursor: Option<Cursor>,
@@ -285,7 +285,7 @@ impl Desktop {
         device: ID3D11Device,
         output: &IDXGIOutput,
         scrgb: bool,
-        hdr: bool,
+        _hdr: bool,
         expected: Option<((u32, u32), u32)>,
     ) -> Result<Self> {
         let mut thread_desktop = thread_desktop::Binding::new();
@@ -326,7 +326,8 @@ impl Desktop {
         };
         let dup = unsafe { duplication.GetDesc() };
         let output = unsafe { output.GetDesc()? };
-        let sdr_white_scale = if hdr {
+        // The cursor is drawn before SDR tone mapping or PQ encoding.
+        let sdr_white_scale = if scrgb {
             super::white::sdr_white_multiplier(&output.DeviceName)
         } else {
             None
@@ -357,7 +358,7 @@ impl Desktop {
             formats,
             format: None,
             rotation,
-            hdr,
+            linear_cursor: scrgb,
             sdr_white_scale,
             desktop: None,
             cursor: None,
@@ -425,7 +426,7 @@ impl Desktop {
                     None => self.cursor.insert(Cursor::new(
                         &self.device,
                         self.rotation,
-                        self.hdr,
+                        self.linear_cursor,
                         self.sdr_white_scale,
                     )?),
                 };

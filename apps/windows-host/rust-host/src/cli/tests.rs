@@ -32,6 +32,12 @@ fn read_tail_lines_returns_exact_tail_without_loading_whole_file() {
     assert_eq!(tail.len(), 5);
     assert!(tail[0].starts_with("line-4996:"));
     assert!(tail[4].starts_with("line-5000:"));
+    std::fs::write(&path, r"ERROR C:\Users\test-person\host.log token=fake-secret 8.8.4.4").unwrap();
+    let safe = read_tail_lines(&path, 1).unwrap();
+    assert!(safe[0].contains("ERROR"));
+    for private in ["test-person", "fake-secret", "8.8.4.4"] {
+        assert!(!safe[0].contains(private));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

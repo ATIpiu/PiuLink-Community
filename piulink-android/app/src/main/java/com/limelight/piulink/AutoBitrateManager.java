@@ -112,11 +112,11 @@ public final class AutoBitrateManager {
         private final int downstreamEstimateKbps;
         private final ThroughputHistory throughputHistory = new ThroughputHistory();
         private final byte[] feedbackState;
-        private final boolean holdQuality;
+        private boolean holdQuality;
         private final boolean vpnTransport;
         private final boolean localLan;
         private final boolean saveDataOnMeteredNetwork;
-        private final String tuningMode;
+        private String tuningMode;
         private int modeWidth;
         private int modeHeight;
         private int modeFps;
@@ -165,7 +165,7 @@ public final class AutoBitrateManager {
             modeHeight = height;
             modeFps = fps;
             ceilingKbps = newCeiling;
-            selectedKbps = prevSelected > 0 ? Math.min(newCeiling, prevSelected) : newStartup;
+            selectedKbps = vpnInvite && prevSelected > 0 ? Math.min(newCeiling, prevSelected) : newStartup;
             if (!MoonBridge.rustAutoBitrateFeedbackInit(feedbackState, vpnTransport,
                     selectedKbps, ceilingKbps, holdQuality)) {
                 return 0;
@@ -179,6 +179,17 @@ public final class AutoBitrateManager {
         public int getSelectedKbps() { return selectedKbps; }
         public int getCeilingKbps() { return ceilingKbps; }
         public boolean isVpnInvite() { return vpnInvite; }
+        public synchronized boolean updateTuningMode(String mode) {
+            boolean hold = "quality".equals(mode);
+            byte[] next = new byte[feedbackState.length];
+            if (!MoonBridge.rustAutoBitrateFeedbackInit(next, vpnTransport, selectedKbps, ceilingKbps, hold)
+                    || !MoonBridge.rustAutoBitrateFeedbackSetLocalLan(next, localLan)) return false;
+            System.arraycopy(next, 0, feedbackState, 0, next.length);
+            holdQuality = hold;
+            tuningMode = mode;
+            return true;
+        }
+
         public String getRoute() { return route; }
         public int getDownstreamEstimateKbps() { return downstreamEstimateKbps; }
 

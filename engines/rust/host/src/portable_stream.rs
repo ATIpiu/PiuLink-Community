@@ -37,6 +37,7 @@ struct Input {
     keys: BTreeSet<u16>,
     buttons: BTreeSet<u8>,
     scroll: i32,
+    hscroll: i32,
 }
 
 impl Drop for Input {
@@ -97,6 +98,21 @@ impl Input {
                     self.buttons.remove(&body[8]);
                 }
                 self.sink.mouse_button(kind == 8, body[8]);
+            }
+            (0x17, len) if len > 8 => {
+                let Ok(text) = std::str::from_utf8(&body[8..]) else { return false };
+                if self.keys.iter().any(|key| matches!(*key, 0x10..=0x12 | 0x5b..=0x5c | 0xa0..=0xa5)) {
+                    return false;
+                }
+                return self.sink.input_text(text);
+            }
+            (0x5500_0001, 10) => {
+                self.hscroll += i32::from(word(8));
+                let clicks = self.hscroll / 120;
+                self.hscroll %= 120;
+                if clicks != 0 {
+                    self.sink.mouse_scroll_horizontal(clicks as i16);
+                }
             }
             (10, 14) => {
                 self.scroll += i32::from(word(8));
@@ -161,13 +177,18 @@ impl PortableStream {
             Default::default(),
             move || {
                 let mut input: Option<Input> = None;
-                Ok(move |_, packet: &[u8]| {
+                #[cfg(target_os = "linux")]
+                let mut gamepad = crate::platform::linux::gamepad_handler();
+                Ok(move |_sequence, packet: &[u8]| {
+                    #[cfg(target_os = "linux")]
+                    if gamepad(_sequence, packet) { return Ok(true); }
                     if input.is_none() {
                         input = input_receiver.try_recv().ok().map(|sink| Input {
                             sink,
                             keys: BTreeSet::new(),
                             buttons: BTreeSet::new(),
                             scroll: 0,
+                            hscroll: 0,
                         });
                     }
                     Ok(input.as_mut().is_some_and(|input| input.handle(packet)))
@@ -194,6 +215,20 @@ impl PortableStream {
             started: false,
             workers: Vec::new(),
         })
+    }
+
+    pub(super) fn control(&self) -> Arc<Control> {
+        Arc::clone(&self.control)
+    }
+
+    pub(super) fn shutdown(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        self.control.stop();
+        self.video.take();
+        self.audio.take();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
     }
 
     pub(super) fn permits(&self, peer: SocketAddr) -> bool {
@@ -372,28 +407,47 @@ impl PortableStream {
             offer.packet_duration as u32,
             audio_bitrate_bps,
         )?;
-        let capture = ChildGuard(platform.spawn_ffmpeg_annexb(&VideoCaptureRequest {
+        let bitrate_kbps = offer.bitrate as u32;
+        #[cfg(target_os = "linux")]
+        let bitrate_kbps = bitrate_kbps.min(crate::platform::linux::bitrate_limit());
+        let request = VideoCaptureRequest {
             width: offer.width as u32,
             height: offer.height as u32,
             fps: offer.fps as u32,
-            bitrate_kbps: offer.bitrate as u32,
+            bitrate_kbps,
             codec,
             display_id: None,
-        })?);
+        };
+        self.control.set_encoder_bitrate(bitrate_kbps.max(500));
+        #[cfg(target_os = "linux")]
+        let capture = {
+            let mut live = None;
+            let child = ChildGuard::new(platform.spawn_live_video(&request, &mut live)?);
+            if let Some(encoder) = live {
+                self.control.install_live_encoder(encoder);
+            }
+            child
+        };
+        #[cfg(not(target_os = "linux"))]
+        let capture = ChildGuard::new(platform.spawn_ffmpeg_annexb(&request)?);
         let ffmpeg = platform.media_helper();
         let monitor =
             std::env::var("PIULINK_AUDIO_MONITOR").unwrap_or_else(|_| "@DEFAULT_MONITOR@".into());
-        let capture_audio = Command::new(&ffmpeg)
+        let mut audio_cmd = Command::new(&ffmpeg);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            audio_cmd.process_group(0);
+        }
+        audio_cmd.args(["-nostdin", "-loglevel", "error"]);
+        if monitor == "anullsrc" {
+            // Headless fixtures can request paced silence without accessing the desktop sink.
+            audio_cmd.args(["-re", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]);
+        } else {
+            audio_cmd.args(["-f", "pulse", "-fragment_size", &audio_frame_bytes.to_string(), "-i", &monitor]);
+        }
+        let capture_audio = audio_cmd
             .args([
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-f",
-                "pulse",
-                "-fragment_size",
-                &audio_frame_bytes.to_string(),
-                "-i",
-                &monitor,
                 "-map",
                 "0:a:0",
                 "-ar",
@@ -419,7 +473,7 @@ impl PortableStream {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
-            .map(ChildGuard)
+            .map(ChildGuard::new)
             .map_err(|err| {
                 eprintln!(
                     "[piulink-portable] WARN: audio capture unavailable ({ffmpeg}): {err}; continuing video-only"
@@ -443,7 +497,8 @@ impl PortableStream {
                 move || units.next()
             },
             move |endpoint, peer, bytes| {
-                let _ = video_control.take_keyframe_request();
+                #[cfg(target_os = "linux")]
+                video_control.video_frame(bytes, matches!(codec, VideoCodec::Hevc));
                 // FFmpeg supplies an AUD delimiter for pipe framing. GameStream's
                 // keyframe header is derived from the parameter set after it.
                 let start = unsafe {
@@ -502,12 +557,52 @@ impl PortableStream {
     }
 }
 
-struct ChildGuard(Child);
+struct ChildGuard {
+    child: Child,
+    #[cfg(unix)]
+    pgid_leader: bool,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        #[cfg(unix)]
+        let pgid_leader = {
+            let pid = child.id() as libc::pid_t;
+            pid > 0 && unsafe { libc::getpgid(pid) == pid && libc::getpgid(0) != pid }
+        };
+        Self {
+            child,
+            #[cfg(unix)]
+            pgid_leader,
+        }
+    }
+}
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        #[cfg(unix)]
+        let pgid = self.pgid_leader.then(|| self.child.id() as libc::pid_t);
+
+        #[cfg(unix)]
+        if let Some(pid) = pgid {
+            if pid > 0 {
+                unsafe {
+                    let _ = libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+        }
+
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+
+        #[cfg(unix)]
+        if let Some(pid) = pgid {
+            if pid > 0 {
+                unsafe {
+                    let _ = libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+        }
     }
 }
 
@@ -576,7 +671,8 @@ where
     R: FnMut() -> io::Result<Option<Vec<u8>>>,
     S: FnMut(&Endpoint, SocketAddr, &[u8]) -> Result<()> + Send + 'static,
 {
-    let pipe = child.0.stdout.take().context("missing encoder output")?;
+    let pipe = child.child.stdout.take().context("missing encoder output")?;
+    let channel = if stop_session_on_exit { "video" } else { "audio" };
     let worker = thread::Builder::new().name(name.into()).spawn(move || {
         let result = (|| -> Result<()> {
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -590,13 +686,19 @@ where
                 ensure!(Instant::now() < deadline, "media endpoint timeout");
             };
             let (tx, rx) = mpsc::sync_channel(1);
+            let read_stop = Arc::clone(&stop);
             let read = thread::Builder::new()
                 .name("piulink-encoder-read".into())
                 .spawn(move || {
                     let mut next = reader(pipe);
-                    while let Ok(Some(packet)) = next() {
-                        if tx.send(packet).is_err() {
-                            break;
+                    while !read_stop.load(Ordering::Acquire) {
+                        match next() {
+                            Ok(Some(packet)) => {
+                                if tx.send(packet).is_err() {
+                                    break;
+                                }
+                            }
+                            _ => break,
                         }
                     }
                 })?;
@@ -606,12 +708,15 @@ where
                     match rx.recv_timeout(Duration::from_millis(40)) {
                         Ok(bytes) => {
                             send(&endpoint, peer, &bytes)?;
+                            if !sent_any_frame {
+                                eprintln!("PiuLink {channel}: peer ready, submitted first frame ({} bytes)", bytes.len());
+                            }
                             sent_any_frame = true;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
                             let exit_info = child
-                                .0
+                                .child
                                 .try_wait()
                                 .ok()
                                 .flatten()
@@ -634,13 +739,36 @@ where
             transfer
         })();
         if let Err(error) = result {
-            eprintln!("PiuLink media stopped: {error:#}");
+            eprintln!("PiuLink {channel} stopped: {error:#}");
         }
         if stop_session_on_exit {
             stop.store(true, Ordering::Release);
         }
     })?;
     Ok(worker)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires a private Xvfb desktop with a focused test input"]
+fn isolated_linux_utf8_and_horizontal_input() {
+    assert_eq!(std::env::var("PIULINK_TEST_XVFB").as_deref(), Ok("1"));
+    let mut input = Input {
+        sink: crate::platform::linux::LinuxHostBackend.open_input_sink([1024, 600]),
+        keys: BTreeSet::new(), buttons: BTreeSet::new(), scroll: 0, hscroll: 0,
+    };
+    let packet = |kind: u32, payload: &[u8]| {
+        let mut bytes = (4 + payload.len() as u32).to_be_bytes().to_vec();
+        bytes.extend_from_slice(&kind.to_le_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    };
+    assert!(!input.handle(&packet(0x17, &[0xff])));
+    assert!(input.handle(&packet(0x17, "中😀文".as_bytes())));
+    assert!(input.handle(&packet(0x5500_0001, &60i16.to_be_bytes())));
+    assert_eq!(input.hscroll, 60);
+    assert!(input.handle(&packet(0x5500_0001, &60i16.to_be_bytes())));
+    assert_eq!(input.hscroll, 0);
 }
 
 #[cfg(test)]
@@ -705,6 +833,34 @@ mod audio_send_tests {
         assert_eq!(next_video_rtp_timestamp(Duration::ZERO, &mut wrap_last), u32::MAX);
         assert_eq!(next_video_rtp_timestamp(Duration::ZERO, &mut wrap_last), 0);
     }
+    #[cfg(unix)]
+    #[test]
+    fn child_guard_kills_process_group_grandchildren_holding_stdout() {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.process_group(0)
+            .args(["-c", "sleep 60 & sleep 60"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut guard = ChildGuard::new(cmd.spawn().unwrap());
+        assert!(guard.pgid_leader);
+        let mut stdout = guard.child.stdout.take().unwrap();
+        let reader = thread::spawn(move || {
+            let mut buf = [0u8; 16];
+            stdout.read(&mut buf)
+        });
+        thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        drop(guard);
+        let read_res = reader.join().unwrap();
+        assert_eq!(read_res.unwrap(), 0, "pipe must close on group kill");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "ChildGuard drop + stdout EOF took too long: {:?}",
+            started.elapsed()
+        );
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -713,9 +869,6 @@ mod tests;
 
 impl Drop for PortableStream {
     fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
-        }
+        self.shutdown();
     }
 }

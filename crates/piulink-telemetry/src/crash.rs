@@ -154,13 +154,8 @@ fn write_crash_record_to_handle(
 ) {
 
     let mut redacted = [0u8; 768];
-    let mut rlen = redact_in_place_stack(payload, &mut redacted);
-    while rlen > 0 && (redacted[rlen - 1] & 0xC0) == 0x80 {
-        rlen -= 1;
-    }
-    if rlen > 0 && redacted[rlen - 1] >= 0xC0 {
-        rlen -= 1;
-    }
+    let raw_rlen = redact_in_place_stack(payload, &mut redacted);
+    let rlen = trim_incomplete_utf8_tail(&redacted[..raw_rlen]);
 
     let mut buf = [0u8; 2048];
     let mut w = StackWriter::new(&mut buf);
@@ -237,6 +232,45 @@ pub fn recover_last_crash(log_dir: &Path) -> Option<CrashRecord> {
     }
 
     Some(rec)
+}
+
+/// Trims only a trailing **incomplete** (or malformed) UTF-8 multi-byte sequence
+/// at the end of `buf`, preserving complete multi-byte Chinese/Emoji characters.
+fn trim_incomplete_utf8_tail(buf: &[u8]) -> usize {
+    let len = buf.len();
+    if len == 0 {
+        return 0;
+    }
+    let mut cont = 0usize;
+    while cont < len && (buf[len - 1 - cont] & 0xC0) == 0x80 {
+        cont += 1;
+    }
+    if cont == len {
+        return 0;
+    }
+    let lead_idx = len - 1 - cont;
+    let lead = buf[lead_idx];
+    if lead < 0x80 {
+        // ASCII lead byte: valid itself, any trailing continuation bytes are orphan.
+        return lead_idx + 1;
+    }
+    let expected_width = match lead {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return lead_idx,
+    };
+    let actual_width = 1 + cont;
+    if actual_width < expected_width {
+        // Truncated multi-byte UTF-8 sequence at buffer boundary.
+        return lead_idx;
+    }
+    let candidate_end = lead_idx + expected_width;
+    if core::str::from_utf8(&buf[lead_idx..candidate_end]).is_ok() {
+        candidate_end
+    } else {
+        lead_idx
+    }
 }
 
 struct StackWriter<'a> {
@@ -449,6 +483,55 @@ mod tests {
         drop(slot_file);
         let rec2 = recover_last_crash(&dir).expect("should recover boundary crash");
         assert!(!rec2.payload.contains("supersecret999"));
+
+        // Verify complete multi-byte UTF-8 characters (Chinese / Emoji) at the end of
+        // short and boundary-aligned payloads are preserved verbatim, while genuinely
+        // truncated trailing UTF-8 sequences at the 768-byte cap are trimmed cleanly.
+        for msg in ["连接失败", "被控端崩溃", "中", "panic: 内存不足🚀"] {
+            let slot_file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            #[cfg(windows)]
+            let raw = {
+                use std::os::windows::io::AsRawHandle;
+                slot_file.as_raw_handle() as isize
+            };
+            #[cfg(unix)]
+            let raw = {
+                use std::os::unix::io::AsRawFd;
+                slot_file.as_raw_fd() as isize
+            };
+            write_crash_record_to_handle(
+                raw,
+                b"rust_panic",
+                10,
+                20,
+                30,
+                40,
+                b"src/utf8.rs",
+                8,
+                2,
+                msg.as_bytes(),
+            );
+            drop(slot_file);
+            let recovered = recover_last_crash(&dir).expect("should recover utf8 crash");
+            assert_eq!(recovered.payload, msg);
+        }
+
+        // Exact 768-byte cap ending with a complete 3-byte Chinese char (765 ASCII + 3 bytes)
+        // preserves the final char; 766 ASCII + 2 truncated bytes trims only the 2 bytes.
+        let mut exact_768 = vec![b'x'; 765];
+        exact_768.extend_from_slice("败".as_bytes());
+        assert_eq!(exact_768.len(), 768);
+        assert_eq!(trim_incomplete_utf8_tail(&exact_768), 768);
+
+        let mut trunc_768 = vec![b'x'; 766];
+        trunc_768.extend_from_slice(&"败".as_bytes()[..2]);
+        assert_eq!(trunc_768.len(), 768);
+        assert_eq!(trim_incomplete_utf8_tail(&trunc_768), 766);
+
+        let mut trunc_emoji_768 = vec![b'x'; 767];
+        trunc_emoji_768.push("🚀".as_bytes()[0]);
+        assert_eq!(trunc_emoji_768.len(), 768);
+        assert_eq!(trim_incomplete_utf8_tail(&trunc_emoji_768), 767);
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);

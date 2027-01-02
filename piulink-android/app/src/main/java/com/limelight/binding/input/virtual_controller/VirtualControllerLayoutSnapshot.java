@@ -169,6 +169,7 @@ public final class VirtualControllerLayoutSnapshot {
             for (String key : CONFIG_KEYS) {
                 entry.put(key, config.getInt(key));
             }
+            copyContainer(config, entry);
             output.put(entry);
         }
         return output.toString();
@@ -191,6 +192,35 @@ public final class VirtualControllerLayoutSnapshot {
         controller.currentMode = VirtualController.ControllerMode.Active;
         controller.refreshLayout();
         controller.show();
+    }
+
+    public static void copyContainer(JSONObject source, JSONObject entry) throws JSONException {
+        if (!source.has("BASE_WIDTH") && !source.has("BASE_HEIGHT")) return;
+        int w = source.optInt("BASE_WIDTH");
+        int h = source.optInt("BASE_HEIGHT");
+        if (w <= 0 || h <= 0) throw new JSONException("Invalid gamepad container");
+        entry.put("BASE_WIDTH", w);
+        entry.put("BASE_HEIGHT", h);
+    }
+
+    // Position within the free space, not the whole screen: edge-anchored
+    // buttons stay on-screen. A uniform scale keeps a stick circular.
+    public static int[] restoreBox(JSONObject config, int width, int height) throws JSONException {
+        int left = config.getInt("LEFT"), top = config.getInt("TOP");
+        int w = config.getInt("WIDTH"), h = config.getInt("HEIGHT");
+        int baseW = config.optInt("BASE_WIDTH"), baseH = config.optInt("BASE_HEIGHT");
+        if (baseW <= 0 || baseH <= 0 || width <= 0 || height <= 0
+                || (baseW == width && baseH == height)) {
+            return new int[]{left, top, w, h};
+        }
+        double scale = Math.min(width / (double) baseW, height / (double) baseH);
+        int outW = Math.max(20, (int) Math.min(width, Math.round(w * scale)));
+        int outH = Math.max(20, (int) Math.min(height, Math.round(h * scale)));
+        int x = (int) Math.round(Math.max(0, Math.min(1, left / (double) Math.max(1, baseW - w)))
+                * Math.max(0, width - outW));
+        int y = (int) Math.round(Math.max(0, Math.min(1, top / (double) Math.max(1, baseH - h)))
+                * Math.max(0, height - outH));
+        return new int[]{x, y, outW, outH};
     }
 
     private static TreeMap<Integer, JSONObject> parse(String rawData) throws JSONException {
@@ -225,6 +255,7 @@ public final class VirtualControllerLayoutSnapshot {
                 }
                 entry.put(key, value);
             }
+            copyContainer(source, entry);
             result.put(id, entry);
         }
         return result;

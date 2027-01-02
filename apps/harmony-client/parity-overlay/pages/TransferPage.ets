@@ -149,7 +149,18 @@ struct TransferPage {
   private remoteClipboardSequence: number | null = null;
   private sessionId: string = StringUtil.generateUUID();
 
+  private disposed: boolean = false;
+
+  aboutToDisappear(): void {
+    this.disposed = true;
+    this.uploadCancelled = true;
+    if (this.activeUploadTaskId !== 0) {
+      HostCompanionService.cancelTransferUpload(this.activeUploadTaskId);
+    }
+  }
+
   aboutToAppear(): void {
+    this.disposed = false;
     try {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       this.isDarkMode = ctx?.config?.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
@@ -395,7 +406,9 @@ struct TransferPage {
         }
         this.pairStatus = 'paired';
         this.pairDetail = `已建立加密配对 (${result.status || 'ok'})`;
-        if (!refreshOnly) {
+        if (!refreshOnly && !this.disposed) {
+          await this.loadRemoteRoots();
+          if (this.disposed) return;
           ToastQueue.show({ message: '主机已授权文件传输', duration: 1800 });
           this.appendLog('pair', '文件传输配对成功', `${this.host}:${this.companionPort}`, 'success');
         }
@@ -599,7 +612,7 @@ struct TransferPage {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const docPicker = new picker.DocumentViewPicker(ctx);
       const uris: string[] = await docPicker.select({ maxSelectNumber: 5 });
-      if (!uris || uris.length === 0) {
+      if (this.disposed || !uris || uris.length === 0) {
         return;
       }
 
@@ -627,6 +640,7 @@ struct TransferPage {
           status: '等待上传...'
         });
       }
+      if (this.disposed) return;
       this.selectedFiles = picked.slice(0);
       this.isUploadingFiles = true;
       this.uploadCancelled = false;
@@ -654,6 +668,7 @@ struct TransferPage {
           item.name,
           this.serverCert,
           (sent: number, total: number) => {
+            if (this.disposed || this.uploadCancelled) return;
             if (total > 0) {
               const pct = Math.min(100, Math.round((sent / total) * 100));
               this.uploadProgressLabel = `正在上传 ${item.name} (${pct}%)`;
@@ -666,6 +681,7 @@ struct TransferPage {
           ctx.cacheDir
         );
         this.activeUploadTaskId = 0;
+        if (this.disposed) return;
 
         if (result.ok) {
           succeeded++;
@@ -699,6 +715,7 @@ struct TransferPage {
         ToastQueue.show({ message: `${failed} 个文件上传失败`, duration: 2600 });
       }
     } catch (err) {
+      if (this.disposed) return;
       const msg = (err as Error).message || '文件选择或上传失败';
       Logger.warn(TAG, `选择/上传文件异常: ${msg}`);
       ToastQueue.show({ message: `上传失败: ${msg}`, duration: 2200 });

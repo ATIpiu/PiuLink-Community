@@ -168,6 +168,9 @@ final class GameTouchAndPenHelper {
                 break;
         }
 
+        float scale = Math.max(1f, streamView.getScaleX());
+        contactAreaMajor /= scale;
+        contactAreaMinor /= scale;
         float[] contactAreaMajorCartesian = polarToCartesian(contactAreaMajor, orientation);
         float[] contactAreaMinorCartesian = polarToCartesian(contactAreaMinor, (float) (orientation + (Math.PI / 2)));
 

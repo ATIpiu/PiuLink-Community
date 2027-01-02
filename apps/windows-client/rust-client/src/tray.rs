@@ -15,14 +15,17 @@ use windows_sys::Win32::Graphics::Dwm::{
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW,
-    MonitorFromPoint, RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+    MonitorFromPoint, MonitorFromWindow, RoundRect, SelectObject, SetBkMode, SetTextColor,
+    CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
-    FF_SWISS, FW_MEDIUM, FW_NORMAL, HBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    FF_SWISS, FW_MEDIUM, FW_NORMAL, HBRUSH, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
-use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+use windows_sys::Win32::UI::HiDpi::{
+    GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
@@ -32,14 +35,17 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, EnumWindows,
-    GetClientRect, GetCursorPos, GetMessageW, IsIconic, IsWindow, LoadCursorW, LoadIconW,
-    LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, ShowWindow, TranslateMessage, CS_DROPSHADOW, HICON, IDC_ARROW,
-    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MB_ICONWARNING, MB_OK,
-    MB_SETFOREGROUND, MSG, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    GetClientRect, GetCursorPos, GetMessageW, GetWindowPlacement, GetWindowRect, IsIconic,
+    IsWindow, LoadCursorW, LoadIconW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    TranslateMessage, CS_DROPSHADOW, HICON, IDC_ARROW, IDI_APPLICATION, IMAGE_ICON,
+    LR_DEFAULTSIZE, LR_LOADFROMFILE, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MSG, SWP_NOACTIVATE,
+    SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WINDOWPLACEMENT,
+    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -90,21 +96,96 @@ fn find_current_main_window() -> HWND {
     target
 }
 
-pub(crate) fn show_main_window(open_host: bool) {
-    let target = find_current_main_window();
+fn compute_recovered_rect(
+    live: (i32, i32, i32, i32),
+    normal: Option<(i32, i32, i32, i32)>,
+    work_area: (i32, i32, i32, i32),
+    dpi: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    let dpi = dpi.max(96);
+    let wa_w = (work_area.2 - work_area.0).max(1);
+    let wa_h = (work_area.3 - work_area.1).max(1);
+    let min_w = (880 * dpi / 96).min(wa_w);
+    let min_h = (600 * dpi / 96).min(wa_h);
+    let live_w = live.2 - live.0;
+    let live_h = live.3 - live.1;
+    // Only step in when the window is collapsed well below its minimum size
+    // (e.g. stuck at the Windows minimized bar size ~160x28 after cross-DPI restore).
+    if live_w >= min_w / 2 && live_h >= min_h / 2 {
+        return None;
+    }
+    if let Some((nl, nt, nr, nb)) = normal {
+        let nw = nr - nl;
+        let nh = nb - nt;
+        if nw >= min_w && nh >= min_h {
+            return Some((nl, nt, nw, nh));
+        }
+    }
+    let w = (1120 * dpi / 96).min(wa_w);
+    let h = (760 * dpi / 96).min(wa_h);
+    let x = work_area.0 + (wa_w - w) / 2;
+    let y = work_area.1 + (wa_h - h) / 2;
+    Some((x, y, w, h))
+}
+
+pub(crate) fn restore_and_focus_window(target: HWND, open_host: bool) {
     if target.is_null() {
         return;
     }
     unsafe {
-        ShowWindow(target, SW_SHOW);
         if IsIconic(target) != 0 {
             ShowWindow(target, SW_RESTORE);
+        } else {
+            ShowWindow(target, SW_SHOW);
+        }
+        let mut live = RECT::default();
+        if GetWindowRect(target, &mut live) != 0 {
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            let normal = (GetWindowPlacement(target, &mut wp) != 0).then_some((
+                wp.rcNormalPosition.left,
+                wp.rcNormalPosition.top,
+                wp.rcNormalPosition.right,
+                wp.rcNormalPosition.bottom,
+            ));
+            let dpi = GetDpiForWindow(target);
+            let dpi = if dpi >= 96 {
+                dpi as i32
+            } else {
+                GetDpiForSystem().max(96) as i32
+            };
+            let mut monitor_info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let hmon = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
+            let work_area = if !hmon.is_null() && GetMonitorInfoW(hmon, &mut monitor_info) != 0 {
+                let wa = monitor_info.rcWork;
+                (wa.left, wa.top, wa.right, wa.bottom)
+            } else {
+                (0, 0, 1920, 1080)
+            };
+            if let Some((x, y, w, h)) = compute_recovered_rect(
+                (live.left, live.top, live.right, live.bottom),
+                normal,
+                work_area,
+                dpi,
+            ) {
+                SetWindowPos(target, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_SHOWWINDOW);
+            }
         }
         SetForegroundWindow(target);
         if open_host {
             PostMessageW(target, crate::window::ACTIVATE, 1, 0);
         }
     }
+}
+
+pub(crate) fn show_main_window(open_host: bool) {
+    let target = find_current_main_window();
+    restore_and_focus_window(target, open_host);
 }
 
 fn close_main_window() {
@@ -319,6 +400,7 @@ const MENU_ITEMS: &[MenuItemSpec] = &[
 static POPUP_HWND: AtomicIsize = AtomicIsize::new(0);
 static POPUP_OWNER_HWND: AtomicIsize = AtomicIsize::new(0);
 static POPUP_HOVER_IDX: AtomicI32 = AtomicI32::new(-1);
+static POPUP_DPI: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(96);
 static POPUP_CLASS_ONCE: OnceLock<()> = OnceLock::new();
 static EXIT_STOP_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
@@ -327,13 +409,45 @@ fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-unsafe fn popup_scale() -> f32 {
-    let dpi = GetDpiForSystem();
+#[inline]
+fn scale_for_dpi(dpi: u32) -> f32 {
     if dpi == 0 {
         1.0
     } else {
         dpi as f32 / 96.0
     }
+}
+
+pub(crate) unsafe fn effective_monitor_dpi(monitor: HMONITOR) -> u32 {
+    if !monitor.is_null() {
+        let mut dpi_x: u32 = 0;
+        let mut dpi_y: u32 = 0;
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0 && dpi_x > 0 {
+            return dpi_x;
+        }
+    }
+    let sys = GetDpiForSystem();
+    if sys > 0 {
+        sys
+    } else {
+        96
+    }
+}
+
+unsafe fn popup_scale_for_hwnd(hwnd: HWND) -> f32 {
+    let tracked = POPUP_DPI.load(Ordering::Acquire);
+    if tracked >= 96 {
+        return scale_for_dpi(tracked);
+    }
+    if !hwnd.is_null() {
+        let wnd_dpi = GetDpiForWindow(hwnd);
+        if wnd_dpi >= 96 {
+            return scale_for_dpi(wnd_dpi);
+        }
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        return scale_for_dpi(effective_monitor_dpi(mon));
+    }
+    scale_for_dpi(effective_monitor_dpi(null_mut()))
 }
 
 unsafe fn px(base: i32, scale: f32) -> i32 {
@@ -405,7 +519,7 @@ unsafe fn paint_popup(hwnd: HWND) {
         return;
     }
 
-    let scale = popup_scale();
+    let scale = popup_scale_for_hwnd(hwnd);
     let mem_dc = CreateCompatibleDC(hdc);
     let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
     let old_bmp = SelectObject(mem_dc, mem_bmp as _);
@@ -536,6 +650,26 @@ unsafe extern "system" fn popup_wnd_proc(
             paint_popup(hwnd);
             0
         }
+        WM_DPICHANGED => {
+            let new_dpi = ((wparam & 0xFFFF) as u32).max(96);
+            POPUP_DPI.store(new_dpi, Ordering::Release);
+            let suggested = lparam as *const RECT;
+            if !suggested.is_null() {
+                let r = &*suggested;
+                let (w, h) = popup_size(scale_for_dpi(new_dpi));
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    r.left,
+                    r.top,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, null(), 0);
+            0
+        }
         WM_MOUSEMOVE => {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -547,7 +681,7 @@ unsafe extern "system" fn popup_wnd_proc(
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
-            let idx = hit_test_item(y, rc.right - rc.left, popup_scale());
+            let idx = hit_test_item(y, rc.right - rc.left, popup_scale_for_hwnd(hwnd));
             if POPUP_HOVER_IDX.swap(idx, Ordering::AcqRel) != idx {
                 windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, null(), 0);
             }
@@ -563,7 +697,7 @@ unsafe extern "system" fn popup_wnd_proc(
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
-            let idx = hit_test_item(y, rc.right - rc.left, popup_scale());
+            let idx = hit_test_item(y, rc.right - rc.left, popup_scale_for_hwnd(hwnd));
             let owner = POPUP_OWNER_HWND.load(Ordering::Acquire) as HWND;
             DestroyWindow(hwnd);
             if idx >= 0 && (idx as usize) < MENU_ITEMS.len() && !owner.is_null() {
@@ -616,12 +750,14 @@ unsafe fn show_context_menu(hwnd: HWND) {
         RegisterClassW(&wc);
     });
 
-    let scale = popup_scale();
-    let (w, h) = popup_size(scale);
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
 
     let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let target_dpi = effective_monitor_dpi(monitor);
+    POPUP_DPI.store(target_dpi, Ordering::Release);
+    let scale = scale_for_dpi(target_dpi);
+    let (w, h) = popup_size(scale);
     let mut mi: MONITORINFO = std::mem::zeroed();
     mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
     let (mut x, mut y) = (pt.x, pt.y - h);
@@ -922,5 +1058,44 @@ mod tests {
         );
         assert_eq!(classify_elevation_error(2), StopServiceOutcome::Failed);
         assert_eq!(classify_elevation_error(0), StopServiceOutcome::Failed);
+    }
+
+    #[test]
+    fn compute_recovered_rect_skips_healthy_window() {
+        assert_eq!(
+            compute_recovered_rect((-2534, 26, -1399, 823), Some((-2534, 26, -1399, 823)), (-2560, 0, 0, 1392), 96),
+            None
+        );
+    }
+
+    #[test]
+    fn compute_recovered_rect_restores_collapsed_window_from_normal_position() {
+        // Exact real-world failure: stuck at 107x19 while rcNormalPosition is 1135x797.
+        assert_eq!(
+            compute_recovered_rect((-2560, 696, -2453, 715), Some((-2534, 26, -1399, 823)), (-2560, 0, 0, 1392), 96),
+            Some((-2534, 26, 1135, 797))
+        );
+    }
+
+    #[test]
+    fn compute_recovered_rect_falls_back_when_normal_position_is_also_tiny() {
+        assert_eq!(
+            compute_recovered_rect((0, 0, 107, 19), Some((0, 0, 160, 28)), (0, 0, 2560, 1392), 144),
+            Some((440, 126, 1680, 1140))
+        );
+    }
+
+    #[test]
+    fn per_monitor_dpi_scale_and_popup_geometry_follow_target_monitor_dpi() {
+        assert!((scale_for_dpi(96) - 1.0).abs() < f32::EPSILON);
+        assert!((scale_for_dpi(144) - 1.5).abs() < f32::EPSILON);
+        assert!((scale_for_dpi(0) - 1.0).abs() < f32::EPSILON);
+        unsafe {
+            let (w96, h96) = popup_size(scale_for_dpi(96));
+            let (w144, h144) = popup_size(scale_for_dpi(144));
+            assert_eq!(w96, 236);
+            assert_eq!(w144, 354);
+            assert!(h144 > h96);
+        }
     }
 }

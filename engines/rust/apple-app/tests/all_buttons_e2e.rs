@@ -61,6 +61,7 @@ fn make_payload_for_mac_action(action: &str, dev_id: &str, route_id: &str) -> Va
             json!({ "routeId": route_id, "label": "高速直连" })
         }
         "use-history" => json!({ "index": "0" }),
+        "reset-host-settings" => json!({ "scope": dev_id }),
         "select-display" => json!({ "displayId": "display-1" }),
         "save-settings" | "pick-engine" => json!({ "enginePath": "/usr/local/bin/piulink" }),
         "save-custom-port" => json!({ "port": 49010 }),
@@ -110,7 +111,9 @@ fn make_payload_for_ios_cmd(cmd: &str, dev_id: &str) -> Value {
         "selectHost" | "removeComputer" => json!({ "id": dev_id }),
         "addManual" => json!({ "name": "iPad Target", "address": "fd00::1", "port": "48989" }),
         "setRemark" => json!({ "id": dev_id, "remark": "客厅 Mac" }),
-        "submitAccessPassword" => json!({ "password": "StrongPassword123!" }),
+        "submitAccessPassword" | "submitAccessPasswordWithRemember" => {
+            json!({ "password": "StrongPassword123!" })
+        }
         "setPref" => json!({ "key": "fps", "value": 120 }),
         "openExternalUrl" => json!({ "url": "https://piulink.atipiu.org/docs" }),
         "connectByRemoteCode" => json!({ "code": "123 456 789", "password": "secret" }),
@@ -158,6 +161,20 @@ fn seed_controller(ctrl: &mut AppleAppController) -> (String, String) {
         device_name: "iPad Pro".into(),
     });
     (dev_id, route_id)
+}
+
+#[test]
+fn device_display_and_reset_preserve_global_settings() {
+    let mut controller = AppleAppController::new(false);
+    let (dev_id, _) = seed_controller(&mut controller);
+    controller.state.stream.display_id = "global".into();
+    assert!(controller.dispatch_mac_action("select-display", &serde_json::json!({"id":"secondary"})).ok);
+    assert_eq!(controller.state.devices.iter().find(|d| d.id == dev_id).unwrap().stream_override.as_ref().unwrap_or(&controller.state.stream).display_id, "secondary");
+    assert_eq!(controller.state.stream.display_id, "global");
+    assert!(!controller.dispatch_mac_action("reset-host-settings", &serde_json::json!({"scope":"unknown"})).ok);
+    assert!(controller.dispatch_mac_action("reset-host-settings", &serde_json::json!({"scope":&dev_id})).ok);
+    assert!(controller.state.devices.iter().find(|d| d.id == dev_id).unwrap().stream_override.is_none());
+    assert_eq!(controller.state.devices.iter().find(|d| d.id == dev_id).unwrap().stream_override.as_ref().unwrap_or(&controller.state.stream).display_id, "global");
 }
 
 #[test]
@@ -638,7 +655,7 @@ fn plan_b_ide_glass_tokens_cockpit_and_toast_invariants_hold() {
         "关于 PiuLink · 开源与交流",
         "开源与社区反馈",
         "PiuLink 默认端口为 ",
-        "导出诊断 Skill",
+        "导出诊断包",
         "p-modal-drawer",
         "@media (max-width: 920px)",
         "统一整包更新",
@@ -843,13 +860,15 @@ window.PiuLinkRender({{
   updates: {{ currentVersion: "0.2.296", latestVersion: "0.2.296", status: "已是最新" }},
   diagnostics: {{ summary: "一切正常" }}
 }});
+recordRemoteCodeHistory("123456789", "Office Mac");
+recordRemoteCodeHistory("987654321", "Studio Mac");
 let clickErrors = [];
 for (const act of {actions_json}) {{
   const btn = new FakeElement("button", "", {{
     "data-action": act, "data-id": "dev-1", "data-route-id": "r1", "data-tab": "stream",
     "data-scope": "host", "data-theme": "dark", "data-cmd": "toggle-hud",
     "data-val": "20000", "data-mode": "2560x1440@120", "data-app-id": "1",
-    "data-display-id": "disp-1", "data-address": "192.168.1.50:48989"
+    "data-display-id": "disp-1", "data-address": "192.168.1.50:48989", "data-index": "0"
   }});
   const ev = {{ target: btn, preventDefault() {{}}, stopPropagation() {{}} }};
   for (const fn of (listeners.document["click"] || [])) {{
@@ -1052,4 +1071,53 @@ fn rendezvous_servers_normalize_parse_and_actions() {
     assert!(html.contains("p-rendezvous-input"));
     assert!(html.contains("saveRendezvousServers"));
     assert!(html.contains("resetRendezvousServers"));
+}
+
+#[test]
+fn macos_permission_guide_supports_both_classic_and_modern_protection_override() {
+    let mut ctrl = AppleAppController::new(false);
+    ctrl.state.host_settings.screen_access_allowed = false;
+    ctrl.state.host_settings.input_access_allowed = false;
+
+    // Classic macOS (13-26): Accessibility pane
+    ctrl.state.host_settings.macos_major_version = 15;
+    ctrl.state.host_settings.macos_protection_override_ui = false;
+
+    let screen_res = ctrl.dispatch_live_or_host_cmd("open-screen-access", &json!({}));
+    assert!(screen_res.ok);
+    assert_eq!(screen_res.permission_guide.as_deref(), Some("screen"));
+    assert_eq!(
+        screen_res.external_url.as_deref(),
+        Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+    );
+    assert!(screen_res.message.contains("录屏与系统录音"));
+
+    let classic_input_res = ctrl.dispatch_live_or_host_cmd("request-input-access", &json!({}));
+    assert!(classic_input_res.ok);
+    assert_eq!(
+        classic_input_res.permission_guide.as_deref(),
+        Some("accessibility")
+    );
+    assert_eq!(
+        classic_input_res.external_url.as_deref(),
+        Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+    );
+    assert!(classic_input_res.message.contains("辅助功能"));
+    assert!(!classic_input_res.message.contains("覆盖系统保护"));
+
+    // Modern macOS (27+): System & App Protection Override pane
+    ctrl.state.host_settings.macos_major_version = 27;
+    ctrl.state.host_settings.macos_protection_override_ui = true;
+    let modern_input_res = ctrl.dispatch_live_or_host_cmd("request-input-access", &json!({}));
+    assert!(modern_input_res.ok);
+    assert_eq!(
+        modern_input_res.permission_guide.as_deref(),
+        Some("accessibility")
+    );
+    assert!(modern_input_res.message.contains("系统与 App 保护覆盖"));
+    assert!(modern_input_res.message.contains("最近请求"));
+    assert!(modern_input_res.message.contains("覆盖系统保护"));
+
+    let poll_res = ctrl.dispatch_live_or_host_cmd("poll-missing-permissions", &json!({}));
+    assert!(poll_res.ok);
 }

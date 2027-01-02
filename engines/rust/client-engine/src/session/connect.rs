@@ -28,10 +28,11 @@ use crate::{
 
 use super::{
     control::run_control_loop,
+    is_generation_current,
     media::{run_audio_loop, run_video_loop, send_media_ping},
-    network_handle, set_active_session,
+    network_handle,
     state::{AbsolutePointer, ActiveSession, CommandSender, SharedTelemetry, StartState},
-    stop_active_session, StartParams,
+    stop_session_if_generation, teardown_active_session, try_commit_active_session, StartParams,
 };
 
 fn parse_version_quad(version: &str) -> Option<[i32; 4]> {
@@ -44,20 +45,58 @@ fn parse_version_quad(version: &str) -> Option<[i32; 4]> {
     ])
 }
 
-fn resolve_peer_addrs(host: &str) -> io::Result<Vec<SocketAddr>> {
+fn resolve_peer_addrs(host: &str, stopped: &AtomicBool) -> io::Result<Vec<SocketAddr>> {
+    if stopped.load(Ordering::Acquire) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Host resolution interrupted",
+        ));
+    }
     let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, 0)]);
     }
-    let resolved: Vec<SocketAddr> = if trimmed.contains('%') {
+    if trimmed.contains('%') {
         if let Ok(v6) = format!("[{trimmed}]:0").parse::<std::net::SocketAddrV6>() {
-            vec![SocketAddr::V6(v6)]
-        } else {
-            (trimmed, 48989u16).to_socket_addrs()?.collect()
+            return Ok(vec![SocketAddr::V6(v6)]);
         }
-    } else {
-        (trimmed, 48989u16).to_socket_addrs()?.collect()
+    }
+    let lookup_host = trimmed.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel::<io::Result<Vec<SocketAddr>>>();
+    thread::Builder::new()
+        .name("pl-dns-resolve".into())
+        .spawn(move || {
+            let res = (lookup_host.as_str(), 48989u16)
+                .to_socket_addrs()
+                .map(|iter| iter.collect::<Vec<_>>());
+            let _ = tx.send(res);
+        })
+        .map_err(|e| io::Error::other(format!("spawn DNS resolver failed: {e}")))?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let resolved = loop {
+        if stopped.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Host resolution interrupted",
+            ));
+        }
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(res) => break res?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Host resolution timed out",
+                    ));
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("DNS resolver thread disconnected"));
+            }
+        }
     };
+
     let mut addrs = Vec::with_capacity(resolved.len());
     for mut addr in resolved {
         addr.set_port(0);
@@ -144,19 +183,41 @@ fn classify_control_error(error: &io::Error) -> i32 {
     }
 }
 
+#[inline]
+fn emit_stage_starting(gen: u64, stage: i32) {
+    if is_generation_current(gen) {
+        platform::cl_stage_starting(stage);
+    }
+}
+
+#[inline]
+fn emit_stage_complete(gen: u64, stage: i32) {
+    if is_generation_current(gen) {
+        platform::cl_stage_complete(stage);
+    }
+}
+
+#[inline]
+fn emit_stage_failed(gen: u64, stage: i32, err: i32) {
+    if is_generation_current(gen) {
+        platform::cl_stage_failed(stage, err);
+    }
+}
+
 pub(super) fn start_session(
     mut params: StartParams,
     tuning: Option<i32>,
     stopped: &Arc<AtomicBool>,
+    session_gen: u64,
 ) -> i32 {
-    if stopped.load(Ordering::Acquire) {
+    if stopped.load(Ordering::Acquire) || !is_generation_current(session_gen) {
         return -4;
     }
     let net_handle = network_handle();
 
     if params.width <= 0 || params.height <= 0 || params.fps <= 0 {
-        platform::cl_stage_starting(STAGE_PLATFORM_INIT);
-        platform::cl_stage_failed(STAGE_PLATFORM_INIT, -1);
+        emit_stage_starting(session_gen, STAGE_PLATFORM_INIT);
+        emit_stage_failed(session_gen, STAGE_PLATFORM_INIT, -1);
         return -1;
     }
     if params.width > 1 && params.width & 1 != 0 {
@@ -166,32 +227,47 @@ pub(super) fn start_session(
         params.height &= !1;
     }
     let Some(version) = parse_version_quad(&params.app_version) else {
-        platform::cl_stage_starting(STAGE_PLATFORM_INIT);
-        platform::cl_stage_failed(STAGE_PLATFORM_INIT, -1);
+        emit_stage_starting(session_gen, STAGE_PLATFORM_INIT);
+        emit_stage_failed(session_gen, STAGE_PLATFORM_INIT, -1);
         return -1;
     };
 
     // Stage 1: Platform init
-    platform::cl_stage_starting(STAGE_PLATFORM_INIT);
-    platform::cl_stage_complete(STAGE_PLATFORM_INIT);
+    emit_stage_starting(session_gen, STAGE_PLATFORM_INIT);
+    emit_stage_complete(session_gen, STAGE_PLATFORM_INIT);
+    if stopped.load(Ordering::Acquire) || !is_generation_current(session_gen) {
+        return -4;
+    }
 
     // Stage 2: Name resolution
-    platform::cl_stage_starting(STAGE_NAME_RESOLUTION);
-    let peer_addrs = match resolve_peer_addrs(&params.address) {
+    emit_stage_starting(session_gen, STAGE_NAME_RESOLUTION);
+    let peer_addrs = match resolve_peer_addrs(&params.address, stopped) {
         Ok(addrs) => addrs,
         Err(_) => {
-            platform::cl_stage_failed(STAGE_NAME_RESOLUTION, -2);
-            return -2;
+            let err = if stopped.load(Ordering::Acquire) || !is_generation_current(session_gen) {
+                -4
+            } else {
+                -2
+            };
+            emit_stage_failed(session_gen, STAGE_NAME_RESOLUTION, err);
+            return err;
         }
     };
-    platform::cl_stage_complete(STAGE_NAME_RESOLUTION);
+    if stopped.load(Ordering::Acquire) || !is_generation_current(session_gen) {
+        emit_stage_failed(session_gen, STAGE_NAME_RESOLUTION, -4);
+        return -4;
+    }
+    emit_stage_complete(session_gen, STAGE_NAME_RESOLUTION);
 
     // Stage 3: Audio stream init
-    platform::cl_stage_starting(STAGE_AUDIO_STREAM_INIT);
-    platform::cl_stage_complete(STAGE_AUDIO_STREAM_INIT);
+    emit_stage_starting(session_gen, STAGE_AUDIO_STREAM_INIT);
+    emit_stage_complete(session_gen, STAGE_AUDIO_STREAM_INIT);
+    if stopped.load(Ordering::Acquire) || !is_generation_current(session_gen) {
+        return -4;
+    }
 
     // Stage 4: RTSP handshake
-    platform::cl_stage_starting(STAGE_RTSP_HANDSHAKE);
+    emit_stage_starting(session_gen, STAGE_RTSP_HANDSHAKE);
     let requested_bitrate_kbps = params.bitrate_kbps;
     let mut live_bitrate = None;
     let mut last_rtsp_err = None;
@@ -256,18 +332,22 @@ pub(super) fn start_session(
     let setup = match setup_ok {
         Some(s) => s,
         None => {
-            let err = if stopped.load(Ordering::Acquire) {
+            let err = if stopped.load(Ordering::Acquire) || !is_generation_current(session_gen) {
                 -4
             } else {
                 last_rtsp_err
                     .as_ref()
                     .map_or(-1, classify_rtsp_error)
             };
-            platform::cl_stage_failed(STAGE_RTSP_HANDSHAKE, err);
+            emit_stage_failed(session_gen, STAGE_RTSP_HANDSHAKE, err);
             return err;
         }
     };
-    platform::cl_stage_complete(STAGE_RTSP_HANDSHAKE);
+    if stopped.load(Ordering::Acquire) || !is_generation_current(session_gen) {
+        emit_stage_failed(session_gen, STAGE_RTSP_HANDSHAKE, -4);
+        return -4;
+    }
+    emit_stage_complete(session_gen, STAGE_RTSP_HANDSHAKE);
 
     // Stage 5, 6, 7: Control / Video / Input stream init
     for stage in [
@@ -275,8 +355,11 @@ pub(super) fn start_session(
         STAGE_VIDEO_STREAM_INIT,
         STAGE_INPUT_STREAM_INIT,
     ] {
-        platform::cl_stage_starting(stage);
-        platform::cl_stage_complete(stage);
+        emit_stage_starting(session_gen, stage);
+        emit_stage_complete(session_gen, stage);
+    }
+    if stopped.load(Ordering::Acquire) || !is_generation_current(session_gen) {
+        return -4;
     }
 
     let video_sock = match open_media_udp(&setup.video, net_handle) {
@@ -287,8 +370,8 @@ pub(super) fn start_session(
                 setup.video.peer,
                 err.raw_os_error()
             );
-            platform::cl_stage_starting(STAGE_VIDEO_STREAM_START);
-            platform::cl_stage_failed(STAGE_VIDEO_STREAM_START, -600);
+            emit_stage_starting(session_gen, STAGE_VIDEO_STREAM_START);
+            emit_stage_failed(session_gen, STAGE_VIDEO_STREAM_START, -600);
             return -600;
         }
     };
@@ -300,8 +383,8 @@ pub(super) fn start_session(
                 setup.audio.peer,
                 err.raw_os_error()
             );
-            platform::cl_stage_starting(STAGE_AUDIO_STREAM_START);
-            platform::cl_stage_failed(STAGE_AUDIO_STREAM_START, -700);
+            emit_stage_starting(session_gen, STAGE_AUDIO_STREAM_START);
+            emit_stage_failed(session_gen, STAGE_AUDIO_STREAM_START, -700);
             return -700;
         }
     };
@@ -312,7 +395,10 @@ pub(super) fn start_session(
     send_media_ping(&audio_sock, setup.audio.ping.as_ref(), &mut a_ping_seq);
 
     // Stage 8: Control stream start overlapped with MediaCodec/AudioTrack setup
-    platform::cl_stage_starting(STAGE_CONTROL_STREAM_START);
+    if stopped.load(Ordering::Acquire) || !is_generation_current(session_gen) {
+        return -4;
+    }
+    emit_stage_starting(session_gen, STAGE_CONTROL_STREAM_START);
     let video_key = (setup.encryption_enabled & 2 != 0).then_some(&params.ri_aes_key);
     let audio_key =
         (setup.encryption_enabled & 4 != 0).then_some((&params.ri_aes_key, params.ri_key_id));
@@ -332,25 +418,37 @@ pub(super) fn start_session(
                 )
             });
 
-        let video_res = match VideoReceiver::for_codec(video_key, setup.packet_size, version, setup.codec) {
-            Some(receiver) => {
-                let dr_rc = platform::dr_setup(
-                    setup.negotiated_video_format,
-                    params.width,
-                    params.height,
-                    params.fps,
-                );
-                if dr_rc != 0 {
-                    Err(dr_rc)
-                } else {
-                    platform::dr_start();
-                    Ok(receiver)
+        let video_res = if stopped.load(Ordering::Acquire) || !is_generation_current(session_gen) {
+            Err(-4)
+        } else {
+            match VideoReceiver::for_codec(video_key, setup.packet_size, version, setup.codec) {
+                Some(receiver) => {
+                    let dr_rc = platform::dr_setup(
+                        setup.negotiated_video_format,
+                        params.width,
+                        params.height,
+                        params.fps,
+                    );
+                    if dr_rc != 0 {
+                        Err(dr_rc)
+                    } else if stopped.load(Ordering::Acquire) || !is_generation_current(session_gen)
+                    {
+                        platform::dr_stop();
+                        platform::dr_cleanup();
+                        Err(-4)
+                    } else {
+                        platform::dr_start();
+                        Ok(receiver)
+                    }
                 }
+                None => Err(-601),
             }
-            None => Err(-601),
         };
 
-        let audio_res = if video_res.is_ok() {
+        let audio_res = if video_res.is_ok()
+            && !stopped.load(Ordering::Acquire)
+            && is_generation_current(session_gen)
+        {
             match AudioReceiver::open(&setup.opus, audio_key) {
                 Ok(receiver) => {
                     let ar_rc = platform::ar_init(
@@ -360,6 +458,11 @@ pub(super) fn start_session(
                     );
                     if ar_rc != 0 {
                         Err(ar_rc)
+                    } else if stopped.load(Ordering::Acquire) || !is_generation_current(session_gen)
+                    {
+                        platform::ar_stop();
+                        platform::ar_cleanup();
+                        Err(-4)
                     } else {
                         platform::ar_start();
                         Ok(receiver)
@@ -375,6 +478,8 @@ pub(super) fn start_session(
                     Err(-701)
                 }
             }
+        } else if video_res.is_ok() {
+            Err(-4)
         } else {
             Err(0)
         };
@@ -413,24 +518,24 @@ pub(super) fn start_session(
                 platform::ar_stop();
                 platform::ar_cleanup();
             }
-            platform::cl_stage_failed(STAGE_CONTROL_STREAM_START, err);
-            platform::cl_stage_starting(STAGE_VIDEO_STREAM_START);
-            platform::cl_stage_failed(STAGE_VIDEO_STREAM_START, err);
+            emit_stage_failed(session_gen, STAGE_CONTROL_STREAM_START, err);
+            emit_stage_starting(session_gen, STAGE_VIDEO_STREAM_START);
+            emit_stage_failed(session_gen, STAGE_VIDEO_STREAM_START, err);
             return err;
         }
         (Ok(_), Err(err)) => {
             platform::dr_stop();
             platform::dr_cleanup();
-            platform::cl_stage_failed(STAGE_CONTROL_STREAM_START, err);
-            platform::cl_stage_starting(STAGE_AUDIO_STREAM_START);
-            platform::cl_stage_failed(STAGE_AUDIO_STREAM_START, err);
+            emit_stage_failed(session_gen, STAGE_CONTROL_STREAM_START, err);
+            emit_stage_starting(session_gen, STAGE_AUDIO_STREAM_START);
+            emit_stage_failed(session_gen, STAGE_AUDIO_STREAM_START, err);
             return err;
         }
     };
 
     let mut control = match ctrl_res {
         Ok(c) => {
-            platform::cl_stage_complete(STAGE_CONTROL_STREAM_START);
+            emit_stage_complete(session_gen, STAGE_CONTROL_STREAM_START);
             c
         }
         Err(error) => {
@@ -439,29 +544,29 @@ pub(super) fn start_session(
             platform::dr_stop();
             platform::dr_cleanup();
             eprintln!("Rust client control connection failed: {error}");
-            let err = if stopped.load(Ordering::Acquire) {
+            let err = if stopped.load(Ordering::Acquire) || !is_generation_current(session_gen) {
                 -4
             } else {
                 classify_control_error(&error)
             };
-            platform::cl_stage_failed(STAGE_CONTROL_STREAM_START, err);
+            emit_stage_failed(session_gen, STAGE_CONTROL_STREAM_START, err);
             return err;
         }
     };
 
     // Stage 9: Video stream start (configure MediaCodec)
-    platform::cl_stage_starting(STAGE_VIDEO_STREAM_START);
-    platform::cl_stage_complete(STAGE_VIDEO_STREAM_START);
+    emit_stage_starting(session_gen, STAGE_VIDEO_STREAM_START);
+    emit_stage_complete(session_gen, STAGE_VIDEO_STREAM_START);
 
     // Stage 10: Audio stream start (configure AudioTrack + Opus decoder)
-    platform::cl_stage_starting(STAGE_AUDIO_STREAM_START);
-    platform::cl_stage_complete(STAGE_AUDIO_STREAM_START);
+    emit_stage_starting(session_gen, STAGE_AUDIO_STREAM_START);
+    emit_stage_complete(session_gen, STAGE_AUDIO_STREAM_START);
 
     // Stage 11: Input stream start
-    platform::cl_stage_starting(STAGE_INPUT_STREAM_START);
-    platform::cl_stage_complete(STAGE_INPUT_STREAM_START);
+    emit_stage_starting(session_gen, STAGE_INPUT_STREAM_START);
+    emit_stage_complete(session_gen, STAGE_INPUT_STREAM_START);
 
-    if stopped.load(Ordering::Acquire) {
+    if stopped.load(Ordering::Acquire) || !is_generation_current(session_gen) {
         platform::dr_stop();
         platform::ar_stop();
         platform::dr_cleanup();
@@ -614,27 +719,41 @@ pub(super) fn start_session(
         }
     };
 
-    set_active_session(ActiveSession {
+    let candidate_session = ActiveSession {
         stopped: Arc::clone(stopped),
+        start_gate: Arc::clone(&start_gate),
         cmd_tx,
         telemetry,
         control_thread: Some(control_thread),
         video_thread: Some(video_thread),
         audio_thread: Some(audio_thread),
-    });
+    };
 
-    if stopped.load(Ordering::Acquire) {
-        if let Ok(mut state) = start_gate.0.lock() {
-            *state = StartState::Aborted;
-            start_gate.1.notify_all();
-        }
-        stop_active_session();
+    if let Err(uncommitted) = try_commit_active_session(session_gen, candidate_session) {
+        teardown_active_session(uncommitted);
+        return -4;
+    }
+
+    if stopped.load(Ordering::Acquire) || !is_generation_current(session_gen) {
+        stop_session_if_generation(session_gen);
         return -4;
     }
     platform::cl_connection_started();
+    let aborted_during_callback =
+        stopped.load(Ordering::Acquire) || !is_generation_current(session_gen);
     if let Ok(mut state) = start_gate.0.lock() {
-        *state = StartState::Started;
-        start_gate.1.notify_all();
+        if *state == StartState::Pending {
+            *state = if aborted_during_callback {
+                StartState::Aborted
+            } else {
+                StartState::Started
+            };
+            start_gate.1.notify_all();
+        }
+    }
+    if aborted_during_callback || stopped.load(Ordering::Acquire) || !is_generation_current(session_gen) {
+        stop_session_if_generation(session_gen);
+        return -4;
     }
     0
 }

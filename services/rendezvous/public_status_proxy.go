@@ -31,6 +31,7 @@ type statusRequest struct {
 // invitations and ICE exchanges. This proxy adds only short-lived Host status.
 func publicStatusProxy(upstream *url.URL, now func() time.Time) http.Handler {
 	var mu sync.Mutex
+	var nextSeq uint64
 	hosts := make(map[string]hostPoll)
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(request *httputil.ProxyRequest) { request.SetURL(upstream) },
@@ -51,10 +52,12 @@ func publicStatusProxy(upstream *url.URL, now func() time.Time) http.Handler {
 						delete(hosts, room)
 					}
 				}
-				if existing, ok := hosts[request.room]; ok && existing.until.After(request.host.until) {
+				if existing, ok := hosts[request.room]; ok && existing.seq > request.host.seq {
 					return nil
 				}
-				if current.Before(request.host.until) {
+				// Accepted long polls renew the full TTL on completion.
+				request.host.until = current.Add(publicStatusHostTTL)
+				{
 					if _, exists := hosts[request.room]; !exists {
 						reqPeerKey := normalizePeerKey(request.host.peer)
 						peerCount := 0
@@ -137,9 +140,13 @@ func publicStatusProxy(upstream *url.URL, now func() time.Time) http.Handler {
 				status = ""
 			}
 			request.room = roomKey(key, host.HostID)
+			mu.Lock()
+			nextSeq++
+			seq := nextSeq
+			mu.Unlock()
 			request.host = &hostPoll{
 				cert:         host.Cert,
-				until:        now().Add(publicStatusHostTTL),
+				seq:          seq,
 				publicDirect: status,
 				peer:         normalizePeerKey(resolvePeerIP(r)),
 			}

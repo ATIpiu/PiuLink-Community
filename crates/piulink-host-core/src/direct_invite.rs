@@ -29,7 +29,9 @@ const PRESENCE_RENEW_INTERVAL: Duration = Duration::from_secs(60);
 const PUBLISH_BACKOFF_SECS: &[u64] = &[5, 15, 30, 60];
 const ERROR_LOG_THROTTLE: Duration = Duration::from_secs(60);
 const REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
-const UNREADY_SLOT_TIMEOUT: Duration = Duration::from_secs(20);
+// Cover TunnelSession's full startup_timeout (30s) + POST_PATH_STARTUP_BUDGET (18s) = 48s
+// (including v3 -> v2 ICE fallback, same-IP cooldown, and TCP relay fallback) plus spawn slack.
+const UNREADY_SLOT_TIMEOUT: Duration = Duration::from_secs(55);
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +57,84 @@ struct SidecarEvent {
     kind: String,
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    file_transfer_port: u16,
+    #[serde(default)]
+    reverse_file_transfer: bool,
+}
+
+// Only a verified host-side sidecar owns this endpoint. Do not persist it in
+// the peer database: the same ephemeral port may later belong to another app.
+type ReverseMap = HashMap<String, (uuid::Uuid, u16)>;
+
+fn reverse_map() -> &'static Mutex<ReverseMap> {
+    static ROUTES: std::sync::OnceLock<Mutex<ReverseMap>> = std::sync::OnceLock::new();
+    ROUTES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct ReverseRoute {
+    fingerprint: String,
+    generation: uuid::Uuid,
+}
+
+impl ReverseRoute {
+    fn register(fingerprint: &str, event: &SidecarEvent) -> Option<Self> {
+        if event.kind != "ready" || !event.reverse_file_transfer || event.file_transfer_port == 0
+            || fingerprint.len() != 64 || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let route = Self {
+            fingerprint: fingerprint.to_ascii_uppercase(),
+            generation: uuid::Uuid::new_v4(),
+        };
+        reverse_map().lock().ok()?.insert(route.fingerprint.clone(), (route.generation, event.file_transfer_port));
+        Some(route)
+    }
+}
+
+impl Drop for ReverseRoute {
+    fn drop(&mut self) {
+        if let Ok(mut routes) = reverse_map().lock() {
+            if routes.get(&self.fingerprint).is_some_and(|(id, _)| *id == self.generation) {
+                routes.remove(&self.fingerprint);
+            }
+        }
+    }
+}
+
+pub(crate) fn reverse_file_port(fingerprint: &str) -> Option<u16> {
+    reverse_map().lock().ok()?.get(&fingerprint.to_ascii_uppercase()).map(|&(_, port)| port)
+}
+
+#[cfg(test)]
+pub(crate) fn test_reverse_route(cert_der: &[u8], port: u16) -> impl Drop {
+    let fp = try_offer_fingerprint(&BASE64_STANDARD.encode(cert_der)).unwrap();
+    let ev: SidecarEvent = serde_json::from_value(serde_json::json!({
+        "type": "ready", "fileTransferPort": port, "reverseFileTransfer": true
+    })).unwrap();
+    ReverseRoute::register(&fp, &ev).unwrap()
+}
+
+#[test]
+fn reverse_port_is_bound_to_one_verified_offer_and_dies_with_the_sidecar() {
+    let fp = "EC".repeat(32);
+    let mut event: SidecarEvent = serde_json::from_str(
+        r#"{"type":"ready","fileTransferPort":52341,"reverseFileTransfer":true}"#
+    ).unwrap();
+    let first = ReverseRoute::register(&fp, &event).unwrap();
+    assert_eq!(reverse_file_port(&fp.to_lowercase()), Some(52341));
+    assert!(reverse_file_port(&"AB".repeat(32)).is_none());
+    event.file_transfer_port = 52342;
+    let second = ReverseRoute::register(&fp, &event).unwrap();
+    drop(first);
+    assert_eq!(reverse_file_port(&fp), Some(52342));
+    drop(second);
+    assert!(reverse_file_port(&fp).is_none());
+    event.reverse_file_transfer = false;
+    assert!(ReverseRoute::register(&fp, &event).is_none());
+    event.reverse_file_transfer = true;
+    event.file_transfer_port = 0;
+    assert!(ReverseRoute::register(&fp, &event).is_none());
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -621,6 +701,7 @@ fn run_supervisor_loop(
     let seen: Arc<Mutex<HashMap<(String, String), i64>>> = Arc::new(Mutex::new(HashMap::new()));
     let mut workers: HashMap<String, ServerWorker> = HashMap::new();
     let mut stopping_workers: Vec<(String, ServerWorker)> = Vec::new();
+    let config = HostConfig::new(root_dir.clone());
     let mut last_active_invite: Option<(String, uuid::Uuid, Vec<String>)> = None;
 
     if !direct_exe.is_file() {
@@ -631,18 +712,19 @@ fn run_supervisor_loop(
     }
 
     while !global_stop.load(Ordering::Relaxed) {
+        let public_enabled = config.load_preferences().public_enabled;
         let (desired_servers, active_invite) = {
             let mut guard = authority.lock().unwrap_or_else(|e| e.into_inner());
             guard.reload_from_disk();
             let servers = guard.rendezvous_servers();
-            let active = if guard.invite_enabled() && guard.has_any_password() {
+            let active = if public_enabled && guard.invite_enabled() && guard.has_any_password() {
                 guard
                     .invite_owner_token()
                     .map(|owner| (owner.to_string(), guard.host_id()))
             } else {
                 None
             };
-            (servers, active)
+            (if public_enabled { servers } else { Vec::new() }, active)
         };
 
         match active_invite {
@@ -802,7 +884,9 @@ fn run_server_worker(
             )
         };
 
-        let Some(owner) = owner_opt.filter(|_| invite_enabled && (has_password || has_any_password)) else {
+        let Some(owner) = owner_opt.filter(|_| {
+            invite_enabled && (has_password || has_any_password) && host_config.load_preferences().public_enabled
+        }) else {
             if let Some((_, prev_owner, prev_id, _, _)) = last_publish.take() {
                 if let Err(err) = revoke_presence(&service_base, &prev_owner, prev_id) {
                     eprintln!(
@@ -948,6 +1032,18 @@ fn run_server_worker(
                             || worker_stop.load(Ordering::Relaxed)
                         {
                             break;
+                        }
+                        // A long poll can outlive the invitation that authenticated it.
+                        {
+                            let current = authority.lock().unwrap_or_else(|e| e.into_inner());
+                            if !host_config.load_preferences().public_enabled
+                                || !current.invite_enabled()
+                                || current.host_id() != host_id
+                                || current.invite_owner_token() != Some(owner.as_str())
+                                || !current.has_any_password()
+                            {
+                                continue;
+                            }
                         }
                         let now = server_now.unwrap_or_else(unix_now_secs);
                         let accepted = {
@@ -1404,6 +1500,8 @@ fn serve_offer(
     }
 
     // Keep stdin open while `piulink-direct.exe` runs; closing stdin signals cancellation.
+    let fingerprint = try_offer_fingerprint(&pending.offer.cert);
+    let mut reverse_route = None;
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     while !slot_cancel.load(Ordering::Relaxed)
@@ -1418,9 +1516,9 @@ fn serve_offer(
                 if trimmed.is_empty() {
                     continue;
                 }
-                eprintln!("P2P {trimmed}");
                 if let Ok(ev) = serde_json::from_str::<SidecarEvent>(trimmed) {
                     if ev.kind == "ready" {
+                        reverse_route = fingerprint.as_deref().and_then(|fp| ReverseRoute::register(fp, &ev));
                         slot_ready.store(true, Ordering::Release);
                     } else if ev.kind == "error" {
                         if let Some(reason) = ev.reason {
@@ -1433,6 +1531,7 @@ fn serve_offer(
         }
     }
 
+    drop(reverse_route);
     cleanup_child(slot_child, Some(stdin));
 }
 
@@ -1751,12 +1850,24 @@ mod tests {
             Some("3333".to_string()),
         );
 
-        let mut slots = vec![stale_unready, old_ready, fresh_unready];
+        // A slot in the middle of v3 -> v2 ICE fallback (e.g. 35s elapsed, within the 48s
+        // tunnel startup+fallback budget) must NOT be prematurely killed by prune_slots.
+        let mut fallback_in_flight = ActivePunch::new(
+            "https://srv-a.example:8443/piulink/".to_string(),
+            Some("4444".to_string()),
+        );
+        fallback_in_flight.started_at = Instant::now() - Duration::from_secs(35);
+        let fallback_cancel = fallback_in_flight.cancel.clone();
+
+        let mut slots = vec![stale_unready, old_ready, fresh_unready, fallback_in_flight];
         prune_slots(&mut slots);
         assert!(stale_cancel.load(Ordering::SeqCst));
-        assert_eq!(slots.len(), 2);
+        assert!(!fallback_cancel.load(Ordering::SeqCst));
+        assert!(UNREADY_SLOT_TIMEOUT > Duration::from_secs(48));
+        assert_eq!(slots.len(), 3);
         assert_eq!(slots[0].fingerprint.as_deref(), Some("2222"));
         assert_eq!(slots[1].fingerprint.as_deref(), Some("3333"));
+        assert_eq!(slots[2].fingerprint.as_deref(), Some("4444"));
     }
 
     #[cfg(windows)]

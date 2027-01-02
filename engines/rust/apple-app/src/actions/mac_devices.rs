@@ -277,6 +277,7 @@ impl AppleAppController {
                     if let Some(ref mut rt) = self.mac_rt {
                         rt.cancel_background_approval();
                     }
+                    self.pending_read = None;
                     self.pending_connect_app = None;
                     self.pending_connect_device_id = None;
                     self.state.connecting = false;

@@ -49,7 +49,7 @@ pub(crate) use host_config::{
     installed_version_label, load_host_engine_config,
     load_local_file_inbox, load_logs, log_directory, prepare_update, preview_diagnostics_json, record_event,
     record_event_detail, save_host_engine_config,
-    save_local_file_inbox, upload_diagnostics, HostEngineConfig, PreparedUpdate, UpdateRelease,
+    save_local_file_inbox, upload_diagnostics, upload_diagnostics_cli, HostEngineConfig, PreparedUpdate, UpdateRelease,
 };
 pub(crate) use local_direct::ensure_client_autostart_on_launch;
 pub(crate) use profile::edit_profile;

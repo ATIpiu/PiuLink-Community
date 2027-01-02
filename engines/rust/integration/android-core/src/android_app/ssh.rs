@@ -198,6 +198,7 @@ async fn run_ssh_connect_task(
     trust_prompt: Option<TrustPromptChannel>,
     cols: u32,
     rows: u32,
+    initial_command: Option<String>,
 ) -> Result<(String, Option<String>, Option<String>)> {
     let observed_key = Arc::new(Mutex::new(None));
     let observed_fp = Arc::new(Mutex::new(None));
@@ -245,7 +246,11 @@ async fn run_ssh_connect_task(
     channel
         .request_pty(false, "xterm-256color", cols, rows, 0, 0, &[])
         .await?;
-    channel.request_shell(false).await?;
+    if let Some(command) = initial_command {
+        channel.exec(false, command).await?;
+    } else {
+        channel.request_shell(false).await?;
+    }
 
     tokio::spawn(async move {
         loop {
@@ -330,12 +335,26 @@ pub fn begin_connect_shell(
     cols: u32,
     rows: u32,
 ) -> Result<SshConnectStep> {
+    begin_connect_with_terminal(host, port, user, private_pem, expected_host_key_b64, cols, rows, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn begin_connect_with_terminal(
+    host: &str,
+    port: u16,
+    user: &str,
+    private_pem: &str,
+    expected_host_key_b64: Option<String>,
+    cols: u32,
+    rows: u32,
+    initial_command: Option<String>,
+) -> Result<SshConnectStep> {
     let key = PrivateKey::from_openssh(private_pem)
         .map_err(|e| anyhow::anyhow!("decode SSH private key: {e}"))?;
     let rt = runtime()?;
 
     if let Some(expected) = expected_host_key_b64 {
-        let (session_id, host_key_b64, fingerprint) = rt.block_on(tokio::time::timeout(
+        let (session_id, host_key_b64, fingerprint) = rt.block_on(async { tokio::time::timeout(
             Duration::from_secs(15),
             run_ssh_connect_task(
                 host.to_string(),
@@ -346,8 +365,9 @@ pub fn begin_connect_shell(
                 None,
                 cols,
                 rows,
+                initial_command,
             ),
-        ))
+        ).await })
         .context("SSH connect timeout")??;
         return Ok(SshConnectStep::Connected {
             session_id,
@@ -387,6 +407,7 @@ pub fn begin_connect_shell(
             Some(trust_prompt),
             cols,
             rows,
+            initial_command,
         )
         .await;
         let _ = result_tx.send(res);
@@ -452,10 +473,9 @@ pub fn complete_connect_trust(
     .ok_or_else(|| anyhow::anyhow!("pending SSH trust session not found"))?;
     let _ = pending.decision_tx.send(accepted);
     let rt = runtime()?;
-    let res = rt.block_on(tokio::time::timeout(
-        Duration::from_secs(20),
-        pending.result_rx,
-    ))
+    let res = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(20), pending.result_rx).await
+    })
     .context("SSH connect timeout after host key confirmation")?
     .map_err(|_| anyhow::anyhow!("SSH connect task terminated"))?;
     if !accepted {

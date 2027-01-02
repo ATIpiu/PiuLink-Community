@@ -12,9 +12,44 @@
 static NSString *PLConnectionFromQRCode(NSString *text) {
     NSString *link = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!link.length || link.length > 2048) return nil;
+    // Handle piulink:// deep links encoded in QR codes (e.g. piulink://join?invite=... or piulink://192.168.1.10:48989).
+    if ([link.lowercaseString hasPrefix:@"piulink://"]) {
+        NSURLComponents *deep = [NSURLComponents componentsWithString:link];
+        for (NSURLQueryItem *item in deep.queryItems) {
+            NSString *k = item.name.lowercaseString;
+            if (([k isEqualToString:@"invite"] || [k isEqualToString:@"url"] || [k isEqualToString:@"link"] ||
+                 [k isEqualToString:@"target"] || [k isEqualToString:@"host"]) && item.value.length > 0) {
+                if (![item.value.lowercaseString hasPrefix:@"piulink://"]) {
+                    return PLConnectionFromQRCode(item.value);
+                }
+            }
+        }
+        NSString *deepHost = deep.percentEncodedHost ?: deep.host;
+        if (deepHost.length > 0 &&
+            ![deepHost.lowercaseString isEqualToString:@"join"] &&
+            ![deepHost.lowercaseString isEqualToString:@"invite"] &&
+            ![deepHost.lowercaseString isEqualToString:@"connect"]) {
+            NSString *endpoint = deep.port ? [NSString stringWithFormat:@"%@:%@", deepHost, deep.port] : deepHost;
+            return [Utils gameStreamRoutesForAddress:endpoint preferLegacy:NO].count ? endpoint : nil;
+        }
+        return nil;
+    }
     // Parse the URL before the fragment. The Rust invitation parser validates
     // the original fragment, including brackets in explicit IPv6 endpoints.
-    if ([PLDeviceAccess isPresentationLink:link]) return link;
+    if ([PLDeviceAccess isPresentationLink:link]) {
+        NSRange fragRange = [link rangeOfString:@"#"];
+        if (fragRange.location != NSNotFound) {
+            NSURLComponents *presComp = [NSURLComponents componentsWithString:[link substringToIndex:fragRange.location]];
+            if (presComp && presComp.query != nil) {
+                presComp.query = nil;
+                NSString *cleanBase = presComp.string;
+                if (cleanBase.length) {
+                    return [NSString stringWithFormat:@"%@%@", cleanBase, [link substringFromIndex:fragRange.location]];
+                }
+            }
+        }
+        return link;
+    }
     NSRange fragment = [link rangeOfString:@"#"];
     if (fragment.location == NSNotFound) {
         NSCharacterSet *invalid = [NSCharacterSet characterSetWithCharactersInString:
@@ -23,13 +58,21 @@ static NSString *PLConnectionFromQRCode(NSString *text) {
             [Utils gameStreamRoutesForAddress:link preferLegacy:NO].count ? link : nil;
     }
     NSURLComponents *url = [NSURLComponents componentsWithString:[link substringToIndex:fragment.location]];
-    NSString *path = url.percentEncodedPath;
+    NSString *path = url.percentEncodedPath ?: @"";
+    while (path.length > 1 && [path hasSuffix:@"/"]) {
+        path = [path substringToIndex:path.length - 1];
+    }
     if (![url.scheme.lowercaseString isEqualToString:@"https"] || !url.host.length ||
-        url.user || url.password || url.query ||
-        (![path isEqualToString:@"/piulink/join"] && ![path isEqualToString:@"/piulink/join/"])) {
+        url.user || url.password ||
+        (![path isEqualToString:@"/join"] && ![path hasSuffix:@"/join"])) {
         return nil;
     }
-    return MobileParseAccessInvite(link, nil).hostID.length ? link : nil;
+    url.query = nil;
+    url.percentEncodedPath = path;
+    NSString *cleanBase = url.string;
+    if (!cleanBase.length) return nil;
+    NSString *normalized = [NSString stringWithFormat:@"%@%@", cleanBase, [link substringFromIndex:fragment.location]];
+    return MobileParseAccessInvite(normalized, nil).hostID.length ? normalized : nil;
 }
 
 static NSOrderedSet<NSString *> *PLReadGalleryInvitations(NSURL *url) {

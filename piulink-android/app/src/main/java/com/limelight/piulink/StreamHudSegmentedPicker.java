@@ -163,7 +163,14 @@ public final class StreamHudSegmentedPicker {
                 bg.setStroke(Math.max(1, dp(1)), 0x1AFFFFFF);
                 label.setTextColor(Color.parseColor("#EDF5F3"));
             }
-            card.setBackground(bg);
+            GradientDrawable focused = new GradientDrawable();
+            focused.setCornerRadius(dp(12));
+            focused.setColor(0x4057A8C0);
+            focused.setStroke(Math.max(2, dp(3)), 0xFFAEE3EC);
+            android.graphics.drawable.StateListDrawable states = new android.graphics.drawable.StateListDrawable();
+            states.addState(new int[]{android.R.attr.state_focused}, focused);
+            states.addState(new int[]{}, bg);
+            card.setBackground(states);
             card.setSelected(active);
         }
         if (clamped == 1) {

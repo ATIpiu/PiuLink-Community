@@ -170,6 +170,28 @@ pub enum TransportPreference {
     TcpRelay,
 }
 
+pub fn parse_transport_preference(raw: &str) -> Option<TransportPreference> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(TransportPreference::Auto),
+        "udp" => Some(TransportPreference::Udp),
+        "tcp-relay" | "tcprelay" | "tcp_relay" => Some(TransportPreference::TcpRelay),
+        _ => None,
+    }
+}
+
+pub fn env_tcp_relay_addr() -> Option<String> {
+    std::env::var("PIULINK_TCP_RELAY_ADDR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn env_transport_preference() -> Option<TransportPreference> {
+    std::env::var("PIULINK_TRANSPORT_MODE")
+        .ok()
+        .and_then(|s| parse_transport_preference(&s))
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InputConfig {
@@ -252,14 +274,23 @@ impl Config {
             tcp_ports: input.tcp_ports,
             udp_ports: input.udp_ports,
             default_gateway_v4,
-            transport_mode: input.transport_mode,
+            transport_mode: if input.transport_mode == TransportPreference::Auto {
+                env_transport_preference().unwrap_or(TransportPreference::Auto)
+            } else {
+                input.transport_mode
+            },
             tcp_relay_addr: input
                 .tcp_relay_addr
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
+                .filter(|s| !s.is_empty())
+                .or_else(env_tcp_relay_addr),
             startup_timeout: Duration::ZERO,
             idle_timeout: Duration::ZERO,
-            allow_ephemeral_port_fallback: input.allow_ephemeral_port_fallback,
+            // Harmony's native streaming transport uses the virtual ports.
+            // Retry a fresh loopback IP as one set on conflict. The separate
+            // file receiver can still use its explicit ephemeral mapping.
+            allow_ephemeral_port_fallback: input.allow_ephemeral_port_fallback
+                && !cfg!(target_env = "ohos"),
             allow_loopback_test: false,
         }
     }
@@ -282,6 +313,17 @@ impl Config {
         }
         if self.udp_ports.is_empty() {
             self.udp_ports.extend_from_slice(&DEFAULT_UDP_PORTS);
+        }
+        self.tcp_relay_addr = self
+            .tcp_relay_addr
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(env_tcp_relay_addr);
+        if self.transport_mode == TransportPreference::Auto {
+            if let Some(env_mode) = env_transport_preference() {
+                self.transport_mode = env_mode;
+            }
         }
         if self.startup_timeout.is_zero() {
             self.startup_timeout = if bound_bearer {
@@ -420,7 +462,19 @@ pub fn service_base(value: &str, allow_http_loopback: bool) -> Result<String, St
             .parse::<IpAddr>()
             .is_ok_and(|ip| ip.is_loopback());
     let ok_scheme = scheme == "https" || (allow_http_loopback && scheme == "http" && is_loopback_host);
-    if !ok_scheme || host.is_empty() || uri.path() != "/piulink/" {
+    // Custom installations can mount rendezvous below a path prefix. Keep
+    // concatenated routes unambiguous across HTTP clients and reverse proxies.
+    let path = uri.path();
+    let clean_prefix = path.len() <= 512
+        && path.starts_with('/')
+        && path.ends_with('/')
+        && value.ends_with('/')
+        && (path == "/" || path[1..path.len() - 1].split('/').all(|segment| {
+            !segment.is_empty()
+                && !matches!(segment, "." | "..")
+                && segment.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+        }));
+    if !ok_scheme || host.is_empty() || !clean_prefix {
         return Err("invalid HTTPS invitation service".into());
     }
     Ok(value.to_owned())
@@ -772,6 +826,37 @@ struct ActiveSession {
     to_ice: tokio::task::JoinHandle<Option<String>>,
 }
 
+fn split_startup_budgets(
+    total: Duration,
+    mode: TransportPreference,
+    has_tcp_relay: bool,
+) -> (Duration, Option<Duration>) {
+    match mode {
+        TransportPreference::TcpRelay => {
+            let tcp_budget = if total >= Duration::from_secs(20) {
+                total.max(Duration::from_secs(25))
+            } else {
+                total
+            };
+            (Duration::ZERO, Some(tcp_budget))
+        }
+        TransportPreference::Auto if has_tcp_relay => {
+            if total >= Duration::from_secs(20) {
+                // Cap UDP hole-punching to 12s so blocked-UDP networks enter TCP relay
+                // with a dedicated 25s pairing window (>22s connect_tcp_relay peer wait).
+                (Duration::from_secs(12), Some(Duration::from_secs(25)))
+            } else {
+                let udp_budget = ((total * 2) / 5).max(Duration::from_millis(50));
+                let tcp_budget = total
+                    .saturating_sub(udp_budget)
+                    .max(Duration::from_millis(50));
+                (udp_budget, Some(tcp_budget))
+            }
+        }
+        _ => (total, None),
+    }
+}
+
 async fn establish_path(
     cfg: &Config,
     base: &str,
@@ -780,23 +865,48 @@ async fn establish_path(
     host_fp_ref: Option<&str>,
     stopping: Arc<AtomicBool>,
 ) -> Result<TransportPath, String> {
+    let (udp_budget, tcp_budget) = split_startup_budgets(
+        cfg.startup_timeout,
+        cfg.transport_mode,
+        cfg.tcp_relay_addr.is_some(),
+    );
+
     if cfg.transport_mode == TransportPreference::TcpRelay {
         let addr = cfg
             .tcp_relay_addr
             .as_deref()
             .ok_or_else(|| "transportMode=tcp-relay requires tcpRelayAddr".to_string())?;
-        return tcp_relay::connect_tcp_relay(
-            addr,
-            &cfg.lease.lease_id,
-            &cfg.lease.ticket,
-            cfg.role,
-            host_fp_ref,
+        let budget = tcp_budget.unwrap_or(cfg.startup_timeout);
+        return tokio::time::timeout(
+            budget,
+            tcp_relay::connect_tcp_relay(
+                addr,
+                &cfg.lease.lease_id,
+                &cfg.lease.ticket,
+                cfg.role,
+                host_fp_ref,
+            ),
         )
         .await
+        .map_err(|_| "tunnel path establishment timed out".to_string())?
         .map(TransportPath::TcpRelay);
     }
 
-    let udp_res: Result<TransportPath, String> = async {
+    let udp_stopping = Arc::new(AtomicBool::new(stopping.load(Ordering::Acquire)));
+    let watch_src = stopping.clone();
+    let watch_dst = udp_stopping.clone();
+    let stop_watcher = tokio::spawn(async move {
+        while !watch_dst.load(Ordering::Acquire) {
+            if watch_src.load(Ordering::Acquire) {
+                watch_dst.store(true, Ordering::Release);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    });
+
+    let udp_phase_stop = udp_stopping.clone();
+    let udp_timed = tokio::time::timeout(udp_budget, async move {
         if !cfg.allow_loopback_test {
             match punch::rendezvous_v3_with_gateway(
                 base,
@@ -807,7 +917,7 @@ async fn establish_path(
                 host_fp_ref,
                 bound.map(|(iface, binder)| (iface.as_str(), binder)),
                 cfg.default_gateway_v4,
-                stopping.clone(),
+                udp_phase_stop.clone(),
             )
             .await
             {
@@ -826,28 +936,56 @@ async fn establish_path(
             host_fp_ref,
             bound_ref,
             cfg.allow_loopback_test,
-            stopping,
+            udp_phase_stop,
         )
         .await
         .map(TransportPath::LegacyV2)
-    }
+    })
     .await;
+
+    udp_stopping.store(true, Ordering::Release);
+    stop_watcher.abort();
+
+    if stopping.load(Ordering::Acquire) {
+        return Err("cancelled".to_string());
+    }
+
+    let udp_res = match udp_timed {
+        Ok(res) => res,
+        Err(_) => Err(if tcp_budget.is_some() {
+            "UDP path timed out within Auto budget".to_string()
+        } else {
+            "tunnel path establishment timed out".to_string()
+        }),
+    };
 
     match udp_res {
         Ok(path) => Ok(path),
         Err(udp_err) => {
             if cfg.transport_mode == TransportPreference::Auto {
-                if let Some(addr) = cfg.tcp_relay_addr.as_deref() {
-                    return tcp_relay::connect_tcp_relay(
-                        addr,
-                        &cfg.lease.lease_id,
-                        &cfg.lease.ticket,
-                        cfg.role,
-                        host_fp_ref,
+                if let (Some(addr), Some(relay_budget)) =
+                    (cfg.tcp_relay_addr.as_deref(), tcp_budget)
+                {
+                    return match tokio::time::timeout(
+                        relay_budget,
+                        tcp_relay::connect_tcp_relay(
+                            addr,
+                            &cfg.lease.lease_id,
+                            &cfg.lease.ticket,
+                            cfg.role,
+                            host_fp_ref,
+                        ),
                     )
                     .await
-                    .map(TransportPath::TcpRelay)
-                    .map_err(|tcp_err| format!("{udp_err}; tcp-relay fallback failed: {tcp_err}"));
+                    {
+                        Ok(Ok(path)) => Ok(TransportPath::TcpRelay(path)),
+                        Ok(Err(tcp_err)) => {
+                            Err(format!("{udp_err}; tcp-relay fallback failed: {tcp_err}"))
+                        }
+                        Err(_) => {
+                            Err(format!("{udp_err}; tcp-relay fallback timed out"))
+                        }
+                    };
                 }
             }
             Err(udp_err)
@@ -869,12 +1007,7 @@ async fn establish(
     };
     let host_fp_ref = host_cert.as_ref().map(|c| c.fingerprint.as_str());
 
-    let path = tokio::time::timeout(
-        cfg.startup_timeout,
-        establish_path(cfg, base, secret, bound, host_fp_ref, stopping),
-    )
-    .await
-    .map_err(|_| "tunnel path establishment timed out".to_string())??;
+    let path = establish_path(cfg, base, secret, bound, host_fp_ref, stopping).await?;
 
     let (quic_in, quic_recv) = asynchronous::channel(QUIC_QUEUE);
     let (quic_send, quic_out) = asynchronous::channel(QUIC_QUEUE);
@@ -1386,6 +1519,21 @@ mod tests {
 
     #[test]
     fn source_and_host_tunnel_roundtrip_tcp_and_udp() {
+        roundtrip_pair(false);
+    }
+
+    #[test]
+    #[ignore = "requires the desktop test receiver port on loopback"]
+    fn reverse_transfer_and_retire_with_receiver_reference() {
+        roundtrip_pair(true);
+    }
+
+    fn roundtrip_pair(reverse: bool) {
+        let receiver = reverse.then(|| {
+            let listener = StdTcpListener::bind(("127.0.0.1", DESKTOP_FILE_RECEIVE_PORT)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            listener
+        });
         // Spin up a tiny in-process signaling exchange server + mock Host TCP/UDP backend
         let sig_listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
         let sig_port = sig_listener.local_addr().unwrap().port();
@@ -1501,7 +1649,7 @@ mod tests {
                 reverse_file_target_port: 0,
                 tcp_ports: vec![FILE_TRANSFER_PORT],
                 udp_ports: vec![udp_port],
-                reverse_file_transfer: false,
+                reverse_file_transfer: reverse,
                 allow_ephemeral_port_fallback: false,
                 default_gateway_v4: None,
                 transport_mode: TransportPreference::Auto,
@@ -1525,7 +1673,7 @@ mod tests {
                 reverse_file_target_port: 0,
                 tcp_ports: vec![FILE_TRANSFER_PORT],
                 udp_ports: vec![udp_port],
-                reverse_file_transfer: false,
+                reverse_file_transfer: reverse,
                 allow_ephemeral_port_fallback: false,
                 default_gateway_v4: None,
                 transport_mode: TransportPreference::Auto,
@@ -1546,6 +1694,17 @@ mod tests {
         // Verify TCP stream forwarding over QUIC
         let source_port = src_session.file_transfer_local_port();
         assert_ne!(source_port, FILE_TRANSFER_PORT);
+        let bindings: serde_json::Value = unsafe {
+            let raw = crate::c_abi::pl_tunnel_stats_json(&src_session);
+            assert!(!raw.is_null());
+            let parsed = serde_json::from_slice(std::ffi::CStr::from_ptr(raw).to_bytes());
+            crate::c_abi::pl_tunnel_free_string(raw);
+            parsed.unwrap()
+        };
+        assert!(bindings["TCPStreams"].is_number());
+        assert_eq!(bindings["listenHost"], src_session.listen_host());
+        assert_eq!(bindings["tcpPortMap"][FILE_TRANSFER_PORT.to_string()], source_port);
+        assert_eq!(bindings["udpPortMap"][udp_port.to_string()], udp_port);
         let mut client_tcp = StdTcpStream::connect(("::1", source_port)).unwrap();
         client_tcp.write_all(&[1, 2, 3, 4]).unwrap();
         let mut tcp_reply = [0u8; 4];
@@ -1566,7 +1725,33 @@ mod tests {
         assert!(src_session.stats().udp_bytes_sent >= 1380);
         assert!(src_session.stats().udp_bytes_recv >= 1380);
 
+        if let Some(listener) = receiver {
+            assert!(host_session.supports_reverse_file_transfer());
+            let port = host_session.file_transfer_local_port();
+            assert_ne!(port, 0);
+            let mut out = StdTcpStream::connect(("127.0.0.1", port)).unwrap();
+            out.write_all(b"reverse").unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            let mut incoming = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                    Err(e) => panic!("reverse receiver: {e}"),
+                }
+            };
+            incoming.set_nonblocking(false).unwrap();
+            incoming.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut data = [0; 7];
+            incoming.read_exact(&mut data).unwrap();
+            assert_eq!(&data, b"reverse");
+        }
+        let src_session = Arc::new(src_session);
+        let held_by_receiver = Arc::clone(&src_session);
         src_session.stop();
+        assert!(!held_by_receiver.alive());
+        assert_eq!(held_by_receiver.file_transfer_local_port(), 0);
+        assert!(StdTcpStream::connect(("::1", source_port)).is_err());
         host_session.stop();
         sig_stop.store(true, Ordering::Release);
         let _ = sig_thread.join();
@@ -1829,5 +2014,120 @@ mod tests {
             stale.normalize(false).unwrap_err(),
             "connection lease has expired"
         );
+    }
+
+    #[test]
+    fn split_startup_budgets_reserves_independent_tcp_relay_window_in_auto_mode() {
+        let (udp_no_relay, tcp_no_relay) =
+            split_startup_budgets(Duration::from_secs(30), TransportPreference::Auto, false);
+        assert_eq!(udp_no_relay, Duration::from_secs(30));
+        assert!(tcp_no_relay.is_none());
+
+        let (udp_auto, tcp_auto) =
+            split_startup_budgets(Duration::from_secs(30), TransportPreference::Auto, true);
+        assert_eq!(udp_auto, Duration::from_secs(12));
+        assert_eq!(tcp_auto, Some(Duration::from_secs(25)));
+
+        let (udp_bound, tcp_bound) =
+            split_startup_budgets(Duration::from_secs(28), TransportPreference::Auto, true);
+        assert_eq!(udp_bound, Duration::from_secs(12));
+        assert_eq!(tcp_bound, Some(Duration::from_secs(25)));
+
+        let (udp_forced, tcp_forced) = split_startup_budgets(
+            Duration::from_secs(30),
+            TransportPreference::TcpRelay,
+            true,
+        );
+        assert_eq!(udp_forced, Duration::ZERO);
+        assert_eq!(tcp_forced, Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn auto_mode_falls_back_to_tcp_relay_when_udp_stalls_beyond_udp_sub_budget() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Blackhole HTTP signal server that stalls indefinitely to simulate blocked/stalled UDP phase.
+            let stalled_http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let stalled_http_addr = stalled_http.local_addr().unwrap();
+            let _http_hold = tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((sock, _)) = stalled_http.accept().await {
+                    held.push(sock);
+                }
+            });
+
+            // Local mock TCP relay server that pairs Source with Host fingerprint immediately.
+            let relay_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let relay_addr = relay_ln.local_addr().unwrap();
+            let relay_srv = tokio::spawn(async move {
+                let (sock, _) = relay_ln.accept().await.unwrap();
+                let (r, mut w) = sock.into_split();
+                let mut br = BufReader::new(r);
+                let mut line = String::new();
+                br.read_line(&mut line).await.unwrap();
+                assert!(line.contains("\"role\":\"source\""));
+                w.write_all(b"{\"ok\":true,\"peerFingerprint\":\"RELAYFP999\"}\n")
+                    .await
+                    .unwrap();
+                // Keep peer socket alive briefly while test inspects TransportPath.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            });
+
+            let mut cfg = Config::from_input(
+                InputConfig {
+                    lease: Lease {
+                        service_base: format!("http://{stalled_http_addr}/piulink/"),
+                        lease_id: "11111111-2222-3333-4444-555555555555".into(),
+                        ticket: "0123456789abcdef0123456789abcdef".into(),
+                        transport_key: URL_SAFE_NO_PAD.encode([9u8; 32]),
+                        source_client_id: "source".into(),
+                        host_client_id: "host".into(),
+                        expires_at: None,
+                    },
+                    client_id: "source".into(),
+                    role: Role::Source,
+                    listen_host: "127.0.0.1".into(),
+                    forward_host: "127.0.0.1".into(),
+                    private_companion: false,
+                    private_file_transfer_port: 0,
+                    ephemeral_file_port: false,
+                    reverse_file_target_port: 0,
+                    tcp_ports: Vec::new(),
+                    udp_ports: Vec::new(),
+                    reverse_file_transfer: false,
+                    allow_ephemeral_port_fallback: true,
+                    default_gateway_v4: None,
+                    transport_mode: TransportPreference::Auto,
+                    tcp_relay_addr: Some(relay_addr.to_string()),
+                },
+                true,
+                0,
+            );
+            cfg.allow_loopback_test = true;
+            cfg.startup_timeout = Duration::from_millis(500);
+            let (base, secret) = cfg.normalize(false).unwrap();
+
+            let path = establish_path(
+                &cfg,
+                &base,
+                &secret,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("Auto mode must fall back to TcpRelay instead of exhausting startup_timeout");
+            match path {
+                TransportPath::TcpRelay(tp) => assert_eq!(tp.fingerprint, "RELAYFP999"),
+                _ => panic!("expected TransportPath::TcpRelay fallback"),
+            }
+            relay_srv.abort();
+        });
     }
 }

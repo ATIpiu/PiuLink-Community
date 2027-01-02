@@ -298,6 +298,9 @@ public final class VirtualKeyOverlayController {
                     wheel.setEditMode(editMode);
                     wheel.setSelectedInEdit(editMode && item.id.equals(selectedId));
                     wheel.setEditListener(new VirtualCustomWheelView.EditListener() {
+                        @Override public void onEditGestureFinished(VirtualKeyItem target) {
+                            VirtualKeyLayoutStore.saveLayout(activity, items);
+                        }
                         @Override public void onSelected(VirtualKeyItem target) { selectItem(target); }
                         @Override public void onDragged(VirtualKeyItem target, float nx, float ny) { moveItem(target, nx, ny); }
                     });
@@ -528,6 +531,10 @@ public final class VirtualKeyOverlayController {
                 VirtualKeyItem item = findSelectedItem();
                 if (item == null) return;
                 float nextSize = VirtualKeyItem.MIN_SIZE_DP + progress;
+                if (item.isCameraPad()) {
+                    float ratio = nextSize / item.sizeDp;
+                    item.setAreaPercent(item.widthPercent * ratio, item.heightPercent * ratio);
+                }
                 item.setSizeDp(nextSize);
                 updateItemLayout(item);
                 sizeSliderLabel.setText(activity.getString(R.string.vk_slider_size, Math.round(item.sizeDp)));
@@ -564,7 +571,11 @@ public final class VirtualKeyOverlayController {
         slidersRow.addView(sizeSeekBar, szBarLp);
         slidersRow.addView(opacitySliderLabel);
         slidersRow.addView(opacitySeekBar, opBarLp);
-        editToolbarWrapper.addView(slidersRow, srLp);
+        android.widget.HorizontalScrollView sliderScroll = new android.widget.HorizontalScrollView(activity);
+        sliderScroll.setHorizontalScrollBarEnabled(false);
+        sliderScroll.addView(slidersRow, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        editToolbarWrapper.addView(sliderScroll, srLp);
 
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -706,6 +717,9 @@ public final class VirtualKeyOverlayController {
                 .setMessage(R.string.vk_reset_confirm_message)
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.vk_reset_confirm_positive, (d, which) -> {
+                    setEditMode(false);
+                    com.limelight.piulink.VirtualControlPresetStore.clearActivePresetId(activity,
+                            com.limelight.piulink.VirtualControlPresetStore.Kind.KEYS);
                     opacity = VirtualKeyLayoutStore.DEFAULT_OPACITY;
                     VirtualKeyLayoutStore.setOpacity(activity, opacity);
                     items.clear();

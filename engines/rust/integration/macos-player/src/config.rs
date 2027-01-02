@@ -104,6 +104,8 @@ pub struct PlayerConfig {
     pub quit_after: bool,
     #[serde(default = "default_capture_system_keys")]
     pub capture_system_keys: String,
+    #[serde(default = "default_cursor_scale")]
+    pub cursor_scale_percent: i32,
     #[serde(default)]
     pub key_map: Option<String>,
     #[serde(default)]
@@ -140,6 +142,8 @@ fn default_display_mode() -> String {
 fn default_color_range() -> String {
     "auto".to_string()
 }
+fn default_cursor_scale() -> i32 { 100 }
+
 fn default_capture_system_keys() -> String {
     "always".to_string()
 }
@@ -200,6 +204,7 @@ impl Default for PlayerConfig {
             background_gamepad: false,
             quit_after: false,
             capture_system_keys: default_capture_system_keys(),
+            cursor_scale_percent: default_cursor_scale(),
             key_map: None,
             app_name: None,
             session_id: None,
@@ -703,6 +708,11 @@ fn parse_stream_subcommand(args: &[String]) -> Result<CliAction, String> {
                 let val = args.get(i).ok_or("--audio-config requires a value")?;
                 cfg.audio_channels = parse_audio_config_channels(val);
             }
+            "--cursor-scale" => {
+                i += 1;
+                cfg.cursor_scale_percent = args.get(i).ok_or("--cursor-scale requires a percentage")?
+                    .parse::<i32>().map_err(|_| "invalid --cursor-scale")?.clamp(1, 200);
+            }
             "--capture-system-keys" => {
                 i += 1;
                 cfg.capture_system_keys = args
@@ -983,6 +993,11 @@ fn parse_direct_flags(args: &[String]) -> Result<CliAction, String> {
                         .parse()
                         .map_err(|_| "--https-port must be an integer")?,
                 );
+            }
+            "--cursor-scale" => {
+                i += 1;
+                cfg.cursor_scale_percent = args.get(i).ok_or("--cursor-scale requires a percentage")?
+                    .parse::<i32>().map_err(|_| "invalid --cursor-scale")?.clamp(1, 200);
             }
             "--capture-system-keys" => {
                 i += 1;

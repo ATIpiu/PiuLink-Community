@@ -769,17 +769,18 @@ pub(super) fn render_client_settings_only(mut state: Signal<MatteUiState>) -> El
                                                 class: "p-btn p-primary v6-sm",
                                                 disabled: diag_busy,
                                                 onclick: move |_| {
-                                                    let (preview, tx) = {
+                                                    let (preview, tx, active) = {
                                                         let mut st = state.write();
                                                         if !st.diag_confirm_open || st.diag_busy {
                                                             return;
                                                         }
                                                         st.diag_confirm_open = false;
                                                         st.diag_busy = true;
-                                                        (std::mem::take(&mut st.diag_preview), st.tx.clone())
+                                                        let active = st.active_stream_dest.as_ref().map(|dest| dest.target.clone());
+                                                        (std::mem::take(&mut st.diag_preview), st.tx.clone(), active)
                                                     };
                                                     std::thread::spawn(move || {
-                                                        let res = settings::upload_diagnostics(&preview);
+                                                        let res = settings::upload_diagnostics(&preview, active.as_deref());
                                                         let _ = tx.send(UiEvent::DiagnosticsUploaded(res));
                                                     });
                                                 },

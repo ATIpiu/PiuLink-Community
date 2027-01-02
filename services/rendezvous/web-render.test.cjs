@@ -5,6 +5,29 @@ const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const vm = require("node:vm");
 
+test("expired ICE invitation clears storage and cannot submit an offer", async () => {
+  const nodes = new Map();
+  function element(id) {
+    if (!nodes.has(id)) nodes.set(id, {addEventListener() {}});
+    return nodes.get(id);
+  }
+  let calls = 0, stored;
+  class Peer { constructor(){ throw Error("unexpected offer"); } }
+  vm.runInNewContext(readFileSync(join(__dirname, "web.js"), "utf8"), {
+    window: {isSecureContext:true, RTCPeerConnection:Peer, crypto:webcrypto, addEventListener(){}},
+    document: {getElementById:element}, history: {replaceState(){}},
+    location: {hash:"#"+ "0".repeat(64)+"."+ "1".repeat(64), pathname:"/", hostname:"localhost"},
+    sessionStorage: {setItem(k,v){stored=v;},removeItem(){stored=null;}},
+    fetch: async () => { calls++; return {status:404,ok:false}; },
+    crypto:webcrypto, RTCPeerConnection:Peer, TextEncoder, AbortSignal,
+  });
+  await element("connect").onclick();
+  assert.equal(stored,null);
+  assert.equal(element("connect").disabled,true);
+  await element("connect").onclick();
+  assert.equal(calls,1);
+});
+
 test("slow image decode paints the current frame then the newest queued frame", async () => {
   const elements = new Map();
   const painted = [], closed = [], decodes = [];
@@ -166,10 +189,14 @@ test("joining and leaving a call handles denial and stops a late microphone trac
   }
   const track = {stops: 0, stop() { this.stops++; }};
   const stream = {getAudioTracks: () => [track]};
+  let peer, plays = 0, pauses = 0;
+  element("callAudio").play = async () => { plays++; };
+  element("callAudio").pause = () => { pauses++; };
   let getUserMedia = async () => { throw new Error("Permission denied"); };
   let ready;
   const initialized = new Promise(resolve => { ready = resolve; });
   class Peer {
+    constructor() { peer = this; }
     addTransceiver() { return {sender: {async replaceTrack(value) { replacements.push(value); }}}; }
     createDataChannel() { return {}; }
     createOffer() { ready(); return new Promise(() => {}); }
@@ -179,11 +206,14 @@ test("joining and leaving a call handles denial and stops a late microphone trac
     window: {isSecureContext: true, RTCPeerConnection: Peer, crypto: webcrypto, addEventListener() {}},
     document: {getElementById: element}, history: {replaceState() {}},
     location: {hash: "#" + "0".repeat(64) + "." + "1".repeat(64) + ".present", pathname: "/", hostname: "localhost"},
+    MediaStream: class {},
     navigator: {mediaDevices: {getUserMedia: () => getUserMedia()}},
     crypto: webcrypto, RTCPeerConnection: Peer, TextEncoder,
   });
   element("connect").onclick();
   await initialized;
+  peer.ontrack({track:{kind:"audio"}});
+  assert.equal(plays, 1);
   const voice = element("voice");
   await voice.onclick();
   assert.equal(voice.disabled, false);
@@ -197,6 +227,7 @@ test("joining and leaving a call handles denial and stops a late microphone trac
   assert.equal(track.stops, 1);
   assert.equal(replacements.at(-1), null);
   assert.equal(voice.textContent, "加入通话");
+  assert.equal(pauses, 0);
   let finishAcquisition;
   getUserMedia = () => new Promise(resolve => { finishAcquisition = resolve; });
   const joining = voice.onclick();
@@ -207,4 +238,93 @@ test("joining and leaving a call handles denial and stops a late microphone trac
   assert.equal(track.stops, 2);
   assert.equal(replacements.at(-1), null);
   assert.equal(voice.textContent, "加入通话");
+});
+
+test("datachannel error frames do not drop in-flight JPEG chunks or disconnect, and suppressed confirm allows second-click disconnect", async () => {
+  const elements = new Map(), sent = [];
+  function element(id) {
+    if (!elements.has(id)) elements.set(id, {
+      hidden: id === "session",
+      textContent: "",
+      addEventListener(name, listener) { this[name] = listener; },
+      focus() {},
+      requestFullscreen() { document.fullscreenElement = this; return Promise.resolve(); },
+      getContext: () => ({drawImage: image => painted.push(image.number)}),
+    });
+    return elements.get(id);
+  }
+  const painted = [], closed = [];
+  const channel = {
+    readyState: "open",
+    bufferedAmount: 0,
+    send(v) { sent.push(JSON.parse(v)); },
+    close() {},
+  };
+  let ready;
+  const connected = new Promise(resolve => { ready = resolve; });
+  class Peer {
+    createDataChannel() { return channel; }
+    createOffer() { ready(); return new Promise(() => {}); }
+    close() {}
+  }
+  const document = {
+    fullscreenElement: null,
+    getElementById: element,
+    exitFullscreen() { this.fullscreenElement = null; return Promise.resolve(); },
+    addEventListener() {},
+  };
+  // Simulate sandboxed WebView where window.confirm is suppressed (always returns false).
+  const window = {
+    isSecureContext: true,
+    RTCPeerConnection: Peer,
+    crypto: webcrypto,
+    confirm: () => false,
+    addEventListener() {},
+  };
+  vm.runInNewContext(readFileSync(join(__dirname, "web.js"), "utf8"), {
+    window, document, history: {replaceState() {}},
+    location: {hash: "#" + "0".repeat(64) + "." + "1".repeat(64), pathname: "/", hostname: "localhost"},
+    crypto: webcrypto, RTCPeerConnection: Peer, Blob, TextEncoder, Date, setTimeout, clearTimeout,
+    createImageBitmap: async blob => {
+      const arr = new Uint8Array(await blob.arrayBuffer());
+      return {number: arr[0] * 10 + arr[1], width: 2, height: 2, close: () => closed.push(arr.length)};
+    },
+  });
+
+  element("connect").onclick();
+  await connected;
+
+  // Start a 2-chunk JPEG frame, inject 6 DataChannel message_too_large error frames mid-flight, then finish chunk 2.
+  await channel.onmessage({data: JSON.stringify({size: 2})});
+  await channel.onmessage({data: new Uint8Array([4]).buffer});
+  for (let i = 0; i < 6; i++) {
+    await channel.onmessage({data: JSON.stringify({kind: "error", value: "message_too_large"})});
+  }
+  await channel.onmessage({data: new Uint8Array([2]).buffer});
+
+  assert.equal(element("session").hidden, false, "session must stay connected after >5 error control frames");
+  assert.deepEqual(painted, [42], "in-flight multi-chunk JPEG frame must not be dropped by error control frames");
+  assert.match(element("voiceStatus").textContent, /过长/);
+
+  // Bare F11 must not be intercepted by e.preventDefault(), while NumpadEnter is forwarded.
+  let f11Prevented = false, numpadPrevented = false;
+  element("screen").keydown({code: "F11", preventDefault() { f11Prevented = true; }});
+  element("screen").keydown({code: "NumpadEnter", preventDefault() { numpadPrevented = true; }});
+  assert.equal(f11Prevented, false);
+  assert.equal(numpadPrevented, true);
+  assert.deepEqual(sent.at(-1), {type: "keydown", code: "NumpadEnter"});
+
+  // Fullscreen button toggles fullscreenElement.
+  element("fullscreen").onclick();
+  assert.equal(document.fullscreenElement, element("session"));
+  element("fullscreen").onclick();
+  assert.equal(document.fullscreenElement, null);
+
+  // Suppressed window.confirm() returning false arms inline second-click disconnect instead of trapping user.
+  element("disconnect").onclick();
+  assert.equal(element("session").hidden, false);
+  assert.equal(element("disconnect").textContent, "再次点击断开");
+  element("disconnect").onclick();
+  assert.equal(element("session").hidden, true);
+  assert.equal(element("disconnect").textContent, "断开");
 });

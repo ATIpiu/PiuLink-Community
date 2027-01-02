@@ -164,6 +164,9 @@ public final class DirectInviteTunnel {
                 failedProbes = 0;
                 verifiedAt = SystemClock.elapsedRealtime();
             } else if (++failedProbes == 1) {
+                // Keep the transport for a transient miss, but clear its
+                // freshness immediately so foreground polling probes again.
+                verifiedAt = 0;
                 LimeLog.warning("PiuLink background P2P probe missed on the retained tunnel");
             } else {
                 verifiedAt = 0;
@@ -257,6 +260,14 @@ public final class DirectInviteTunnel {
     private static String pathKey(HostInvite invite) {
         return invite.serviceBase + "#" + invite.room + "." + invite.uuid;
     }
+    static boolean isCurrentEndpoint(Context context, AddressTuple address) {
+        if (address == null || !address.address.startsWith("127.")) return false;
+        for (Path path : sessions.values()) {
+            if (address.equals(path.address) && path.current(context)) return true;
+        }
+        return false;
+    }
+
     public static boolean isEndpoint(String address) {
         if (address == null || !address.startsWith("127.")) return false;
         for (Path path : sessions.values()) if (address.equals(path.address.address) && path.session.alive()) return true;
@@ -659,7 +670,6 @@ public final class DirectInviteTunnel {
             String inviteKey = pathKey(invite);
             byte[] tag = MessageDigest.getInstance("SHA-256").digest(inviteKey.getBytes(StandardCharsets.US_ASCII));
             String listener = "127." + (1 + (tag[0] & 0xff) % 254) + "." + (tag[1] & 0xff) + "." + (1 + (tag[2] & 0xff) % 254);
-            AddressTuple address = new AddressTuple(listener, NvHTTP.DEFAULT_HTTP_PORT);
             String normalizedHostId = invite.uuid.toLowerCase(java.util.Locale.ROOT);
             Path existing = sessions.get(inviteKey);
             if (existing != null) {
@@ -762,6 +772,13 @@ public final class DirectInviteTunnel {
                 session = startTransport(ctx, config, invite, cert, publicDirect);
             }
             if (Thread.currentThread().isInterrupted()) { session.stop(); throw new InterruptedException(); }
+            AddressTuple address;
+            try {
+                address = boundEndpoint(new JSONObject(session.statsJSON()), listener);
+            } catch (Exception invalidEndpoint) {
+                session.stop();
+                throw new IOException("Invalid local P2P endpoint", invalidEndpoint);
+            }
             Path path = new Path(session, normalizedHostId, address, defaultNetwork, network, preferPhysical, route,
                     inviteKey, invite, cert);
             sessions.put(inviteKey, path);
@@ -781,6 +798,18 @@ public final class DirectInviteTunnel {
             Arrays.fill(key, (byte) 0);
             lock.unlock();
         }
+    }
+
+    static AddressTuple boundEndpoint(JSONObject stats, String requestedHost) throws IOException {
+        // Older cores did not return the selected listener. Current Android
+        // sessions preserve the standard media ports on an alternate loopback.
+        String host = stats.optString("listenHost", requestedHost);
+        int port = stats.optInt("httpPort", NvHTTP.DEFAULT_HTTP_PORT);
+        if (!host.startsWith("127.") || !android.util.Patterns.IP_ADDRESS.matcher(host).matches()
+                || port < 1 || port > 65535) {
+            throw new IOException("Invalid loopback listener");
+        }
+        return new AddressTuple(host, port);
     }
 
     private static boolean isFatalPunchFailure(Exception failure) {

@@ -9,10 +9,49 @@ void PLCheckUpdate(UIViewController *owner) {
 #else
 
 #import "PLMobileBridge.h"
+#import "PLAndroidTheme.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
 
 static char PLReleaseUpdateAssociationKey;
+
+static BOOL PLViewControllerHierarchyContainsStream(UIViewController *vc, Class streamClass) {
+    if (!vc || !streamClass) return NO;
+    if ([vc isKindOfClass:streamClass]) return YES;
+    if ([vc isKindOfClass:UINavigationController.class]) {
+        for (UIViewController *child in ((UINavigationController *)vc).viewControllers) {
+            if (PLViewControllerHierarchyContainsStream(child, streamClass)) return YES;
+        }
+    }
+    for (UIViewController *child in vc.childViewControllers) {
+        if (PLViewControllerHierarchyContainsStream(child, streamClass)) return YES;
+    }
+    if (vc.presentedViewController && !vc.presentedViewController.isBeingDismissed) {
+        if (PLViewControllerHierarchyContainsStream(vc.presentedViewController, streamClass)) return YES;
+    }
+    return NO;
+}
+
+static BOOL PLIsStreamSessionCurrentlyActive(UIViewController *owner) {
+    Class streamClass = NSClassFromString(@"StreamFrameViewController");
+    if (!streamClass) return NO;
+    UIWindow *win = owner.viewIfLoaded.window;
+    if (win.rootViewController && PLViewControllerHierarchyContainsStream(win.rootViewController, streamClass)) {
+        return YES;
+    }
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:UIWindowScene.class]) continue;
+            for (UIWindow *sceneWin in ((UIWindowScene *)scene).windows) {
+                if (sceneWin.rootViewController &&
+                    PLViewControllerHierarchyContainsStream(sceneWin.rootViewController, streamClass)) {
+                    return YES;
+                }
+            }
+        }
+    }
+    return PLViewControllerHierarchyContainsStream(owner, streamClass);
+}
 
 @interface PLReleaseUpdate : NSObject <UIDocumentPickerDelegate>
 @property(nonatomic, weak) UIViewController *owner;
@@ -39,14 +78,19 @@ static char PLReleaseUpdateAssociationKey;
 - (UIViewController *)topPresenter {
     UIViewController *presenter = self.owner;
     if (!presenter.viewIfLoaded.window) return nil;
+    if (PLIsStreamSessionCurrentlyActive(presenter)) return nil;
     while (presenter.presentedViewController && !presenter.presentedViewController.isBeingDismissed) {
         presenter = presenter.presentedViewController;
     }
+    if (PLIsStreamSessionCurrentlyActive(presenter)) return nil;
     return presenter;
 }
 - (void)presentControllerWhenReady:(UIViewController *)vc configurePopover:(BOOL)configurePopover {
+    [self presentControllerWhenReady:vc configurePopover:configurePopover keepBinding:NO];
+}
+- (void)presentControllerWhenReady:(UIViewController *)vc configurePopover:(BOOL)configurePopover keepBinding:(BOOL)keepBinding {
     UIViewController *owner = self.owner;
-    if (!owner.viewIfLoaded.window) {
+    if (!owner.viewIfLoaded.window || PLIsStreamSessionCurrentlyActive(owner)) {
         [self releaseOwnerBinding];
         return;
     }
@@ -62,13 +106,7 @@ static char PLReleaseUpdateAssociationKey;
             dispatch_async(dispatch_get_main_queue(), ^{
                 __strong typeof(weakSelf) strongSelf = weakSelf;
                 if (!strongSelf) return;
-                if (strongSelf.pendingShareURL) {
-                    NSURL *url = strongSelf.pendingShareURL;
-                    [strongSelf presentShareURL:url];
-                } else if (strongSelf.pendingMessage.length) {
-                    NSString *msg = strongSelf.pendingMessage;
-                    [strongSelf message:msg];
-                }
+                [strongSelf presentControllerWhenReady:vc configurePopover:configurePopover keepBinding:keepBinding];
             });
         };
         id<UIViewControllerTransitionCoordinator> coordinator = transitioning.transitionCoordinator;
@@ -86,8 +124,10 @@ static char PLReleaseUpdateAssociationKey;
         vc.popoverPresentationController.sourceView = presenter.view;
         vc.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(presenter.view.bounds), CGRectGetMidY(presenter.view.bounds), 1, 1);
     }
-    [self releaseOwnerBinding];
+    self.presentRetryCount = 0;
+    if (!keepBinding) [self releaseOwnerBinding];
     [presenter presentViewController:vc animated:YES completion:nil];
+    if (keepBinding && !vc.presentingViewController) [self releaseOwnerBinding];
 }
 - (void)presentShareURL:(NSURL *)file {
     self.pendingShareURL = file;
@@ -98,8 +138,10 @@ static char PLReleaseUpdateAssociationKey;
 - (void)message:(NSString *)text {
     self.pendingMessage = text;
     self.pendingShareURL = nil;
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"软件更新" message:text preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:PLClientText(@"Software Update", @"软件更新")
+                                                               message:text
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:PLClientText(@"OK", @"好") style:UIAlertActionStyleDefault handler:nil]];
     [self presentControllerWhenReady:a configurePopover:NO];
 }
 - (void)prepare:(NSURL *)seed {
@@ -201,11 +243,11 @@ static char PLReleaseUpdateAssociationKey;
                 }
                 UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData] asCopy:NO];
                 picker.delegate = strongSelf;
-                [pickerPresenter presentViewController:picker animated:YES completion:nil];
+                [strongSelf presentControllerWhenReady:picker configurePopover:NO keepBinding:YES];
             }]];
             [a addAction:[UIAlertAction actionWithTitle:@"使用本机缓存下载" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { [self prepare:nil]; }]];
             [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) { [self releaseOwnerBinding]; }]];
-            [presenter presentViewController:a animated:YES completion:nil];
+            [self presentControllerWhenReady:a configurePopover:NO keepBinding:YES];
         });
     });
 }

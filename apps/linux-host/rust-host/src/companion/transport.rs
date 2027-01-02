@@ -129,6 +129,10 @@ impl<S> PrefixedStream<S> {
     pub(super) fn set_deadline(&self, deadline: Instant) {
         self.deadline.set(Some(deadline));
     }
+
+    pub(super) fn clear_deadline(&self) {
+        self.deadline.set(None);
+    }
 }
 
 impl<S: Read + CompanionIo> Read for PrefixedStream<S> {
@@ -167,6 +171,10 @@ impl<S: Write> Write for PrefixedStream<S> {
 pub(super) trait CompanionIo: Read + Write {
     fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()>;
 
+    fn clear_read_deadline(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
     fn set_read_deadline(&self, deadline: Instant) -> std::io::Result<()> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -188,6 +196,11 @@ impl CompanionIo for TcpStream {
 impl CompanionIo for rustls::Stream<'_, ServerConnection, PrefixedStream<TcpStream>> {
     fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
         self.sock.inner.set_read_timeout(dur)
+    }
+
+    fn clear_read_deadline(&self) -> std::io::Result<()> {
+        self.sock.clear_deadline();
+        Ok(())
     }
 
     fn set_read_deadline(&self, deadline: Instant) -> std::io::Result<()> {

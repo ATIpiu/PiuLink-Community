@@ -1181,12 +1181,22 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         }
     }
 
+    public void neutralizeAllDevices() {
+        for (int i = 0; i < inputDeviceContexts.size(); i++) {
+            neutralizeDevice(inputDeviceContexts.keyAt(i));
+        }
+        neutralizeContext(defaultContext);
+    }
+
     /**
      * Neutralizes all sticks, triggers, and digital buttons for a physical input device
      * using its real mapped controller context instead of synthesizing raw MotionEvents (B469-01/02).
      */
     public void neutralizeDevice(int deviceId) {
-        InputDeviceContext context = inputDeviceContexts.get(deviceId);
+        neutralizeContext(inputDeviceContexts.get(deviceId));
+    }
+
+    private void neutralizeContext(InputDeviceContext context) {
         if (context == null) {
             return;
         }
@@ -1321,6 +1331,12 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         }
     }
 
+    static boolean isVirtualPadBack(int sdk, KeyEvent event, boolean defaultDevice) {
+        return sdk == Build.VERSION_CODES.R && defaultDevice && event.getDeviceId() == -1
+                && event.getKeyCode() == KeyEvent.KEYCODE_BACK
+                && (event.isFromSource(InputDevice.SOURCE_GAMEPAD) || event.isFromSource(InputDevice.SOURCE_JOYSTICK));
+    }
+
     private final int REMAP_IGNORE = -1;
     private final int REMAP_CONSUME = -2;
 
@@ -1328,10 +1344,10 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     // Device MAY BE NULL
     private int handleRemapping(InputDeviceContext context, KeyEvent event) {
         // Don't capture the back button if configured
-        if (context.ignoreBack) {
-            if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
-                return REMAP_IGNORE;
-            }
+        if (context.ignoreBack && event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+            // Android 11 may deliver a real pad's Select through virtual device -1.
+            // Preserve ordinary navigation Back unless the source is explicitly a pad.
+            if (!isVirtualPadBack(Build.VERSION.SDK_INT, event, context == defaultContext)) return REMAP_IGNORE;
         }
 
         // If we know this gamepad has a share button and receive an unmapped

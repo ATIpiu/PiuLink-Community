@@ -151,7 +151,8 @@ Texture2D<float4> pointer_image : register(t1);
 cbuffer Pointer : register(b1) {
     uint pointer_rotation;
     float pointer_white;
-    float2 pointer_padding;
+    uint pointer_linear;
+    uint pointer_padding;
 };
 struct PointerVertex {
     float4 xy : SV_Position;
@@ -169,5 +170,11 @@ PointerVertex pointer_vs(uint id : SV_VertexID) {
 }
 float4 pointer_ps(PointerVertex v) : SV_Target {
     float4 color = pointer_image.Sample(bilinear, v.uv);
-    return float4(color.rgb * pointer_white, color.a);
+    // DXGI color pointers carry premultiplied sRGB. Decode straight RGB,
+    // then premultiply in the same light space as the scRGB render target.
+    if (color.a == 0.0) return 0.0;
+    if (!pointer_linear) return color;
+    float3 x = saturate(color.rgb / color.a);
+    float3 linear_rgb = x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4);
+    return float4(linear_rgb * (pointer_white * color.a), color.a);
 }

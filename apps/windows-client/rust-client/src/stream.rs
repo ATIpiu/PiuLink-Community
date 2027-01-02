@@ -39,6 +39,7 @@ pub(crate) struct InviteAccess<'a> {
     pub host_key: Option<&'a str>,
     pub secret: Option<&'a str>,
     pub companion_port: Option<u16>,
+    pub file_route: Option<crate::native_files::FileRoute>,
 }
 
 impl<'a> InviteAccess<'a> {
@@ -48,6 +49,7 @@ impl<'a> InviteAccess<'a> {
             host_key: route.host_key(),
             secret: route.access_secret(),
             companion_port: route.forwarded_companion_port(),
+            file_route: route.file_route(),
         }
     }
 }
@@ -196,6 +198,7 @@ impl PromptBridge<'_> {
         let (response, _inbox) = mpsc::channel();
         (self.send)(
             Prompt {
+                clipboard_privacy_filter: None,
                 id,
                 kind: kind.into(),
                 host: host.into(),
@@ -213,6 +216,7 @@ impl PromptBridge<'_> {
         let (response, _inbox) = mpsc::channel();
         (self.send)(
             Prompt {
+                clipboard_privacy_filter: None,
                 id,
                 kind: "toast_notice".into(),
                 host: String::new(),
@@ -230,6 +234,7 @@ impl PromptBridge<'_> {
         let (response, _inbox) = mpsc::channel();
         (self.send)(
             Prompt {
+                clipboard_privacy_filter: None,
                 id,
                 kind: "switch_video_codec".into(),
                 host: host.into(),
@@ -259,6 +264,7 @@ impl PromptBridge<'_> {
         let (response, inbox) = mpsc::channel();
         (self.send)(
             Prompt {
+                clipboard_privacy_filter: None,
                 id,
                 kind: kind.into(),
                 host: host.into(),
@@ -291,8 +297,15 @@ pub(crate) fn run(
     cancel: &AtomicBool,
     prompt: impl Fn(Prompt, mpsc::Sender<Answer>) + Send + Sync,
 ) -> Result<Reply, String> {
+    let privacy = request.settings.extras.clipboard_privacy_filter;
+    let forward = |mut msg: Prompt, tx| {
+        if msg.kind == "clipboard" {
+            msg.clipboard_privacy_filter = Some(privacy);
+        }
+        prompt(msg, tx)
+    };
     let prompts = PromptBridge {
-        send: &prompt,
+        send: &forward,
         sequence: AtomicU64::new(1),
     };
     let result = run_stream(request, cancel, &prompts);
@@ -440,6 +453,16 @@ fn run_stream(
             }
             let lease = Lease::foundation(host, port, request.privacy);
             return playback(&player, &lease, &address, app, &request, mode, label, false, None, prompts, cancel, &session_id, started);
+        }
+    }
+    if request.invite.is_none() && request.reconnect_to.is_none() {
+        if let Some(profile) = request.unlock_profile {
+            let target = profile.to_string();
+            if !crate::devices::has_mac(&target) {
+                if let Some(mac) = host.read_wake_mac(Some(cancel)) {
+                    crate::devices::remember_mac(&target, &mac, cancel);
+                }
+            }
         }
     }
     // Only a route already authenticated with the profile's original certificate
@@ -762,6 +785,7 @@ fn playback(
     let stopped = AtomicBool::new(false);
     thread::scope(|scope| {
         let stop = &stopped;
+        let file_route = request.invite.and_then(|invite| invite.file_route);
         let clipboard_privacy_filter = settings.extras.clipboard_privacy_filter;
         let virtual_file_drag = settings.extras.virtual_file_drag;
         let clipboard_thread = (settings.share_clipboard && !lease.id.is_empty()).then(|| {
@@ -771,6 +795,7 @@ fn playback(
                     prompts,
                     stop,
                     clipboard_privacy_filter,
+                    file_route,
                     virtual_file_drag,
                 )
             })
@@ -783,6 +808,7 @@ fn playback(
                 live,
                 settings,
                 profile_id,
+                file_route,
                 foundation.as_ref(),
                 prompts,
                 stop,
@@ -861,6 +887,7 @@ fn control(
     live: bool,
     settings: &StreamSettings,
     profile_id: Option<Uuid>,
+    file_route: Option<crate::native_files::FileRoute>,
     foundation: Option<&microphone::foundation::Session>,
     prompts: &PromptBridge<'_>,
     cancel: &AtomicBool,
@@ -1041,6 +1068,7 @@ fn control(
                                 let send_result = crate::native_files::send_dropped_files_on(
                                     lease.host,
                                     lease.port,
+                                    file_route,
                                     &paths,
                                     drop_nx,
                                     drop_ny,

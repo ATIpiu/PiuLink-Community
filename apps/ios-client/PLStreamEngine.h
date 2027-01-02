@@ -33,7 +33,8 @@ static inline BOOL PLSharedRustHostSupportsSelectedVideo(unsigned int formats, u
 bool PLRustSessionActive(void);
 int PLStartRustSession(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION config,
     PCONNECTION_LISTENER_CALLBACKS listener, PDECODER_RENDERER_CALLBACKS video,
-    int (*initPcm)(int, int), void (*playPcm)(const int16_t *, size_t), void (*cleanupPcm)(void));
+    int (*initPcm)(int, int), void (*playPcm)(const int16_t *, size_t), void (*cleanupPcm)(void),
+    NSDictionary *hostPrefs, BOOL *notifyFailure);
 void PLStopRustSession(void);
 void PLUpdateRustFrameRate(int fps);
 void PLSendPiuLinkControl(int op, int value);

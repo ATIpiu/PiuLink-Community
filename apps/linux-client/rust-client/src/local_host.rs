@@ -527,12 +527,47 @@ pub fn local_host_virtual_display(
     }
 }
 
-/// Returns `true` if `raw_target` points to this Linux machine itself (localhost,
-/// loopback, unspecified, or any local interface IPv4/IPv6).
-pub fn is_self_host_address(raw_target: &str) -> bool {
-    if cfg!(test) || std::env::var("PIULINK_ALLOW_SELF_CONNECT").as_deref() == Ok("1") {
-        return false;
+/// Reads the local Linux Host's `uniqueid` / `hostId` from its state file if present,
+/// allowing LAN discovery and invite flows to identify self-host records without subprocess calls.
+pub fn local_host_unique_id() -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Some(state_home) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(state_home).join("piulink-host/state.json"));
     }
+    if let Some(cfg_home) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(cfg_home).join("piulink-host/state.json"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let h = PathBuf::from(home);
+        candidates.push(h.join(".local/state/piulink-host/state.json"));
+        candidates.push(h.join(".config/piulink-host/state.json"));
+    }
+    for path in candidates {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if let Some(uid) = val
+            .get("uniqueid")
+            .or_else(|| val.get("uniqueId"))
+            .or_else(|| val.get("hostId"))
+            .or_else(|| val.get("root").and_then(|r| r.get("uniqueid")))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(uid.to_string());
+        }
+    }
+    None
+}
+
+pub(crate) fn is_self_host_address_with_local_ips(
+    raw_target: &str,
+    local_ips: &[std::net::IpAddr],
+) -> bool {
     let trimmed = raw_target.trim();
     if trimmed.is_empty()
         || trimmed.starts_with("http://")
@@ -558,9 +593,25 @@ pub fn is_self_host_address(raw_target: &str) -> bool {
     let Ok(ip) = host_no_zone.parse::<std::net::IpAddr>() else {
         return false;
     };
-    if ip.is_loopback() || ip.is_unspecified() {
+    if ip.is_unspecified()
+        || ip == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        || ip == std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+    {
         return true;
     }
+    // Note: synthetic per-host P2P tunnel addresses in 127.x.y.z (where x != 0 || y != 0 || z != 1)
+    // are local forwarders to a REMOTE host and must NOT be rejected as self-connect.
+    local_ips.contains(&ip)
+}
+
+/// Returns `true` if `raw_target` points to this Linux machine itself (`localhost`,
+/// `127.0.0.1`, `::1`, unspecified, or any local interface IPv4/IPv6), while allowing
+/// synthetic P2P tunnel forwarder addresses (`127.x.y.z` != `127.0.0.1`).
+pub fn is_self_host_address(raw_target: &str) -> bool {
+    if cfg!(test) || std::env::var("PIULINK_ALLOW_SELF_CONNECT").as_deref() == Ok("1") {
+        return false;
+    }
+    let mut local_ips = Vec::new();
     if let Ok(out) = Command::new("ip").args(["-o", "addr", "show"]).output() {
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
@@ -569,20 +620,21 @@ pub fn is_self_host_address(raw_target: &str) -> bool {
                 if tok == "inet" || tok == "inet6" {
                     if let Some(cidr) = it.next() {
                         let bare = cidr.split('/').next().unwrap_or(cidr);
-                        if bare.parse::<std::net::IpAddr>().ok() == Some(ip) {
-                            return true;
+                        if let Ok(addr) = bare.parse::<std::net::IpAddr>() {
+                            local_ips.push(addr);
                         }
                     }
                 }
             }
         }
     }
-    false
+    is_self_host_address_with_local_ips(raw_target, &local_ips)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::format_host_cli_args_redacted;
+    use super::{format_host_cli_args_redacted, is_self_host_address_with_local_ips};
+    use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
     fn format_host_cli_args_redacts_password_arguments() {
@@ -602,5 +654,22 @@ mod tests {
             format_host_cli_args_redacted(&["password", "set-temp", "--stdin"]),
             "[\"password\", \"set-temp\", \"--stdin\"]"
         );
+    }
+
+    #[test]
+    fn self_host_check_blocks_real_self_ips_but_allows_p2p_tunnel_loopback() {
+        let local_ips = vec![
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 30)),
+        ];
+        assert!(is_self_host_address_with_local_ips("127.0.0.1", &local_ips));
+        assert!(is_self_host_address_with_local_ips("127.0.0.1:48989", &local_ips));
+        assert!(is_self_host_address_with_local_ips("localhost", &local_ips));
+        assert!(is_self_host_address_with_local_ips("[::1]:48011", &local_ips));
+        assert!(is_self_host_address_with_local_ips("192.168.1.30", &local_ips));
+        // Synthetic P2P tunnel forwarder IP (loopback_for_host) must NOT be blocked
+        assert!(!is_self_host_address_with_local_ips("127.42.18.99", &local_ips));
+        assert!(!is_self_host_address_with_local_ips("127.42.18.99:48989", &local_ips));
+        assert!(!is_self_host_address_with_local_ips("192.168.1.46", &local_ips));
     }
 }

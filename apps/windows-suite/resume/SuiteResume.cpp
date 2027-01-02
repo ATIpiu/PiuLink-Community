@@ -24,6 +24,7 @@ struct Role {
     const wchar_t* arguments;
     std::wstring path;
     bool resume = false;
+    std::wstring registeredRoot;
 };
 
 Role roles[] = {{L"Host", L"PiuLink.Host.exe", L"--silent"}, {L"Client", L"PiuLink.Client.Rust.exe", L""}};
@@ -109,7 +110,7 @@ void PlanInstallFolder(const Role& role, BOOL& cancel) {
         CancelInvalidLocation(cancel);
         return;
     }
-    std::wstring root = keepInstallFolder ? savedInstallFolder : chosen;
+    std::wstring root = RoleInstallRoot(role.registeredRoot, keepInstallFolder ? savedInstallFolder : std::wstring(chosen));
     if (!ValidateInstallRoot(root, role)) {
         auto fallback = defaultInstallFolder;
         if (!interactive || keepInstallFolder || !ValidateInstallRoot(fallback, role)) {
@@ -123,7 +124,11 @@ void PlanInstallFolder(const Role& role, BOOL& cancel) {
         root = std::move(fallback);
         engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD, L"User selected the default installation folder.");
     }
-    if (FAILED(engine->SetVariableString(L"InstallFolder", root.c_str(), FALSE))) CancelInvalidLocation(cancel);
+    const auto variable = &role == &roles[0] ? L"HostInstallRoot" : L"ClientInstallRoot";
+    if (FAILED(engine->SetVariableString(variable, root.c_str(), FALSE)) ||
+        (!keepInstallFolder && FAILED(engine->SetVariableString(L"InstallFolder", root.c_str(), FALSE)))) {
+        CancelInvalidLocation(cancel);
+    }
 }
 UpgradePlan upgradePlan;
 std::map<std::wstring, int> cacheAcquireRetries;
@@ -323,6 +328,30 @@ std::vector<DWORD> CollectRoleCompanionPids(const Role& role) {
     return pids;
 }
 
+// The BA can run unelevated. Never race a live service by killing its workers.
+// The deferred MSI stop action remains responsible when the SCM denies access.
+bool StopHostWatchdog() {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    SC_HANDLE service = OpenServiceW(scm, L"PiuLinkRustStream", SERVICE_QUERY_STATUS | SERVICE_STOP);
+    const DWORD openError = GetLastError();
+    CloseServiceHandle(scm);
+    if (!service) return openError == ERROR_SERVICE_DOES_NOT_EXIST;
+    SERVICE_STATUS status{};
+    bool stopped = false;
+    if (QueryServiceStatus(service, &status) &&
+        (status.dwCurrentState == SERVICE_STOPPED || status.dwCurrentState == SERVICE_STOP_PENDING ||
+         ControlService(service, SERVICE_CONTROL_STOP, &status))) {
+        for (unsigned attempt = 0; attempt < 100; ++attempt) {
+            if (!QueryServiceStatus(service, &status)) break;
+            if (status.dwCurrentState == SERVICE_STOPPED) { stopped = true; break; }
+            Sleep(100);
+        }
+    }
+    CloseServiceHandle(service);
+    return stopped;
+}
+
 void CloseRunningRole(const Role& role) {
     auto pids = CollectRoleCompanionPids(role);
     if (pids.empty()) return;
@@ -498,6 +527,11 @@ HRESULT WINAPI OnMessage(BA_FUNCTIONS_MESSAGE message, const LPVOID args, LPVOID
             const auto allPids = CollectRoleCompanionPids(role);
             if (pid || !allPids.empty()) {
                 Log(role, L"was running", pid ? pid : allPids.front());
+                if (&role == &roles[0] && !StopHostWatchdog()) {
+                    engine->Log(BOOTSTRAPPER_LOG_LEVEL_STANDARD,
+                        L"PiuLink service still active. Deferring worker shutdown to elevated MSI.");
+                    continue;
+                }
                 CloseRunningRole(role);
                 Log(role, L"closed before upgrade", RunningInThisSession(role));
             }
@@ -513,6 +547,7 @@ HRESULT WINAPI OnMessage(BA_FUNCTIONS_MESSAGE message, const LPVOID args, LPVOID
         for (auto& role : roles) {
             if (!role.resume) continue;
             role.resume = false;
+            role.path = InstalledRoleFolder(role) + L"\\" + role.executable;
             if (apply.restart != BOOTSTRAPPER_APPLY_RESTART_NONE || RunningInThisSession(role) ||
                 GetFileAttributesW(role.path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
             HRESULT hr = E_FAIL;
@@ -542,7 +577,8 @@ extern "C" __declspec(dllexport) HRESULT WINAPI BAFunctionsCreate(const BA_FUNCT
             role.path = installed + L"\\" + role.executable;
             if (GetFileAttributesW(role.path.c_str()) == INVALID_FILE_ATTRIBUTES &&
                 installed == RoleFolder(defaultInstallFolder, role)) continue;
-            savedInstallFolder = installed.substr(0, installed.find_last_of(L'\\'));
+            role.registeredRoot = installed.substr(0, installed.find_last_of(L'\\'));
+            if (!keepInstallFolder) savedInstallFolder = role.registeredRoot;
             keepInstallFolder = true;
         }
         hr = DetectLocalHost();

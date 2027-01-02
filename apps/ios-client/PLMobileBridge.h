@@ -9,8 +9,13 @@
 @interface MobileSession : NSObject
 - (BOOL)alive;
 - (uint16_t)fileTransferPort;
+- (NSString *)localAddressForTCPPort:(uint16_t)port;
 - (void)stop;
 @end
+
+BOOL PLTunnelLoopback(NSString *host);
+uint16_t PLTunnelHTTPSPort(NSString *host, uint16_t httpPort, uint16_t fallback);
+int PLTunnelMediaPorts(const char *address, uint16_t *rtsp, uint16_t *audio, uint16_t *video, uint16_t *control);
 
 @interface MobileAccessInvite : NSObject
 @property (nonatomic, copy) NSString *hostID;

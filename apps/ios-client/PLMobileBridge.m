@@ -1,6 +1,7 @@
 #import "PLMobileBridge.h"
 
 #include <stdint.h>
+#include <arpa/inet.h>
 #include <string.h>
 #include <libxml/parser.h>
 
@@ -14,6 +15,7 @@ extern PLMobileSession *pl_tunnel_start_invite(const char *, const uint8_t *, si
     const uint8_t *, size_t, const uint8_t *, size_t, char **);
 extern int pl_tunnel_alive(const PLMobileSession *);
 extern int pl_tunnel_file_transfer_port(const PLMobileSession *);
+extern char *pl_tunnel_stats_json(const PLMobileSession *);
 extern void pl_tunnel_stop(PLMobileSession *);
 extern void pl_tunnel_free_string(char *);
 extern char *pl_mobile_mac_session_displays(const char *, uint16_t, const char *,
@@ -92,7 +94,34 @@ static NSDictionary *PLReplyObject(char *raw, char *rawError, NSError **error) {
     return nil;
 }
 
+// DiscoveryManager permits one committed direct relay. Never persist its local ports.
+static __weak MobileSession *PLCurrentRelay;
+static MobileSession *PLRelay(void) {
+    @synchronized (MobileSession.class) { return PLCurrentRelay; }
+}
+
+BOOL PLTunnelLoopback(NSString *host) {
+    if (!host.length) return NO;
+    NSString *address = [host stringByTrimmingCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"[]"]];
+    struct in_addr v4;
+    struct in6_addr v6;
+    return (inet_pton(AF_INET, address.UTF8String, &v4) == 1 && (ntohl(v4.s_addr) >> 24) == 127) ||
+        (inet_pton(AF_INET6, address.UTF8String, &v6) == 1 && IN6_IS_ADDR_LOOPBACK(&v6)) ||
+        [address caseInsensitiveCompare:@"localhost"] == NSOrderedSame;
+}
+
+static uint16_t PLBindingPort(NSDictionary *bindings, NSString *map, uint16_t port) {
+    NSDictionary *ports = bindings[map];
+    if (![ports isKindOfClass:NSDictionary.class]) return 0;
+    NSNumber *local = ports[@(port).stringValue];
+    if (![local isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)local) == CFBooleanGetTypeID() ||
+        local.integerValue < 1 || local.integerValue > UINT16_MAX || local.doubleValue != local.integerValue) return 0;
+    return local.unsignedShortValue;
+}
+
 @interface MobileSession ()
+- (NSDictionary *)relayBindingsForHost:(NSString *)expectedHost;
 - (instancetype)initWithSession:(PLMobileSession *)session;
 @end
 
@@ -101,7 +130,10 @@ static NSDictionary *PLReplyObject(char *raw, char *rawError, NSError **error) {
 }
 - (instancetype)initWithSession:(PLMobileSession *)session {
     self = [super init];
-    if (self) _session = session;
+    if (self) {
+        _session = session;
+        if (session) @synchronized (MobileSession.class) { PLCurrentRelay = self; }
+    }
     return self;
 }
 - (BOOL)alive {
@@ -110,7 +142,29 @@ static NSDictionary *PLReplyObject(char *raw, char *rawError, NSError **error) {
 - (uint16_t)fileTransferPort {
     @synchronized (self) { return (uint16_t)pl_tunnel_file_transfer_port(_session); }
 }
+- (NSDictionary *)relayBindingsForHost:(NSString *)expectedHost {
+    @synchronized (self) {
+        if (!_session) return nil;
+        NSDictionary *bindings = PLReplyObject(pl_tunnel_stats_json(_session), NULL, NULL);
+        NSString *host = bindings[@"listenHost"];
+        if (![host isKindOfClass:NSString.class] || !PLTunnelLoopback(host) ||
+            [host caseInsensitiveCompare:@"localhost"] == NSOrderedSame ||
+            [host containsString:@"["] || [host containsString:@"]"]) return nil;
+        if (expectedHost && ![host isEqualToString:expectedHost]) return nil;
+        return bindings;
+    }
+}
+- (NSString *)localAddressForTCPPort:(uint16_t)port {
+    NSDictionary *bindings = [self relayBindingsForHost:nil];
+    NSString *host = bindings[@"listenHost"];
+    uint16_t local = PLBindingPort(bindings, @"tcpPortMap", port);
+    if (!local || !port) return nil;
+    return [NSString stringWithFormat:[host containsString:@":"] ? @"[%@]:%u" : @"%@:%u", host, local];
+}
 - (void)stop {
+    @synchronized (MobileSession.class) {
+        if (PLCurrentRelay == self) PLCurrentRelay = nil;
+    }
     @synchronized (self) {
         PLMobileSession *session = _session;
         _session = NULL;
@@ -121,6 +175,33 @@ static NSDictionary *PLReplyObject(char *raw, char *rawError, NSError **error) {
     if (_session) pl_tunnel_stop(_session);
 }
 @end
+
+uint16_t PLTunnelHTTPSPort(NSString *host, uint16_t httpPort, uint16_t fallback) {
+    if (!PLTunnelLoopback(host)) return fallback;
+    MobileSession *session = PLRelay();
+    if (!session) return fallback;
+    NSDictionary *bindings = [session relayBindingsForHost:host];
+    if (!httpPort || PLBindingPort(bindings, @"tcpPortMap", 48989) != httpPort) return 0;
+    return PLBindingPort(bindings, @"tcpPortMap", 48984);
+}
+
+// Snapshot all ports from one active binding. A missing port must not reach another listener.
+int PLTunnelMediaPorts(const char *address, uint16_t *rtsp, uint16_t *audio, uint16_t *video, uint16_t *control) {
+    if (!address || !rtsp || !audio || !video || !control) return -1;
+    NSString *host = [NSString stringWithUTF8String:address];
+    if (!PLTunnelLoopback(host)) return 0;
+    NSDictionary *bindings = [PLRelay() relayBindingsForHost:host];
+    uint16_t r = PLBindingPort(bindings, @"tcpPortMap", 49010);
+    uint16_t a = PLBindingPort(bindings, @"udpPortMap", 49000);
+    uint16_t v = PLBindingPort(bindings, @"udpPortMap", 48998);
+    uint16_t c = PLBindingPort(bindings, @"udpPortMap", 48999);
+    if (!r || !a || !v || !c) return -1;
+    *rtsp = r;
+    *audio = a;
+    *video = v;
+    *control = c;
+    return 1;
+}
 
 @interface PLLiveMacOutput ()
 @property (nonatomic, copy, readwrite) NSString *key;
@@ -526,10 +607,18 @@ uint16_t PLResolveEnrollmentCompanionPort(NSString *host, uint16_t httpsPort, NS
         return 0;
     }
 
-    // Invitation tunnels bind their companion relay to the fixed local port.
+    // An ephemeral tunnel can have unrelated local HTTP, HTTPS and Companion ports.
     NSString *route = [host.lowercaseString stringByTrimmingCharactersInSet:
         [NSCharacterSet characterSetWithCharactersInString:@"[]"]];
     uint16_t servicePort = httpsPort ?: PLDefaultGameStreamHTTPSPort;
+    MobileSession *relay = PLRelay();
+    if (relay && PLTunnelLoopback(route)) {
+        NSDictionary *bindings = [relay relayBindingsForHost:route];
+        uint16_t port = PLBindingPort(bindings, @"tcpPortMap", 48011);
+        if (port && PLBindingPort(bindings, @"tcpPortMap", 48984) == servicePort) return port;
+        PLFinishCall(NULL, NO, error);
+        return 0;
+    }
     if (PLIsStandardGameStreamHTTPSPort(servicePort) && ([route isEqualToString:@"127.0.0.1"] ||
         [route isEqualToString:@"::1"] || [route isEqualToString:@"localhost"])) return PLDefaultCompanionPort;
     char *rawError = NULL;

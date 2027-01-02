@@ -337,6 +337,7 @@ pub(super) fn sync(
     prompts: &PromptBridge<'_>,
     cancel: &AtomicBool,
     privacy_filter: bool,
+    file_route: Option<crate::native_files::FileRoute>,
     virtual_file_drag: bool,
 ) {
     let mut cursor = Cursor::default();
@@ -351,6 +352,7 @@ pub(super) fn sync(
                 if let Err(err) = crate::native_files::send_dropped_files_on(
                     lease.host,
                     lease.port,
+                    file_route,
                     &paths,
                     -1.0,
                     -1.0,

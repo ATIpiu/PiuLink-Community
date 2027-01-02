@@ -648,6 +648,11 @@ function runDaemon(nodeId, shellType) {
         res.end(JSON.stringify({ ok: true, output: out, transport: 'relay' }));
         return;
       }
+      if ((req.url === '/push' || req.url === '/pull') && shellType !== 'ps') {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: 'File transfer requires a PowerShell session.' }));
+        return;
+      }
       if (req.url === '/exec') {
         let parsed;
         try {
@@ -669,9 +674,16 @@ function runDaemon(nodeId, shellType) {
               res.end(JSON.stringify(j));
               return;
             }
+            // A failed response does not prove the remote command never ran.
+            res.statusCode = 502;
+            res.end(JSON.stringify({ error: 'P2P command failed. Check the remote result before retrying.', status: p2pRes.status }));
+            return;
           } catch {
             p2pReady = false;
             p2pState = 'fallback-relay';
+            res.statusCode = 502;
+            res.end(JSON.stringify({ error: 'P2P command result unknown. No automatic retry.' }));
+            return;
           }
         }
         try {

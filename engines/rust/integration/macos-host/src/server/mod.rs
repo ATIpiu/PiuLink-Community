@@ -85,7 +85,7 @@ use pairing::*;
 use types::*;
 
 pub(super) const HELP: &str =
-    "Usage: PiuLinkHost --profile DIR --capture HELPER [--bind IP] [--port PORT] [--managed-ports] [--name NAME] [--display-id ID] [--clipboard true|false] [--session-guardian-default true|false] [--file-inbox DIR] [--microphone-device UID] [--microphone-default-input true|false] [--virtual-displays true|false] [--super-screen-isolate true|false] [--headless-capture]";
+    "Usage: PiuLinkHost --profile DIR --capture HELPER [--bind IP] [--port PORT] [--managed-ports] [--name NAME] [--display-id ID] [--clipboard true|false] [--session-guardian-default true|false] [--file-inbox DIR] [--microphone-device UID|auto] [--microphone-default-input true|false] [--virtual-displays true|false] [--super-screen-isolate true|false] [--headless-capture]";
 pub(super) const GUARDIAN_POLL: Duration = Duration::from_millis(250);
 pub(super) const DESKTOP_ART: &[u8] = include_bytes!("../../../../host/assets/desktop.png");
 pub(super) const MAX_CLIENTS: usize = 48;
@@ -149,7 +149,7 @@ impl Drop for ShutdownGuard<'_> {
             let mic_busy = self
                 .0
                 .microphone
-                .as_ref()
+                .get()
                 .is_some_and(|mic| mic.claimed.load(Ordering::Acquire));
             let jobs_busy = self
                 .0
@@ -224,9 +224,14 @@ pub(crate) fn run() -> Result<()> {
     {
         eprintln!("Default microphone restoration is pending.");
     }
+    // Only the managed app opts into retrying a missing driver. An explicit UID
+    // must never fall back to another device, nor may a headless host auto-route.
+    let microphone_auto = (!options.headless_capture && options.microphone_device.as_deref() == Some("auto"))
+        .then(|| (microphone_helper.clone(), options.microphone_default_input.then(|| route_journal.clone())));
     let microphone = options
         .microphone_device
         .as_deref()
+        .filter(|uid| *uid != "auto")
         .and_then(|uid| match microphone::device(&microphone_helper, uid) {
             Ok(Some(name)) => Some(RemoteMicrophone {
                 helper: microphone_helper,
@@ -286,7 +291,8 @@ pub(crate) fn run() -> Result<()> {
         guardian_path,
         super_screen_isolate_path,
         clipboard,
-        microphone,
+        microphone: microphone.map(std::sync::OnceLock::from).unwrap_or_default(),
+        microphone_auto,
         virtual_displays,
         files,
         name: options.name,
@@ -411,7 +417,8 @@ pub(super) struct Host {
     pub(super) guardian_path: PathBuf,
     pub(super) super_screen_isolate_path: PathBuf,
     pub(super) clipboard: Option<PathBuf>,
-    pub(super) microphone: Option<RemoteMicrophone>,
+    pub(super) microphone: std::sync::OnceLock<RemoteMicrophone>,
+    pub(super) microphone_auto: Option<(PathBuf, Option<PathBuf>)>,
     pub(super) virtual_displays: Arc<Mutex<VirtualDisplays>>,
     pub(super) files: Option<FileTransfers>,
     pub(super) name: String,
@@ -431,5 +438,26 @@ pub(super) struct Connection(Arc<Host>);
 impl Drop for Connection {
     fn drop(&mut self) {
         self.0.connections.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl Host {
+    // Retry after driver installation. All racing requests share a single device
+    // claim, and an empty helper inventory never poisons future attempts.
+    fn ready_microphone(&self) -> Option<&RemoteMicrophone> {
+        if let Some(device) = self.microphone.get() {
+            return Some(device);
+        }
+        let (helper, route) = self.microphone_auto.as_ref()?;
+        let (uid, name) = microphone::preferred_virtual_device(helper).ok()??;
+        Some(self.microphone.get_or_init(|| RemoteMicrophone {
+            helper: helper.clone(),
+            uid,
+            name,
+            default_input_route: route.clone(),
+            claimed: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            use_probe: Mutex::new(None),
+        }))
     }
 }

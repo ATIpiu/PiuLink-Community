@@ -32,6 +32,19 @@ handle /piulink/v1/diagnostics/* {
     }
 }
 
+handle /piulink/v1/tickets {
+    @unsupported_ticket_method not method GET OPTIONS POST
+    respond @unsupported_ticket_method 405
+    request_body {
+        max_size 32KiB
+    }
+    reverse_proxy unix//run/piulink-diagnostics.sock {
+        header_up X-PiuLink-Peer {http.request.remote.host}
+        header_up -Cookie
+        header_up -Referer
+    }
+}
+
 # Serve the two web client assets independently of the live invitation process.
 handle /piulink/web {
     @wrong_method not method GET HEAD

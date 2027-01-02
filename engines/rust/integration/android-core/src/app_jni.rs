@@ -258,6 +258,22 @@ pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeSaveSt
     return_jstring(&mut env, &json)
 }
 
+/// Android Network.bindSocket selects a per-packet route without changing the process default.
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeBuildWolPacket<'local>(
+    mut env: JNIEnv<'local>,
+    _clazz: JClass<'local>,
+    mac: JString<'local>,
+) -> jni::sys::jbyteArray {
+    let mac = jstr(&mut env, &mac).unwrap_or_default();
+    let Ok(packet) = build_wol_packet(&mac) else {
+        return std::ptr::null_mut();
+    };
+    env.byte_array_from_slice(&packet)
+        .map(|bytes| bytes.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeSendWol<'local>(
     mut env: JNIEnv<'local>,
@@ -523,6 +539,15 @@ pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeRunSel
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeSetAAudioMuted(
+    _env: JNIEnv<'_>,
+    _clazz: JClass<'_>,
+    muted: jboolean,
+) {
+    crate::aaudio::set_output_muted(muted == JNI_TRUE);
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeSetAAudioEnabled(
     _env: JNIEnv<'_>,
     _clazz: JClass<'_>,
@@ -555,9 +580,10 @@ pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeAttach
     mut env: JNIEnv<'local>,
     clazz: JClass<'local>,
     surface: jni::objects::JObject<'local>,
+    initial: jboolean,
 ) -> jboolean {
     bridge::register_rust_bridge_class(&mut env, &clazz);
-    if bridge::attach_stream_surface(&mut env, &surface) {
+    if bridge::attach_stream_surface(&mut env, &surface, initial == JNI_TRUE) {
         JNI_TRUE
     } else {
         JNI_FALSE
@@ -595,6 +621,14 @@ pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeIsNdkV
     } else {
         JNI_FALSE
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeGetNdkFrameAges(
+    _env: JNIEnv<'_>,
+    _clazz: JClass<'_>,
+) -> jni::sys::jlong {
+    bridge::ndk_frame_ages()
 }
 
 #[no_mangle]

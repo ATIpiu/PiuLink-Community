@@ -1,0 +1,45 @@
+--- a/entry/src/main/ets/components/virtual/VirtualController.ets
++++ b/entry/src/main/ets/components/virtual/VirtualController.ets
+@@ -66,4 +66,5 @@
+   /** 按钮缩放比例（由父组件驱动） */
+   @Prop controllerScale: number = 1.0;
++  @Prop mirrorX: boolean = false;
+ 
+   // 计算后的配置值
+@@ -169,4 +170,5 @@
+         }
+         .width('100%')
++        .direction(this.mirrorX ? Direction.Rtl : Direction.Ltr)
+         .padding({ left: 16, right: 16, top: 16 })
+       }
+@@ -201,5 +203,6 @@
+         .alignItems(HorizontalAlign.Center)
+         .justifyContent(FlexAlign.Center)
+-        .padding({ left: 24 })
++        .direction(Direction.Ltr)
++        .padding({ left: this.mirrorX ? 0 : 24, right: this.mirrorX ? 24 : 0 })
+ 
+         Blank()
+@@ -247,7 +250,9 @@
+         .alignItems(HorizontalAlign.Center)
+         .justifyContent(FlexAlign.Center)
+-        .padding({ right: 24 })
++        .direction(Direction.Ltr)
++        .padding({ left: this.mirrorX ? 24 : 0, right: this.mirrorX ? 0 : 24 })
+       }
+       .width('100%')
++      .direction(this.mirrorX ? Direction.Rtl : Direction.Ltr)
+ 
+       // ===== 底部 - Start/Back/Guide =====
+@@ -647,4 +652,5 @@
+   /** 控制器缩放值（双向 — 外部需读取传递给 config） */
+   @Link controllerScale: number;
++  @Prop mirrorX: boolean = false;
+ 
+   /** 控制器整体透明度（双向 — 外部菜单可调节） */
+@@ -687,4 +693,5 @@
+           touchPassthrough: this.touchPassthrough,
+           controllerScale: this.controllerScale,
++          mirrorX: this.mirrorX,
+           config: {
+             opacity: 1.0,

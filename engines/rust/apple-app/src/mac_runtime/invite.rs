@@ -102,7 +102,7 @@ impl MacRuntime {
         };
 
         let same_invite = self.active_invitation_id.as_deref() == Some(inv.id.as_str());
-        self.active_invitation_id = Some(inv.id);
+        self.active_invitation_id = Some(inv.id.clone());
         if let Some(sec) = inv.secret.map(zeroize::Zeroizing::new) {
             self.active_invite_secret = Some(sec);
         }
@@ -173,7 +173,14 @@ impl MacRuntime {
                     old.stop();
                 }
                 self.active_p2p_servers = servers.clone();
-                self.p2p_runner = Some(P2pRendezvousRunner::start(
+                let shared = self.shared.clone();
+                let files = crate::p2p_rendezvous::FileTunnelIpc::new(inv.id.clone(), move |cmd, payload| {
+                    let reply = Self::send_shared_ipc(&shared, "File tunnel reply ", |id| {
+                        format!("{cmd} {id} {payload}")
+                    }).ok()?;
+                    serde_json::from_str(&reply).ok()
+                });
+                self.p2p_runner = Some(P2pRendezvousRunner::start_with_file_tunnels(
                     servers,
                     inv.host_id.clone(),
                     owner,
@@ -181,6 +188,7 @@ impl MacRuntime {
                     self.paths.direct_bin.clone(),
                     inv.host_fingerprint.clone(),
                     local_hints.clone(),
+                    Some(files),
                 ));
             }
         }

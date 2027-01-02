@@ -149,18 +149,18 @@ public class PcGridAdapter extends GenericGridAdapter<PcView.ComputerObject> {
                 break;
             case OFFLINE:
                 statusText = context.getString(R.string.pcview_menu_header_offline);
-                statusColor = R.color.piulink_danger;
+                statusColor = R.color.home_device_danger;
                 break;
             default:
                 statusText = context.getString(R.string.pcview_menu_header_unknown);
-                statusColor = R.color.piulink_warning;
+                statusColor = R.color.home_device_warning;
                 break;
         }
         boolean unpairedOnline = openDesktop != null && obj.details.state == ComputerDetails.State.ONLINE &&
                 obj.details.pairState == PairingManager.PairState.NOT_PAIRED;
         if (unpairedOnline) {
             statusText = context.getString(R.string.home_tap_to_pair, statusText);
-            statusColor = R.color.piulink_warning;
+            statusColor = R.color.home_device_warning;
         }
         statusView.setText(statusText);
         parentView.setContentDescription(obj.details.name + ", " + statusText);

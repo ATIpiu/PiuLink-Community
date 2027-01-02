@@ -393,7 +393,7 @@ public final class VirtualKeyButtonView extends View {
 
     private boolean isInResizeHandle(float x, float y) {
         if (!selected) return false;
-        float hr = dp(17f);
+        float hr = Math.min(dp(17f), Math.min(getWidth(), getHeight()) * .28f);
         float hx = getWidth() - dp(10f);
         float hy = getHeight() - dp(10f);
         return Math.hypot(x - hx, y - hy) <= hr;

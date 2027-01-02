@@ -34,7 +34,7 @@ func TestPublicStatusRoutesExposeTheSameEndpointsAsStandalone(t *testing.T) {
 		return result
 	}
 	standalone, proxy := paths("routes.caddy"), paths("routes-with-public-status.caddy")
-	if !standalone[prefix+"v3/signal"] || !standalone[prefix+"v3/poll"] || !maps.Equal(standalone, proxy) {
+	if !standalone[prefix+"v3/signal"] || !standalone[prefix+"v3/poll"] || !standalone[prefix+"web/v1/ice"] || !maps.Equal(standalone, proxy) {
 		t.Fatalf("standalone and public-status templates must expose all signaling routes")
 	}
 }
@@ -53,6 +53,7 @@ func TestPublicStatusProxyPreservesLegacyRegistration(t *testing.T) {
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
+			now = now.Add(25 * time.Second)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}

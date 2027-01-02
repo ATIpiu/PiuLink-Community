@@ -1,6 +1,6 @@
 [package]
 name = "piulink-windows-host"
-version = "0.8.7"
+version = "0.8.8"
 edition = "2021"
 license = "MIT"
 
@@ -45,6 +45,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_Threading",
+    "Win32_System_JobObjects",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

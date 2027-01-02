@@ -8,7 +8,8 @@ import com.limelight.Game;
 
 public final class BackgroundStreamActionReceiver extends BroadcastReceiver {
     @Override public void onReceive(Context context, Intent intent) {
-        if (BackgroundStreamService.ACTION_STOP.equals(intent.getAction())) {
+        if (BackgroundStreamService.ACTION_STOP.equals(intent.getAction()) ||
+                BackgroundStreamService.ACTION_FOREGROUND_DENIED.equals(intent.getAction())) {
             Game.disconnectBackgroundStream(intent.getStringExtra(BackgroundStreamService.EXTRA_SESSION));
         }
     }

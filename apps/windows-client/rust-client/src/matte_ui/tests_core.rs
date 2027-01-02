@@ -1,6 +1,61 @@
 use super::*;
 use super::tests_helpers::*;
 
+#[test]
+#[ignore = "requires a read-only saved device fixture with local and same-name P2P profiles"]
+fn saved_device_cards_distinguish_local_and_invitation_labels() {
+    let path = std::env::var_os("PIULINK_TEST_HOSTS_JSON").unwrap();
+    let data = std::fs::read(path).unwrap();
+    let profiles: Vec<Device> = serde_json::from_slice(
+        data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&data)
+    ).unwrap();
+    let local = std::env::var("COMPUTERNAME").unwrap();
+    let mut labels = std::collections::HashSet::new();
+    let mut count = 0;
+    for profile in &profiles {
+        let alias = p2p_card_alias(profile, &local);
+        if profile.custom_name || !profile.name.trim().eq_ignore_ascii_case(&local) {
+            assert!(alias.is_none());
+            continue;
+        }
+        if crate::devices::routes::is_p2p_loopback_address(&profile.address) {
+            assert!(labels.insert(alias.unwrap()));
+        } else {
+            assert!(alias.is_none());
+            count += 1;
+        }
+    }
+    assert!(count > 0 && !labels.is_empty());
+    eprintln!("profiles={} local={} unique_p2p_labels={}", profiles.len(), count, labels.len());
+}
+
+#[test]
+fn p2p_card_names_are_stable_and_preserve_explicit_labels() {
+    let mut d = Device {
+        name: "Local-PC".into(), address: "127.22.1.10:48989".into(),
+        id: Some(uuid::Uuid::new_v4().to_string()), ..Default::default()
+    };
+    let alias = p2p_card_alias(&d, "LOCAL-PC").unwrap();
+    d.address = "127.99.4.88".into();
+    assert_eq!(p2p_card_alias(&d, "Local-PC").unwrap(), alias);
+    assert!(p2p_card_alias(&d, "other").is_none());
+    d.custom_name = true;
+    assert!(p2p_card_alias(&d, "Local-PC").is_none());
+    d.custom_name = false;
+    d.address = "192.168.1.10".into();
+    assert!(p2p_card_alias(&d, "Local-PC").is_none());
+}
+
+#[test]
+fn cached_tunnel_addresses_never_probe_the_local_host() {
+    for address in ["127.32.1.99:48989", "[::ffff:127.2.3.4]:48989", "localhost:48989", "[::1]", "0.0.0.0"] {
+        assert!(loopback_probe(address), "{address}");
+    }
+    for address in ["192.168.100.8:48989", "server.local", "[fd00::1]:48989"] {
+        assert!(!loopback_probe(address), "{address}");
+    }
+}
+
     #[test]
     fn every_home_state_modal_tab_and_scope_renders_without_panic() {
         // 1. Empty Home + Footer
@@ -59,6 +114,7 @@ use super::tests_helpers::*;
             s.pending_prompt = Some(PendingPrompt {
                 serial: s.connect_serial,
                 prompt: Prompt {
+                    clipboard_privacy_filter: None,
                     id: 1,
                     kind: kind.to_string(),
                     host: "工作站 A".to_string(),

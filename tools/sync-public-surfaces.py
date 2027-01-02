@@ -172,7 +172,19 @@ def sync_readme(channels: dict) -> None:
     path = ROOT / "README.md"
     text = path.read_text("utf-8")
 
+    def release_link(key: str, label: str) -> str:
+        entry = channels[key]
+        return f'[{label} {entry["version"]}]({REPO_URL}/releases/tag/{entry["tag"]})'
+
     table_rows = [
+        (
+            r"(?m)^\| 远程诊断助手 \| [^\n]+$",
+            "| 远程诊断助手 | [Windows / macOS / Linux（官网各平台页）](https://blog.atipiu.org/piulink/#downloads) | "
+            + " · ".join(release_link(key, name) for key, name in (
+                ("win-assist", "Windows"), ("mac-assist", "macOS"), ("linux-assist", "Linux")
+            )) + " |",
+            "README assist row",
+        ),
         (
             r"\| Windows x64 \| \[[^\]]+\]\([^)]+\) \| \[[^\]]+\]\([^)]+\) \|",
             f'| Windows x64 | [一体化整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [{channels["win-suite"]["version"]}]({REPO_URL}/releases/tag/{channels["win-suite"]["tag"]}) |',
@@ -189,8 +201,9 @@ def sync_readme(channels: dict) -> None:
             "README iOS row",
         ),
         (
-            r"\| macOS \| \[[^\]]+\]\([^)]+\) \| \[[^\]]+\]\([^)]+\) \|",
-            f'| macOS | [Apple Silicon / Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [{channels["mac-arm64"]["version"]}]({REPO_URL}/releases/tag/{channels["mac-arm64"]["tag"]}) |',
+            r"(?m)^\| macOS \| \[Apple Silicon / Intel ZIP\][^\n]+$",
+            "| macOS | [Apple Silicon / Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | "
+            + release_link("mac-arm64", "Apple Silicon") + " · " + release_link("mac-x64", "Intel") + " |",
             "README macOS row",
         ),
         (

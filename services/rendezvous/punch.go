@@ -410,10 +410,10 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 		nowAfter := d.now()
 		s.Lock()
 		flushedAfter := s.pruneLocked(nowAfter)
-		if d.online(room) {
-			if cur, exists := s.hosts[room]; !exists || cur.seq == pollSeq {
-				s.hosts[room] = hostPoll{cert: req.Cert, until: nowAfter.Add(hostPollBaseTTL), publicDirect: status, busy: false, seq: pollSeq}
-			}
+		// Only the current registration may refresh its TTL or consume an offer.
+		if cur, exists := s.hosts[room]; exists && cur.seq == pollSeq && d.online(room) {
+			cur.until = nowAfter.Add(hostPollBaseTTL)
+			s.hosts[room] = cur
 			if next := s.nextOfferLocked(room, nowAfter); next != nil {
 				next.lastOffered = nowAfter
 				next.recordHostOfferDelivered(peerHeader, nowAfter)

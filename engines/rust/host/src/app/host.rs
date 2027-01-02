@@ -153,14 +153,15 @@ impl Host {
         owner: Option<&[u8]>,
     ) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(10);
-        let mut header = Vec::with_capacity(4096);
-        let mut chunk = [0u8; 2048];
+        // A read may already contain part of the POST body, even for rejected requests.
+        let mut header = zeroize::Zeroizing::new(Vec::with_capacity(16384 + 2048));
+        let mut chunk = zeroize::Zeroizing::new([0u8; 2048]);
         while !header.windows(4).any(|s| s == b"\r\n\r\n") {
             ensure!(
                 Instant::now() < deadline && header.len() < 16384,
                 "request header exceeded limit"
             );
-            let n = stream.read(&mut chunk)?;
+            let n = stream.read(&mut chunk[..])?;
             ensure!(n > 0, "connection closed");
             header.extend_from_slice(&chunk[..n]);
         }
@@ -243,10 +244,14 @@ impl Host {
                             credential: String,
                         }
                         match serde_json::from_slice::<AutoUnlockBody>(&raw_body) {
-                            Ok(payload) if auto_unlock::valid_credential(&payload.credential) => {
-                                let outcome =
-                                    auto_unlock::trigger(zeroize::Zeroizing::new(payload.credential));
-                                (200, format!("<auto_unlock>{}</auto_unlock>", outcome.as_str()))
+                            Ok(payload) => {
+                                let credential = zeroize::Zeroizing::new(payload.credential);
+                                if auto_unlock::valid_credential(&credential) {
+                                    let outcome = auto_unlock::trigger(credential);
+                                    (200, format!("<auto_unlock>{}</auto_unlock>", outcome.as_str()))
+                                } else {
+                                    (400, "<auto_unlock>invalid</auto_unlock>".into())
+                                }
                             }
                             _ => (400, "<auto_unlock>invalid</auto_unlock>".into()),
                         }
@@ -458,13 +463,13 @@ impl Host {
                             })
                             .unwrap_or(false);
                         if has_launch_perm || self.sessions.is_sole_active_primary(client) {
-                            self.sessions.cancel_any(Duration::from_secs(4))
+                            self.sessions.cancel_any(Duration::from_secs(8))
                         } else {
                             session::CancelOutcome::NotOwner
                         }
                     } else {
                         self.sessions
-                            .cancel_caller(client, session_id, Duration::from_secs(4))
+                            .cancel_caller(client, session_id, Duration::from_secs(8))
                     };
                     match outcome {
                         session::CancelOutcome::Finished => (200, "<cancel>1</cancel>".into()),

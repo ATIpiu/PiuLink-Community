@@ -75,24 +75,77 @@ public final class DeviceAccessFlow {
         public ConfirmHost(String fingerprint) { super("Confirm host identity"); this.fingerprint = fingerprint; }
     }
 
+    public static final class CompanionUnreachableException extends IOException {
+        public final int port;
+        public CompanionUnreachableException(int port, String message) {
+            super(message);
+            this.port = port;
+        }
+        public CompanionUnreachableException(int port, Throwable cause) {
+            super("Companion service unreachable on port " + port, cause);
+            this.port = port;
+        }
+    }
+
     private static String portKey(String hostId, String address) {
         return "port:" + key(hostId) + "@" + address.toLowerCase(Locale.ROOT);
     }
 
+    public static int deriveCompanionPort(int httpPort, int advertisedCompanionPort) {
+        if (advertisedCompanionPort >= 1 && advertisedCompanionPort <= 65535) {
+            return advertisedCompanionPort;
+        }
+        if (httpPort >= 1 && httpPort <= 65535
+                && httpPort != com.limelight.nvstream.http.NvHTTP.DEFAULT_HTTP_PORT
+                && httpPort != 47989) {
+            int derived = httpPort - com.limelight.nvstream.http.NvHTTP.DEFAULT_HTTP_PORT + DEFAULT_PORT;
+            if (derived >= 1 && derived <= 65535) {
+                return derived;
+            }
+        }
+        return DEFAULT_PORT;
+    }
+
     public static void noteCompanionPort(String hostId, String address, int port) {
         if (hostId == null || address == null) return;
+        // Zero means the server did not advertise a port. Reject malformed explicit hints.
+        if (port != 0) discoveredPorts.put(portKey(hostId, address),
+                port >= 1 && port <= 65535 ? port : DEFAULT_PORT);
+    }
+
+    public static void noteVerifiedCompanionPort(Context context, String hostId, String address, int port) {
+        if (hostId == null || address == null || port < 1 || port > 65535 ||
+                com.limelight.nvstream.http.ComputerDetails.isLoopbackAddress(address)) return;
+        noteCompanionPort(hostId, address, port);
+        android.content.SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        if (!prefs.contains(key(hostId))) return;
         String route = portKey(hostId, address);
-        discoveredPorts.put(route, port >= 1 && port <= 65535 ? port : DEFAULT_PORT);
+        String host = "port:" + key(hostId) + "@";
+        if (prefs.getInt(route, 0) != port || prefs.getInt(host, 0) != port) {
+            prefs.edit().putInt(route, port).putInt(host, port).apply();
+        }
     }
 
     public static int companionPort(Context context, String hostId, String address) {
-        if (hostId == null || address == null || com.limelight.computers.DirectInviteTunnel.isEndpoint(address))
+        return companionPort(context, hostId, address, 0);
+    }
+
+    public static int companionPort(Context context, String hostId, String address, int httpPort) {
+        if (com.limelight.nvstream.http.ComputerDetails.isLoopbackAddress(address)) {
             return DEFAULT_PORT;
+        }
+        int derived = deriveCompanionPort(httpPort, 0);
+        if (hostId == null || address == null) {
+            return derived;
+        }
         String route = portKey(hostId, address);
         Integer hinted = discoveredPorts.get(route);
         if (hinted != null) return hinted;
+        if (derived != DEFAULT_PORT) return derived;
+        if (context == null) return DEFAULT_PORT;
         android.content.SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        return prefs.contains(key(hostId)) ? prefs.getInt(route, DEFAULT_PORT) : DEFAULT_PORT;
+        return prefs.contains(key(hostId))
+                ? prefs.getInt(route, prefs.getInt("port:" + key(hostId) + "@", DEFAULT_PORT)) : DEFAULT_PORT;
     }
 
     public static String discoverKey(Context context, String address, int port) throws IOException {
@@ -196,6 +249,7 @@ public final class DeviceAccessFlow {
     }
 
     public static void forget(Context context, String hostId) {
+        com.limelight.piulink.transfer.SessionTransferTokens.forget(hostId);
         String normalized = key(hostId);
         android.content.SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         android.content.SharedPreferences.Editor editor = prefs.edit().remove(normalized);
@@ -236,7 +290,7 @@ public final class DeviceAccessFlow {
         org.json.JSONObject opened = com.limelight.piulink.PiuLinkRustBridge.invoke("deviceAccessOpen", openParams);
         if (opened.optBoolean("unavailable", false)) {
             if (cancellation != null && cancellation.isCanceled()) throw new InterruptedException();
-            throw new AuthRequired("Unavailable");
+            throw new CompanionUnreachableException(port, "Companion service unreachable on port " + port);
         }
         final String sessionId = opened.getString("sessionId");
         if (cancellation != null) {

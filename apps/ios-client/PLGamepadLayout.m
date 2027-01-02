@@ -487,12 +487,7 @@ static NSString *const PLOnScreenControlsDidUpdateNotification = @"PiuLink.OnScr
     if (!sv || (notification.object != nil && notification.object != sv)) return;
     CGSize containerSize = sv.bounds.size;
     if (containerSize.width > 0 && containerSize.height > 0) {
-        // Use the window's orientation aspect instead of the keyboard-shrunk stream view bounds
-        // so popping up the software keyboard in portrait does not temporarily switch to landscape.
-        CGSize orientSize = (sv.window && sv.window.bounds.size.width > 0 && sv.window.bounds.size.height > 0)
-            ? sv.window.bounds.size
-            : containerSize;
-        BOOL landscape = orientSize.width > orientSize.height;
+        BOOL landscape = [self isLandscape];
         if (landscape != _lastLandscape) {
             _lastLandscape = landscape;
             _config = [PLGamepadLayoutConfig loadForLandscape:landscape];
@@ -589,7 +584,10 @@ static NSString *const PLOnScreenControlsDidUpdateNotification = @"PiuLink.OnScr
 }
 
 - (BOOL)isLandscape {
-    return CGRectGetWidth(self.bounds) > CGRectGetHeight(self.bounds);
+    // The viewport shrinks while typing. Use the window for rotation and iPad split view.
+    UIWindow *window = self.targetStreamView.window ?: self.window;
+    CGSize size = window ? window.bounds.size : self.bounds.size;
+    return size.width > size.height;
 }
 
 - (void)layoutSubviews {
@@ -600,20 +598,21 @@ static NSString *const PLOnScreenControlsDidUpdateNotification = @"PiuLink.OnScr
 
     UIEdgeInsets safe = self.safeAreaInsets;
     CGFloat tbW = MIN(w - 24, 380);
-    _toolbar.frame = CGRectMake((w - tbW) * 0.5, MAX(12, safe.top + 8), tbW, 118);
+    CGFloat tbTop = MAX(10, MAX(safe.top + 8, self.topReservedHeight + 8));
+    _toolbar.frame = CGRectMake((w - tbW) * 0.5, tbTop, tbW, 110);
 
     CGSize containerSize = self.targetStreamView ? self.targetStreamView.bounds.size : self.bounds.size;
-    BOOL landscape = (containerSize.width > 0 && containerSize.height > 0)
-        ? (containerSize.width > containerSize.height)
-        : [self isLandscape];
-    if (landscape != _lastLandscape || !CGSizeEqualToSize(containerSize, _lastAppliedSize)) {
-        _lastLandscape = landscape;
+    BOOL landscape = [self isLandscape];
+    BOOL rotated = landscape != _lastLandscape;
+    if (rotated || !CGSizeEqualToSize(containerSize, _lastAppliedSize)) {
         _lastAppliedSize = containerSize;
-        _config = [PLGamepadLayoutConfig loadForLandscape:landscape];
-        [self syncControlsFromConfig];
-        // Clear cached base frames on rotation/size change (including detached layers)
-        // so OnScreenControls fresh positions are captured when shown or re-attached.
-        [self clearCachedBaseFrames];
+        if (rotated) {
+            _lastLandscape = landscape;
+            _config = [PLGamepadLayoutConfig loadForLandscape:landscape];
+            [self syncControlsFromConfig];
+        }
+        // Only the controls-updated notification establishes fresh base frames.
+        // Re-caching the transformed layers here would accumulate the keyboard offset.
         [self reapplyLayout];
     }
 }
@@ -653,10 +652,11 @@ static NSString *const PLOnScreenControlsDidUpdateNotification = @"PiuLink.OnScr
 
     UIEdgeInsets safe = sv.safeAreaInsets;
     CGFloat clampedReserved = MAX(0.0, MIN(self.bottomReservedHeight, h * 0.45));
+    CGFloat clampedTopReserved = MAX(0.0, MIN(self.topReservedHeight, h * 0.35));
     CGFloat bottomMargin = safe.bottom + clampedReserved + 8;
     CGFloat leftMargin = MAX(8, safe.left + 6);
     CGFloat rightMargin = MAX(8, safe.right + 6);
-    CGFloat topMargin = MAX(8, safe.top + 6);
+    CGFloat topMargin = MAX(8, MAX(safe.top + 6, clampedTopReserved + 6));
 
     CGFloat dx = _config.offsetX * w;
     CGFloat dy = _config.offsetY * h;
@@ -665,6 +665,7 @@ static NSString *const PLOnScreenControlsDidUpdateNotification = @"PiuLink.OnScr
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
+    NSMutableDictionary<NSString *,NSValue *> *groups = [NSMutableDictionary dictionary];
     for (CALayer *layer in sv.layer.sublayers) {
         if (![self isOnScreenControlLayer:layer]) continue;
 
@@ -684,6 +685,27 @@ static NSString *const PLOnScreenControlsDidUpdateNotification = @"PiuLink.OnScr
             objc_setAssociatedObject(layer, &PLGamepadBaseGenKey, @(_baseFrameGeneration), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         [_trackedLayers addObject:layer];
+        NSString *group = [layer valueForKey:@"plLayoutGroup"];
+        if (group) {
+            CGRect frame = CGRectMake(basePos.x - CGRectGetWidth(baseBounds) / 2,
+                                      basePos.y - CGRectGetHeight(baseBounds) / 2,
+                                      CGRectGetWidth(baseBounds), CGRectGetHeight(baseBounds));
+            if (groups[group]) frame = CGRectUnion(groups[group].CGRectValue, frame);
+            groups[group] = [NSValue valueWithCGRect:frame];
+        }
+    }
+    for (CALayer *layer in sv.layer.sublayers) {
+        if (![self isOnScreenControlLayer:layer]) continue;
+        CGPoint basePos = [objc_getAssociatedObject(layer, &PLGamepadBasePosKey) CGPointValue];
+        CGRect baseBounds = [objc_getAssociatedObject(layer, &PLGamepadBaseBoundsKey) CGRectValue];
+        CGPoint memberOffset = CGPointZero;
+        NSString *group = [layer valueForKey:@"plLayoutGroup"];
+        if (group && groups[group]) {
+            baseBounds = groups[group].CGRectValue;
+            CGPoint center = CGPointMake(CGRectGetMidX(baseBounds), CGRectGetMidY(baseBounds));
+            memberOffset = CGPointMake((basePos.x - center.x) * scale, (basePos.y - center.y) * scale);
+            basePos = center;
+        }
 
         CGFloat halfW = baseBounds.size.width * scale * 0.5;
         CGFloat halfH = baseBounds.size.height * scale * 0.5;
@@ -701,16 +723,60 @@ static NSString *const PLOnScreenControlsDidUpdateNotification = @"PiuLink.OnScr
         CGFloat maxY = h - bottomMargin - halfH;
         targetY = (minY > maxY) ? minY : MAX(minY, MIN(maxY, targetY));
 
-        layer.position = CGPointMake(targetX, targetY);
+        CGRect layerRect = CGRectMake(targetX - halfW, targetY - halfH, halfW * 2.0, halfH * 2.0);
+        if (!CGRectIsEmpty(self.leftObstacleRect) &&
+            CGRectIntersectsRect(layerRect, CGRectInset(self.leftObstacleRect, -4.0, -4.0))) {
+            targetX = MIN(maxX, MAX(minX, CGRectGetMaxX(self.leftObstacleRect) + halfW + 6.0));
+            layerRect.origin.x = targetX - halfW;
+        }
+        if (!CGRectIsEmpty(self.rightObstacleRect) &&
+            CGRectIntersectsRect(layerRect, CGRectInset(self.rightObstacleRect, -4.0, -4.0))) {
+            targetX = MAX(minX, MIN(maxX, CGRectGetMinX(self.rightObstacleRect) - halfW - 6.0));
+            layerRect.origin.x = targetX - halfW;
+        }
+        if (!CGRectIsEmpty(self.wasdObstacleRect) &&
+            CGRectIntersectsRect(layerRect, CGRectInset(self.wasdObstacleRect, -4.0, -4.0))) {
+            CGFloat pushRight = CGRectGetMaxX(self.wasdObstacleRect) + halfW + 8.0;
+            if (pushRight <= maxX) {
+                targetX = pushRight;
+            }
+        }
+
+        layer.position = CGPointMake(targetX + memberOffset.x, targetY + memberOffset.y);
         layer.transform = CATransform3DMakeScale(scale, scale, 1.0);
         layer.opacity = opacity;
     }
     [CATransaction commit];
 }
 
+- (void)setTopReservedHeight:(CGFloat)topReservedHeight {
+    if (fabs(_topReservedHeight - topReservedHeight) < 0.5) return;
+    _topReservedHeight = MAX(0.0, topReservedHeight);
+    [self setNeedsLayout];
+    [self reapplyLayout];
+}
+
 - (void)setBottomReservedHeight:(CGFloat)bottomReservedHeight {
     if (fabs(_bottomReservedHeight - bottomReservedHeight) < 0.5) return;
     _bottomReservedHeight = bottomReservedHeight;
+    [self reapplyLayout];
+}
+
+- (void)setLeftObstacleRect:(CGRect)leftObstacleRect {
+    if (CGRectEqualToRect(_leftObstacleRect, leftObstacleRect)) return;
+    _leftObstacleRect = leftObstacleRect;
+    [self reapplyLayout];
+}
+
+- (void)setRightObstacleRect:(CGRect)rightObstacleRect {
+    if (CGRectEqualToRect(_rightObstacleRect, rightObstacleRect)) return;
+    _rightObstacleRect = rightObstacleRect;
+    [self reapplyLayout];
+}
+
+- (void)setWasdObstacleRect:(CGRect)wasdObstacleRect {
+    if (CGRectEqualToRect(_wasdObstacleRect, wasdObstacleRect)) return;
+    _wasdObstacleRect = wasdObstacleRect;
     [self reapplyLayout];
 }
 

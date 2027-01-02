@@ -1,11 +1,12 @@
 package com.limelight;
 
-import android.content.Intent;
+import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Build;
 import android.text.TextUtils;
 import android.util.TypedValue;
@@ -19,8 +20,10 @@ import android.widget.TextView;
 import androidx.core.content.ContextCompat;
 
 import com.limelight.piulink.StreamHelpPopover;
-import com.limelight.preferences.StreamSettings;
 import com.limelight.utils.FluidMotion;
+import com.limelight.utils.UiHelper;
+
+import java.util.Locale;
 
 /**
  * Reusable Pearl Mist Dark Glass Bento widget builders for the in-stream control drawer.
@@ -28,12 +31,45 @@ import com.limelight.utils.FluidMotion;
 final class GameStreamBentoUiHelper {
     private GameStreamBentoUiHelper() { }
 
+    static boolean isChineseLocale(Context context) {
+        if (context == null) return true;
+        Locale locale = UiHelper.currentLocale(context);
+        if (locale == null) locale = Locale.getDefault();
+        String lang = locale != null ? locale.getLanguage() : "";
+        return lang != null && lang.toLowerCase(Locale.ROOT).startsWith("zh");
+    }
+
+    static StateListDrawable wrapWithFocusHighlight(Drawable normalBg, float density,
+                                                    float cornerDp, boolean lightFill) {
+        StateListDrawable states = new StateListDrawable();
+        GradientDrawable focusedBg = lightFill
+                ? new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                        new int[]{0xFFACE6D8, 0xFF9CD4DF})
+                : new GradientDrawable();
+        if (!lightFill) {
+            focusedBg.setColor(0x3B8EC5D0);
+        }
+        focusedBg.setCornerRadius(cornerDp * density);
+        focusedBg.setStroke(Math.max(2, Math.round(2.2f * density)),
+                lightFill ? 0xFFFFFFFF : 0xFFE0F7FA);
+        states.addState(new int[]{android.R.attr.state_focused}, focusedBg);
+        states.addState(new int[]{}, normalBg != null ? normalBg : new ColorDrawable(Color.TRANSPARENT));
+        return states;
+    }
+
     static GradientDrawable createGlacierPillDrawable(float density, float cornerDp) {
         GradientDrawable bg = new GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
                 new int[]{0xFF9AD8CA, 0xFF8EC5D0});
         bg.setCornerRadius(cornerDp * density);
         return bg;
+    }
+
+    static Drawable createFocusablePillDrawable(float density, float cornerDp, boolean active) {
+        if (active) {
+            return wrapWithFocusHighlight(createGlacierPillDrawable(density, cornerDp), density, cornerDp, true);
+        }
+        return wrapWithFocusHighlight(new ColorDrawable(Color.TRANSPARENT), density, cornerDp, false);
     }
 
     static GradientDrawable createInsetTrackDrawable(float density, float cornerDp) {
@@ -80,6 +116,7 @@ final class GameStreamBentoUiHelper {
 
         if (helpTopic != null) {
             TextView badge = StreamHelpPopover.createBadge(game, helpTopic);
+            badge.setFocusable(false);
             LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
                     game.dpToPixels(19), game.dpToPixels(19));
             badgeLp.setMarginStart(game.dpToPixels(6));
@@ -177,6 +214,7 @@ final class GameStreamBentoUiHelper {
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.addView(button, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
             TextView badge = StreamHelpPopover.createBadge(game, helpTopic);
+            badge.setFocusable(false);
             LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
                     game.dpToPixels(19), game.dpToPixels(19));
             badgeLp.setMarginEnd(game.dpToPixels(12));
@@ -221,6 +259,7 @@ final class GameStreamBentoUiHelper {
         private final TextView stateBadge;
         private final float density;
         private final boolean insetStyle;
+        private final boolean zh;
         private boolean active;
 
         BentoFeatureTile(Game game, String title, String subtitle, boolean initialActive,
@@ -228,6 +267,7 @@ final class GameStreamBentoUiHelper {
                          View.OnClickListener clickListener) {
             this.density = game.getResources().getDisplayMetrics().density;
             this.insetStyle = insetStyle;
+            this.zh = isChineseLocale(game);
 
             root = new LinearLayout(game);
             root.setOrientation(LinearLayout.HORIZONTAL);
@@ -236,6 +276,7 @@ final class GameStreamBentoUiHelper {
             root.setClickable(true);
             root.setFocusable(true);
             root.setFocusableInTouchMode(false);
+            root.setDefaultFocusHighlightEnabled(false);
             FluidMotion.installPressSpring(root, 0.96f);
             root.setOnClickListener(clickListener);
 
@@ -262,6 +303,7 @@ final class GameStreamBentoUiHelper {
 
             if (helpTopic != null) {
                 TextView badge = StreamHelpPopover.createBadge(game, helpTopic);
+                badge.setFocusable(false);
                 LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
                         game.dpToPixels(19), game.dpToPixels(19));
                 badgeLp.setMarginStart(game.dpToPixels(6));
@@ -303,8 +345,9 @@ final class GameStreamBentoUiHelper {
         void setActive(boolean active) {
             this.active = active;
             root.setSelected(active);
+            float cornerDp = insetStyle ? 12f : 14f;
             GradientDrawable bg = new GradientDrawable();
-            bg.setCornerRadius((insetStyle ? 12f : 14f) * density);
+            bg.setCornerRadius(cornerDp * density);
             GradientDrawable dotBg = new GradientDrawable();
             dotBg.setShape(GradientDrawable.OVAL);
             GradientDrawable pillBg = new GradientDrawable();
@@ -316,7 +359,7 @@ final class GameStreamBentoUiHelper {
                 titleView.setTextColor(0xFFFFFFFF);
                 subtitleView.setTextColor(0xFF9AB3B7);
                 pillBg.setColor(0xFF8EC5D0);
-                stateBadge.setText("已开启");
+                stateBadge.setText(zh ? "已开启" : "ON");
                 stateBadge.setTextColor(0xFF0B1C20);
             } else {
                 bg.setColor(insetStyle ? 0x8F081013 : 0x14FFFFFF);
@@ -325,10 +368,10 @@ final class GameStreamBentoUiHelper {
                 titleView.setTextColor(0xF2EDF5F3);
                 subtitleView.setTextColor(0xFF8EA7AB);
                 pillBg.setColor(0x22FFFFFF);
-                stateBadge.setText("已关闭");
+                stateBadge.setText(zh ? "已关闭" : "OFF");
                 stateBadge.setTextColor(0xFF9AB3B7);
             }
-            root.setBackground(bg);
+            root.setBackground(wrapWithFocusHighlight(bg, density, cornerDp, false));
             dot.setBackground(dotBg);
             stateBadge.setBackground(pillBg);
         }
@@ -380,6 +423,7 @@ final class GameStreamBentoUiHelper {
             view.setClickable(true);
             view.setFocusable(true);
             view.setFocusableInTouchMode(false);
+            view.setDefaultFocusHighlightEnabled(false);
             FluidMotion.installPressSpring(view, 0.95f);
             view.setOnClickListener(clickListener);
             setActive(initialActive);
@@ -403,7 +447,7 @@ final class GameStreamBentoUiHelper {
                 bg.setStroke(Math.max(1, Math.round(density)), 0x1AFFFFFF);
                 view.setTextColor(0xFF7F979B);
             }
-            view.setBackground(bg);
+            view.setBackground(wrapWithFocusHighlight(bg, density, 9f, false));
         }
     }
 
@@ -429,6 +473,7 @@ final class GameStreamBentoUiHelper {
 
         if (helpTopic != null) {
             TextView badge = StreamHelpPopover.createBadge(game, helpTopic);
+            badge.setFocusable(false);
             LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
                     game.dpToPixels(18), game.dpToPixels(18));
             badgeLp.setMarginStart(game.dpToPixels(6));
@@ -439,7 +484,7 @@ final class GameStreamBentoUiHelper {
         headerRow.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
 
         TextView legend = new TextView(game);
-        legend.setText("亮起 = 开启");
+        legend.setText(isChineseLocale(game) ? "亮起 = 开启" : "Lit = ON");
         legend.setTextColor(0xFF8EA7AB);
         legend.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         headerRow.addView(legend, new LinearLayout.LayoutParams(
@@ -477,6 +522,7 @@ final class GameStreamBentoUiHelper {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
 
+        float density = game.getResources().getDisplayMetrics().density;
         TextView settingsLink = new TextView(game);
         settingsLink.setText(R.string.stream_quick_settings);
         settingsLink.setTextColor(0xFFA3BCC0);
@@ -485,19 +531,21 @@ final class GameStreamBentoUiHelper {
         settingsLink.setSingleLine(true);
         settingsLink.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         settingsLink.setMinHeight(game.dpToPixels(36));
-        settingsLink.setPaddingRelative(game.dpToPixels(4), 0, game.dpToPixels(8), 0);
+        settingsLink.setPaddingRelative(game.dpToPixels(10), 0, game.dpToPixels(10), 0);
         Drawable chevron = game.getDrawable(R.drawable.ic_section_next).mutate();
         int chevronSize = game.dpToPixels(11);
+        chevronSize = Math.max(1, chevronSize);
         chevron.setBounds(0, 0, chevronSize, chevronSize);
         chevron.setTint(0xFFA3BCC0);
         settingsLink.setCompoundDrawablesRelative(null, null, chevron, null);
         settingsLink.setCompoundDrawablePadding(game.dpToPixels(5));
+        settingsLink.setBackground(wrapWithFocusHighlight(
+                new ColorDrawable(Color.TRANSPARENT), density, 10f, false));
         settingsLink.setClickable(true);
         settingsLink.setFocusable(true);
-        settingsLink.setOnClickListener(v -> {
-            game.setStreamMenuOpen(false, false);
-            game.startActivity(new Intent(game, StreamSettings.class));
-        });
+        settingsLink.setFocusableInTouchMode(false);
+        settingsLink.setDefaultFocusHighlightEnabled(false);
+        settingsLink.setOnClickListener(v -> game.openInStreamSettings());
         row.addView(settingsLink, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, game.dpToPixels(36)));
 

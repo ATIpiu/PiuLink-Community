@@ -965,13 +965,40 @@ fn execute_allowlisted_spec(
     })
 }
 
-/// 脱敏输出（用户名路径、密钥/Token 字段、公网 IPv4）并智能截断（优先保留错误行 + 末尾）。
+/// 脱敏输出（用户名路径、密钥/Token/PEM 字段、公网 IPv4/IPv6）并智能截断（优先保留错误行 + 末尾）。
 pub fn sanitize_and_truncate_output(raw: &str, max_bytes: usize) -> String {
     let mut text = strip_ansi_sequences(raw);
+    text = redact_pem_blocks(&text);
     text = redact_windows_user_paths(&text);
     text = redact_secrets(&text);
     text = redact_public_ipv4(&text);
+    text = redact_public_ipv6(&text);
     truncate_keeping_priority_lines(&text, max_bytes)
+}
+
+fn redact_pem_blocks(input: &str) -> String {
+    let mut s = input.to_string();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let Some(begin) = lower.find("-----begin ") else {
+            break;
+        };
+        let end_span = if let Some(rel_end) = lower[begin..].find("-----end ") {
+            let after_end = begin + rel_end + "-----end ".len();
+            if let Some(close) = lower[after_end..].find("-----") {
+                after_end + close + 5
+            } else {
+                s.len()
+            }
+        } else {
+            s[begin..]
+                .find('\n')
+                .map(|nl| begin + nl)
+                .unwrap_or(s.len())
+        };
+        s.replace_range(begin..end_span, "<REDACTED>");
+    }
+    s
 }
 
 fn strip_ansi_sequences(input: &str) -> String {
@@ -1003,20 +1030,48 @@ fn redact_windows_user_paths(input: &str) -> String {
             // Append `:\Users\`
             out.push_str(&rest[..8]);
             i += 8;
-            let sep = bytes[i - 1] as char;
-            // Skip username segment until next separator or whitespace
+            // Match username segment: allow spaces inside username (e.g. `John Doe\AppData`)
+            // when followed by `\` or `/` on the same line without crossing quotes or `:`.
             let start = i;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if b == b'\\' || b == b'/' || b.is_ascii_whitespace() || b == b'"' || b == b'\'' {
+            let mut scan = i;
+            let mut spaces = 0usize;
+            let mut slash_after_space = None;
+            while scan < bytes.len() && scan - start <= 64 {
+                let b = bytes[scan];
+                if b == b'\\' || b == b'/' {
+                    if scan > start && bytes[scan - 1] != b' ' {
+                        slash_after_space = Some(scan);
+                    }
                     break;
                 }
-                i += 1;
+                if matches!(b, b'\r' | b'\n' | b'\t' | b'"' | b'\'' | b':' | b'<' | b'>') {
+                    break;
+                }
+                if b == b' ' {
+                    if scan == start
+                        || spaces >= 3
+                        || scan + 1 >= bytes.len()
+                        || matches!(bytes[scan + 1], b' ' | b'\\' | b'/' | b'"' | b'\'')
+                    {
+                        break;
+                    }
+                    spaces += 1;
+                }
+                scan += 1;
+            }
+            if let Some(slash_idx) = slash_after_space {
+                i = slash_idx;
+            } else {
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if b == b'\\' || b == b'/' || b.is_ascii_whitespace() || b == b'"' || b == b'\'' {
+                        break;
+                    }
+                    i += 1;
+                }
             }
             if i > start {
                 out.push_str("<USER>");
-            } else {
-                let _ = sep;
             }
             continue;
         }
@@ -1033,28 +1088,49 @@ fn redact_windows_user_paths(input: &str) -> String {
 fn redact_secrets(input: &str) -> String {
     const SENSITIVE_KEYS: &[&str] = &[
         "x-piulink-token",
+        "x-meshauth",
         "authorization",
+        "current_password",
+        "currentpassword",
+        "temp_password",
+        "temppassword",
         "access_token",
         "refresh_token",
         "session_token",
         "auth_token",
         "id_token",
+        "transport_key",
+        "transportkey",
         "private_key",
+        "privatekey",
+        "server_cert",
+        "servercert",
+        "client_cert",
+        "clientcert",
+        "certificate",
         "client_secret",
         "pairing_pin",
         "set-cookie",
         "invite_code",
+        "lease_id",
+        "leaseid",
         "password",
         "passwd",
         "passcode",
         "api_key",
         "apikey",
         "secret",
+        "ticket",
+        "permit",
         "token",
         "cookie",
         "credential",
         "invite",
         "signature",
+        "proof",
+        "hmac",
+        "cert",
+        "jwt",
         "pwd",
         "pin",
     ];
@@ -1168,6 +1244,7 @@ fn redact_invite_urls(input: &str) -> String {
             ("/join#", 6usize),
             ("/invite#", 8usize),
             ("/pair#", 6usize),
+            ("/web#", 5usize),
             ("piulink://", 10usize),
         ]
         .into_iter()
@@ -1347,6 +1424,77 @@ fn maybe_mask_public_ip(token: &str) -> Option<String> {
     }
 }
 
+fn is_private_or_local_ipv6(addr: &std::net::Ipv6Addr) -> bool {
+    if addr.is_loopback() || addr.is_unspecified() {
+        return true;
+    }
+    let seg0 = addr.segments()[0];
+    // fe80::/10 link-local or fc00::/7 unique-local (ULA)
+    (seg0 & 0xffc0) == 0xfe80 || (seg0 & 0xfe00) == 0xfc00
+}
+
+fn format_masked_ipv6(addr: &std::net::Ipv6Addr) -> String {
+    let s = addr.segments();
+    format!("{:x}:{:x}:x:x", s[0], s[1])
+}
+
+fn redact_public_ipv6(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Bracketed `[2408:...]` (with optional `%zone` inside brackets)
+        if bytes[i] == b'[' {
+            if let Some(rel_close) = input[i + 1..].find(']') {
+                let close = i + 1 + rel_close;
+                let inner = &input[i + 1..close];
+                let addr_part = inner.split('%').next().unwrap_or(inner);
+                if let Ok(v6) = addr_part.parse::<std::net::Ipv6Addr>() {
+                    if !is_private_or_local_ipv6(&v6) {
+                        out.push('[');
+                        out.push_str(&format_masked_ipv6(&v6));
+                        out.push(']');
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        // Unbracketed IPv6 literal
+        let prev_is_hex_or_colon =
+            i > 0 && (bytes[i - 1].is_ascii_hexdigit() || (bytes[i - 1] == b':' && bytes[i] != b':'));
+        if !prev_is_hex_or_colon && (bytes[i].is_ascii_hexdigit() || bytes[i] == b':') {
+            let mut end = i;
+            let mut colons = 0usize;
+            while end < bytes.len() && (bytes[end].is_ascii_hexdigit() || bytes[end] == b':') {
+                if bytes[end] == b':' {
+                    colons += 1;
+                }
+                end += 1;
+            }
+            if colons >= 2 && end - i >= 3 {
+                let raw_tok = &input[i..end];
+                let candidate = if raw_tok.ends_with("::") || !raw_tok.ends_with(':') {
+                    raw_tok
+                } else {
+                    &raw_tok[..raw_tok.len() - 1]
+                };
+                if let Ok(v6) = candidate.parse::<std::net::Ipv6Addr>() {
+                    if !is_private_or_local_ipv6(&v6) {
+                        out.push_str(&format_masked_ipv6(&v6));
+                        i += candidate.len();
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn truncate_keeping_priority_lines(input: &str, max_bytes: usize) -> String {
     if input.len() <= max_bytes {
         return input.to_string();
@@ -1512,6 +1660,31 @@ LAN 192.168.1.30 and loopback 127.0.0.1 and WAN 47.93.41.226"#;
         assert!(clean.contains("token=<REDACTED>"));
         assert!(clean.contains("secret=<REDACTED>"));
         assert!(clean.contains("值"));
+    }
+
+    #[test]
+    fn sanitizes_public_ipv6_spaced_user_paths_protocol_keys_and_pem_blocks() {
+        let raw = concat!(
+            "P2P {\"type\":\"ready\",\"peer\":\"[2408:8207:1a2b:3c4d::99]:54321\"} ",
+            "bare 2001:4860:4860::8888 local ::1 link [fe80::1]:48989 ",
+            "票据ticket=tkt_999 leaseId=lease-888 currentPassword=pw_777 serverCert=MIIDCert ",
+            r"path C:\Users\John Doe\AppData\Local\PiuLink\host.log ",
+            "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQ\n-----END PRIVATE KEY-----"
+        );
+        let clean = sanitize_and_truncate_output(raw, 4096);
+        assert!(clean.contains("[2408:8207:x:x]:54321"), "got: {clean}");
+        assert!(clean.contains("2001:4860:x:x"), "got: {clean}");
+        assert!(clean.contains("::1"));
+        assert!(clean.contains("[fe80::1]:48989"));
+        assert!(!clean.contains("1a2b:3c4d::99"));
+        assert!(!clean.contains("4860::8888"));
+        assert!(!clean.contains("tkt_999"));
+        assert!(!clean.contains("lease-888"));
+        assert!(!clean.contains("pw_777"));
+        assert!(!clean.contains("MIIDCert"));
+        assert!(clean.contains(r"C:\Users\<USER>\AppData\Local\PiuLink\host.log"));
+        assert!(!clean.contains("John Doe"));
+        assert!(!clean.contains("MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQ"));
     }
 
     #[test]

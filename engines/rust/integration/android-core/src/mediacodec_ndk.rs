@@ -90,6 +90,176 @@ impl NdkKeyframeBackoff {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NdkHdrConfig {
+    pub enabled: bool,
+    /// 25-byte CTA-861.3 Dynamic Range and Mastering InfoFrame (`type=0` + 12 little-endian u16s).
+    pub static_info: Option<[u8; 25]>,
+}
+
+impl NdkHdrConfig {
+    pub fn from_control_event(enabled: bool, metadata_le_bytes: Option<&[u8]>) -> Self {
+        if !enabled {
+            return Self {
+                enabled: false,
+                static_info: None,
+            };
+        }
+        let static_info = metadata_le_bytes.and_then(|bytes| {
+            if bytes.len() < 24 || bytes[..24].iter().all(|&b| b == 0) {
+                return None;
+            }
+            let mut buf = [0u8; 25];
+            buf[0] = 0; // CTA-861.3 Static Metadata Type 1
+            buf[1..25].copy_from_slice(&bytes[..24]);
+            Some(buf)
+        });
+        Self {
+            enabled: true,
+            static_info,
+        }
+    }
+}
+
+/// Computes effective video output dimensions from `AMediaFormat` width/height and optional crop rect.
+pub fn compute_output_dimensions(
+    width: i32,
+    height: i32,
+    crop: Option<(i32, i32, i32, i32)>,
+) -> Option<(i32, i32)> {
+    let (mut w, mut h) = (width, height);
+    if let Some((left, top, right, bottom)) = crop {
+        let cw = right.saturating_sub(left).saturating_add(1);
+        let ch = bottom.saturating_sub(top).saturating_add(1);
+        if cw > 0 && ch > 0 {
+            w = cw;
+            h = ch;
+        }
+    }
+    if w > 0 && h > 0 {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+/// Bounded recovery state machine (`flush` -> `reconfigure` -> `recreate`) for NDK `AMediaCodec`.
+#[derive(Debug, Clone)]
+pub struct NdkRecoveryLadder {
+    last_output_frames: u64,
+    last_progress_at: Instant,
+    stage: u8,
+    episode_recoveries: u8,
+    consecutive_timeouts: u32,
+    frames_since_progress: u32,
+    last_recovery_at: Option<Instant>,
+}
+
+impl NdkRecoveryLadder {
+    pub const MAX_EPISODE_RECOVERIES: u8 = 6;
+    pub const RECOVERY_COOLDOWN: Duration = Duration::from_millis(350);
+    pub const SILENT_STALL_THRESHOLD: Duration = Duration::from_millis(2_500);
+
+    pub fn new(initial_output_frames: u64, now: Instant) -> Self {
+        Self {
+            last_output_frames: initial_output_frames,
+            last_progress_at: now,
+            stage: 0,
+            episode_recoveries: 0,
+            consecutive_timeouts: 0,
+            frames_since_progress: 0,
+            last_recovery_at: None,
+        }
+    }
+
+    pub fn observe_progress(&mut self, current_output_frames: u64, now: Instant) {
+        if current_output_frames > self.last_output_frames {
+            self.last_output_frames = current_output_frames;
+            self.last_progress_at = now;
+            self.stage = 0;
+            self.episode_recoveries = 0;
+            self.consecutive_timeouts = 0;
+            self.frames_since_progress = 0;
+            self.last_recovery_at = None;
+        }
+    }
+
+    pub fn next_stage_for_codec_error(&mut self, now: Instant) -> Option<u8> {
+        if self.episode_recoveries >= Self::MAX_EPISODE_RECOVERIES {
+            return None;
+        }
+        if let Some(prev) = self.last_recovery_at {
+            if now.saturating_duration_since(prev) < Duration::from_millis(80) {
+                return None;
+            }
+        }
+        self.stage = (self.stage + 1).min(3);
+        self.episode_recoveries += 1;
+        self.consecutive_timeouts = 0;
+        self.frames_since_progress = 0;
+        self.last_recovery_at = Some(now);
+        Some(self.stage)
+    }
+
+    pub fn on_enqueue_timeout(&mut self, awaiting_sync: bool, now: Instant) -> Option<u8> {
+        if awaiting_sync || self.episode_recoveries >= Self::MAX_EPISODE_RECOVERIES {
+            return None;
+        }
+        self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+        if self.consecutive_timeouts < 8 {
+            return None;
+        }
+        if now.saturating_duration_since(self.last_progress_at) < Duration::from_millis(600) {
+            return None;
+        }
+        if let Some(prev) = self.last_recovery_at {
+            if now.saturating_duration_since(prev) < Self::RECOVERY_COOLDOWN {
+                return None;
+            }
+        }
+        self.stage = (self.stage + 1).min(3);
+        self.episode_recoveries += 1;
+        self.consecutive_timeouts = 0;
+        self.frames_since_progress = 0;
+        self.last_recovery_at = Some(now);
+        Some(self.stage)
+    }
+
+    pub fn on_video_frame_queued(&mut self, now: Instant) -> Option<u8> {
+        self.consecutive_timeouts = 0;
+        self.frames_since_progress = self.frames_since_progress.saturating_add(1);
+        if self.episode_recoveries >= Self::MAX_EPISODE_RECOVERIES
+            || self.frames_since_progress < 20
+            || now.saturating_duration_since(self.last_progress_at) < Self::SILENT_STALL_THRESHOLD
+        {
+            return None;
+        }
+        if let Some(prev) = self.last_recovery_at {
+            if now.saturating_duration_since(prev) < Self::SILENT_STALL_THRESHOLD {
+                return None;
+            }
+        }
+        self.stage = (self.stage + 1).min(3);
+        self.episode_recoveries += 1;
+        self.frames_since_progress = 0;
+        self.last_recovery_at = Some(now);
+        Some(self.stage)
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NdkDrainOutcome {
+    pub rendered: usize,
+    pub format_changed: Option<(i32, i32)>,
+    pub codec_error: Option<i32>,
+}
+
+#[derive(Debug, Clone)]
+pub enum NdkQueueError {
+    BufferTooSmall { needed: usize, cap: usize },
+    CodecError(String),
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaCodecNdkCapabilities {
@@ -145,10 +315,15 @@ mod imp {
         unsafe extern "C" fn(*mut AMediaCodec, *mut AMediaCodecBufferInfo, i64) -> isize;
     type FnReleaseOutput = unsafe extern "C" fn(*mut AMediaCodec, usize, bool) -> i32;
     type FnSetOutputSurface = unsafe extern "C" fn(*mut AMediaCodec, *mut ANativeWindow) -> i32;
+    type FnGetOutputFormat = unsafe extern "C" fn(*mut AMediaCodec) -> *mut AMediaFormat;
     type FnFormatNew = unsafe extern "C" fn() -> *mut AMediaFormat;
     type FnFormatDelete = unsafe extern "C" fn(*mut AMediaFormat) -> i32;
     type FnFormatSetString = unsafe extern "C" fn(*mut AMediaFormat, *const c_char, *const c_char);
     type FnFormatSetInt32 = unsafe extern "C" fn(*mut AMediaFormat, *const c_char, i32);
+    type FnFormatGetInt32 =
+        unsafe extern "C" fn(*mut AMediaFormat, *const c_char, *mut i32) -> bool;
+    type FnFormatSetBuffer =
+        unsafe extern "C" fn(*mut AMediaFormat, *const c_char, *const c_void, usize);
 
     type FnWindowFromSurface = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut ANativeWindow;
     type FnWindowRelease = unsafe extern "C" fn(*mut ANativeWindow);
@@ -167,10 +342,13 @@ mod imp {
         dequeue_output_buffer: FnDequeueOutput,
         release_output_buffer: FnReleaseOutput,
         set_output_surface: Option<FnSetOutputSurface>,
+        get_output_format: Option<FnGetOutputFormat>,
         format_new: FnFormatNew,
         format_delete: FnFormatDelete,
         format_set_string: FnFormatSetString,
         format_set_int32: FnFormatSetInt32,
+        format_get_int32: Option<FnFormatGetInt32>,
+        format_set_buffer: Option<FnFormatSetBuffer>,
     }
 
     struct AndroidWindowApi {
@@ -276,6 +454,14 @@ mod imp {
                                 &mut opt_loaded,
                             )
                         },
+                        get_output_format: {
+                            let mut opt_loaded = 0usize;
+                            load_sym(
+                                media_handle,
+                                b"AMediaCodec_getOutputFormat\0",
+                                &mut opt_loaded,
+                            )
+                        },
                         format_new: load_sym(
                             media_handle,
                             b"AMediaFormat_new\0",
@@ -296,6 +482,22 @@ mod imp {
                             b"AMediaFormat_setInt32\0",
                             &mut media_loaded,
                         )?,
+                        format_get_int32: {
+                            let mut opt_loaded = 0usize;
+                            load_sym(
+                                media_handle,
+                                b"AMediaFormat_getInt32\0",
+                                &mut opt_loaded,
+                            )
+                        },
+                        format_set_buffer: {
+                            let mut opt_loaded = 0usize;
+                            load_sym(
+                                media_handle,
+                                b"AMediaFormat_setBuffer\0",
+                                &mut opt_loaded,
+                            )
+                        },
                     })
                 })()
             };
@@ -444,11 +646,158 @@ mod imp {
         codec: *mut AMediaCodec,
         window: Option<NativeWindowHandle>,
         started: bool,
+        mime: String,
+        width: i32,
+        height: i32,
+        is_10bit: bool,
+        hdr: NdkHdrConfig,
+        min_input_size: i32,
+        allow_aggressive_low_latency: bool,
+        awaiting_sync: bool,
+        pending_output_error: Option<i32>,
     }
 
     // Ownership of `AMediaCodec*` and `ANativeWindow*` moves exclusively inside `Mutex<NdkCodecInner>`,
     // so all NDK codec calls are strictly serialized on one thread at a time (no concurrent access).
     unsafe impl Send for NdkCodecInner {}
+
+    const COLOR_STANDARD_BT709: c_int = 1;
+    const COLOR_STANDARD_BT2020: c_int = 6;
+    const COLOR_TRANSFER_SDR_VIDEO: c_int = 3;
+    const COLOR_TRANSFER_ST2084: c_int = 6;
+
+    unsafe fn apply_color_and_hdr_to_format(
+        api: &MediaNdkApi,
+        fmt: *mut AMediaFormat,
+        is_10bit: bool,
+        hdr: &NdkHdrConfig,
+    ) {
+        if hdr.enabled {
+            (api.format_set_int32)(
+                fmt,
+                b"color-standard\0".as_ptr() as *const c_char,
+                COLOR_STANDARD_BT2020,
+            );
+            (api.format_set_int32)(
+                fmt,
+                b"color-transfer\0".as_ptr() as *const c_char,
+                COLOR_TRANSFER_ST2084,
+            );
+            if let (Some(set_buf), Some(info)) = (api.format_set_buffer, hdr.static_info.as_ref()) {
+                set_buf(
+                    fmt,
+                    b"hdr-static-info\0".as_ptr() as *const c_char,
+                    info.as_ptr() as *const c_void,
+                    info.len(),
+                );
+            }
+        } else if !is_10bit {
+            (api.format_set_int32)(
+                fmt,
+                b"color-standard\0".as_ptr() as *const c_char,
+                COLOR_STANDARD_BT709,
+            );
+            (api.format_set_int32)(
+                fmt,
+                b"color-transfer\0".as_ptr() as *const c_char,
+                COLOR_TRANSFER_SDR_VIDEO,
+            );
+        } else {
+            // 10-bit stream running in SDR mode (e.g. after toggling HDR -> SDR on host):
+            // explicitly declare SDR transfer so SurfaceFlinger exits HDR PQ tone-mapping.
+            (api.format_set_int32)(
+                fmt,
+                b"color-standard\0".as_ptr() as *const c_char,
+                COLOR_STANDARD_BT709,
+            );
+            (api.format_set_int32)(
+                fmt,
+                b"color-transfer\0".as_ptr() as *const c_char,
+                COLOR_TRANSFER_SDR_VIDEO,
+            );
+        }
+    }
+
+    unsafe fn configure_codec_with_tiers(
+        api: &MediaNdkApi,
+        codec: *mut AMediaCodec,
+        c_mime: &CStr,
+        width: i32,
+        height: i32,
+        is_10bit: bool,
+        hdr: &NdkHdrConfig,
+        min_input_size: i32,
+        allow_aggressive_low_latency: bool,
+        win_ptr: *mut ANativeWindow,
+    ) -> i32 {
+        // Tier list: (max_w, max_h, include_low_latency, include_max_dims, include_color_hdr)
+        // Tier 1 reserves 3840x3840 so portrait Super Screens (e.g. 1440x2560, 1600x2560, 2160x3840)
+        // hot-switch seamlessly from a 1080p landscape launch without exceeding max-height.
+        let tiers: [(i32, i32, bool, bool, bool); 5] = [
+            (
+                width.max(3840),
+                height.max(3840),
+                allow_aggressive_low_latency,
+                true,
+                true,
+            ),
+            (width.max(3840), height.max(2560), false, true, true),
+            (width.max(3840), height.max(2160), false, true, true),
+            (width, height, false, false, true),
+            (width, height, false, false, false),
+        ];
+
+        let mut last_rc = -1;
+        for (idx, &(max_w, max_h, low_lat, max_dims, with_color)) in tiers.iter().enumerate() {
+            if idx == 0 && !allow_aggressive_low_latency {
+                // Still try 3840x3840 adaptive dimensions without aggressive operating-rate.
+            }
+            let fmt = (api.format_new)();
+            if fmt.is_null() {
+                continue;
+            }
+            (api.format_set_string)(fmt, b"mime\0".as_ptr() as *const c_char, c_mime.as_ptr());
+            (api.format_set_int32)(fmt, b"width\0".as_ptr() as *const c_char, width as c_int);
+            (api.format_set_int32)(fmt, b"height\0".as_ptr() as *const c_char, height as c_int);
+            if max_dims {
+                (api.format_set_int32)(
+                    fmt,
+                    b"max-width\0".as_ptr() as *const c_char,
+                    max_w as c_int,
+                );
+                (api.format_set_int32)(
+                    fmt,
+                    b"max-height\0".as_ptr() as *const c_char,
+                    max_h as c_int,
+                );
+            }
+            if low_lat {
+                (api.format_set_int32)(fmt, b"low-latency\0".as_ptr() as *const c_char, 1);
+                (api.format_set_int32)(fmt, b"priority\0".as_ptr() as *const c_char, 0);
+                (api.format_set_int32)(fmt, b"operating-rate\0".as_ptr() as *const c_char, 120);
+            }
+            if max_dims || min_input_size > 0 {
+                let max_input = max_w
+                    .saturating_mul(max_h)
+                    .max(min_input_size)
+                    .max(4 * 1024 * 1024);
+                (api.format_set_int32)(
+                    fmt,
+                    b"max-input-size\0".as_ptr() as *const c_char,
+                    max_input,
+                );
+            }
+            if with_color {
+                apply_color_and_hdr_to_format(api, fmt, is_10bit, hdr);
+            }
+            last_rc = (api.configure)(codec, fmt, win_ptr, ptr::null_mut(), 0);
+            let _ = (api.format_delete)(fmt);
+            if last_rc == MEDIA_OK {
+                return MEDIA_OK;
+            }
+        }
+        last_rc
+    }
 
     pub struct NdkVideoDecoder {
         api: &'static MediaNdkApi,
@@ -461,6 +810,17 @@ mod imp {
             mime: &str,
             width: i32,
             height: i32,
+            window: Option<NativeWindowHandle>,
+        ) -> Result<Self, String> {
+            Self::new_with_options(mime, width, height, false, NdkHdrConfig::default(), window)
+        }
+
+        pub fn new_with_options(
+            mime: &str,
+            width: i32,
+            height: i32,
+            is_10bit: bool,
+            hdr: NdkHdrConfig,
             window: Option<NativeWindowHandle>,
         ) -> Result<Self, String> {
             if width <= 0 || height <= 0 {
@@ -476,43 +836,13 @@ mod imp {
                     return Err(format!("AMediaCodec_createDecoderByType({mime}) failed"));
                 }
 
-                let fmt = (api.format_new)();
-                if fmt.is_null() {
-                    let _ = (api.delete)(codec);
-                    return Err("AMediaFormat_new failed".into());
-                }
-
-                (api.format_set_string)(fmt, b"mime\0".as_ptr() as *const c_char, c_mime.as_ptr());
-                let max_w = width.max(3840);
-                let max_h = height.max(2160);
-                (api.format_set_int32)(fmt, b"width\0".as_ptr() as *const c_char, width as c_int);
-                (api.format_set_int32)(fmt, b"height\0".as_ptr() as *const c_char, height as c_int);
-                (api.format_set_int32)(fmt, b"max-width\0".as_ptr() as *const c_char, max_w as c_int);
-                (api.format_set_int32)(fmt, b"max-height\0".as_ptr() as *const c_char, max_h as c_int);
-                // Real-time low-latency hardware decode tuning (Android 11+ & Qualcomm/MTK/Exynos VPU)
-                (api.format_set_int32)(fmt, b"low-latency\0".as_ptr() as *const c_char, 1);
-                (api.format_set_int32)(fmt, b"priority\0".as_ptr() as *const c_char, 0);
-                (api.format_set_int32)(fmt, b"operating-rate\0".as_ptr() as *const c_char, 120);
-                let max_input = (max_w.saturating_mul(max_h)).max(4 * 1024 * 1024);
-                (api.format_set_int32)(fmt, b"max-input-size\0".as_ptr() as *const c_char, max_input);
-
                 let win_ptr = window
                     .as_ref()
                     .map(|w| w.as_ptr())
                     .unwrap_or(ptr::null_mut());
-                let mut cfg_rc = (api.configure)(codec, fmt, win_ptr, ptr::null_mut(), 0);
-                let _ = (api.format_delete)(fmt);
-                if cfg_rc != MEDIA_OK {
-                    // Fallback without low-latency / operating-rate for older vendor codecs
-                    let fmt_fb = (api.format_new)();
-                    if !fmt_fb.is_null() {
-                        (api.format_set_string)(fmt_fb, b"mime\0".as_ptr() as *const c_char, c_mime.as_ptr());
-                        (api.format_set_int32)(fmt_fb, b"width\0".as_ptr() as *const c_char, width as c_int);
-                        (api.format_set_int32)(fmt_fb, b"height\0".as_ptr() as *const c_char, height as c_int);
-                        cfg_rc = (api.configure)(codec, fmt_fb, win_ptr, ptr::null_mut(), 0);
-                        let _ = (api.format_delete)(fmt_fb);
-                    }
-                }
+                let cfg_rc = configure_codec_with_tiers(
+                    api, codec, &c_mime, width, height, is_10bit, &hdr, 0, true, win_ptr,
+                );
                 if cfg_rc != MEDIA_OK {
                     let _ = (api.delete)(codec);
                     return Err(format!("AMediaCodec_configure failed: {cfg_rc}"));
@@ -524,6 +854,15 @@ mod imp {
                         codec,
                         window,
                         started: false,
+                        mime: mime.to_string(),
+                        width,
+                        height,
+                        is_10bit,
+                        hdr,
+                        min_input_size: 0,
+                        allow_aggressive_low_latency: true,
+                        awaiting_sync: false,
+                        pending_output_error: None,
                     }),
                     wake: Condvar::new(),
                 })
@@ -540,25 +879,163 @@ mod imp {
             Ok(())
         }
 
-        pub fn flush(&mut self) -> Result<(), String> {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        pub fn flush(&self) -> Result<(), String> {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.codec.is_null() || !guard.started {
+                return Err("AMediaCodec_flush called on inactive codec".into());
+            }
             let rc = unsafe { (self.api.flush)(guard.codec) };
             if rc != MEDIA_OK {
                 return Err(format!("AMediaCodec_flush failed: {rc}"));
             }
+            guard.pending_output_error = None;
+            guard.awaiting_sync = true;
+            self.wake.notify_all();
+            Ok(())
+        }
+
+        pub fn is_awaiting_sync(&self) -> bool {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .awaiting_sync
+        }
+
+        unsafe fn reconfigure_or_recreate_locked(
+            &self,
+            guard: &mut NdkCodecInner,
+            force_recreate: bool,
+        ) -> Result<(), String> {
+            let c_mime =
+                CString::new(guard.mime.as_str()).map_err(|_| "invalid mime string".to_string())?;
+            let win_ptr = guard
+                .window
+                .as_ref()
+                .map(|w| w.as_ptr())
+                .unwrap_or(ptr::null_mut());
+
+            if !guard.codec.is_null() && guard.started {
+                let _ = (self.api.stop)(guard.codec);
+                guard.started = false;
+            }
+
+            if !force_recreate && !guard.codec.is_null() {
+                let rc = configure_codec_with_tiers(
+                    self.api,
+                    guard.codec,
+                    &c_mime,
+                    guard.width,
+                    guard.height,
+                    guard.is_10bit,
+                    &guard.hdr,
+                    guard.min_input_size,
+                    guard.allow_aggressive_low_latency,
+                    win_ptr,
+                );
+                if rc == MEDIA_OK && (self.api.start)(guard.codec) == MEDIA_OK {
+                    guard.started = true;
+                    guard.pending_output_error = None;
+                    guard.awaiting_sync = true;
+                    return Ok(());
+                }
+            }
+
+            if !guard.codec.is_null() {
+                let _ = (self.api.delete)(guard.codec);
+                guard.codec = ptr::null_mut();
+            }
+
+            let new_codec = (self.api.create_decoder_by_type)(c_mime.as_ptr());
+            if new_codec.is_null() {
+                return Err(format!(
+                    "AMediaCodec_createDecoderByType({}) failed during recreate",
+                    guard.mime
+                ));
+            }
+            let cfg_rc = configure_codec_with_tiers(
+                self.api,
+                new_codec,
+                &c_mime,
+                guard.width,
+                guard.height,
+                guard.is_10bit,
+                &guard.hdr,
+                guard.min_input_size,
+                guard.allow_aggressive_low_latency,
+                win_ptr,
+            );
+            if cfg_rc != MEDIA_OK {
+                let _ = (self.api.delete)(new_codec);
+                return Err(format!("AMediaCodec_configure failed during recreate: {cfg_rc}"));
+            }
+            let start_rc = (self.api.start)(new_codec);
+            if start_rc != MEDIA_OK {
+                let _ = (self.api.delete)(new_codec);
+                return Err(format!("AMediaCodec_start failed during recreate: {start_rc}"));
+            }
+            guard.codec = new_codec;
+            guard.started = true;
+            guard.pending_output_error = None;
+            guard.awaiting_sync = true;
+            Ok(())
+        }
+
+        /// Updates HDR/SDR transfer characteristics & CTA-861.3 static metadata at runtime.
+        /// Returns `Ok(true)` if the decoder was reconfigured/restarted and needs a new IDR/CSD.
+        pub fn set_hdr_mode(&self, hdr: NdkHdrConfig) -> Result<bool, String> {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.hdr == hdr {
+                return Ok(false);
+            }
+            guard.hdr = hdr;
+            unsafe {
+                self.reconfigure_or_recreate_locked(&mut guard, false)?;
+            }
+            self.wake.notify_all();
+            Ok(true)
+        }
+
+        /// Escalating runtime error/stall/oversized-buffer recovery (`1=flush`, `2=reconfigure`, `3=recreate`).
+        pub fn recover(&self, stage: u8, min_required_input: usize) -> Result<(), String> {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pending_output_error = None;
+            if min_required_input > 0 {
+                let expanded = min_required_input
+                    .saturating_mul(2)
+                    .max(8 * 1024 * 1024)
+                    .min(64 * 1024 * 1024) as i32;
+                guard.min_input_size = guard.min_input_size.max(expanded);
+            }
+            if stage == 1 && min_required_input == 0 && !guard.codec.is_null() && guard.started {
+                let rc = unsafe { (self.api.flush)(guard.codec) };
+                if rc == MEDIA_OK {
+                    guard.awaiting_sync = true;
+                    self.wake.notify_all();
+                    return Ok(());
+                }
+            }
+            if stage >= 3 {
+                guard.allow_aggressive_low_latency = false;
+            }
+            unsafe {
+                self.reconfigure_or_recreate_locked(&mut guard, stage >= 3)?;
+            }
+            self.wake.notify_all();
             Ok(())
         }
 
         pub fn set_output_surface(&self, window: NativeWindowHandle) -> Result<(), String> {
-            let Some(set_fn) = self.api.set_output_surface else {
-                return Err("AMediaCodec_setOutputSurface symbol unavailable".into());
-            };
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let rc = unsafe { set_fn(guard.codec, window.as_ptr()) };
-            if rc != MEDIA_OK {
-                return Err(format!("AMediaCodec_setOutputSurface failed: {rc}"));
+            let switched = !guard.codec.is_null() && self.api.set_output_surface.is_some_and(|set| {
+                unsafe { set(guard.codec, window.as_ptr()) == MEDIA_OK }
+            });
+            // Keep both native window references alive through the codec shutdown.
+            // Recreate under the existing decoder lock so no queue or drain can
+            // race a second codec for the same Surface producer.
+            let _old_window = guard.window.replace(window);
+            if !switched {
+                unsafe { self.reconfigure_or_recreate_locked(&mut guard, true)?; }
             }
-            guard.window = Some(window);
             self.wake.notify_all();
             Ok(())
         }
@@ -569,10 +1046,28 @@ mod imp {
             pts_us: u64,
             flags: u32,
             timeout_us: i64,
-        ) -> Result<bool, String> {
+        ) -> Result<bool, NdkQueueError> {
             let deadline = Instant::now() + Duration::from_micros(timeout_us.max(0) as u64);
+            let is_sync_or_config = (flags & 3) != 0;
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             loop {
+                if let Some(out_err) = guard.pending_output_error.take() {
+                    return Err(NdkQueueError::CodecError(format!(
+                        "AMediaCodec output error: {out_err}"
+                    )));
+                }
+                if guard.codec.is_null() || !guard.started {
+                    return Err(NdkQueueError::CodecError(
+                        "AMediaCodec not in started state".into(),
+                    ));
+                }
+                if guard.awaiting_sync {
+                    if is_sync_or_config {
+                        guard.awaiting_sync = false;
+                    } else {
+                        return Ok(false);
+                    }
+                }
                 unsafe {
                     // Always poll non-blocking under the mutex so output drain is never starved.
                     let idx = (self.api.dequeue_input_buffer)(guard.codec, 0);
@@ -580,7 +1075,7 @@ mod imp {
                         let mut cap = 0usize;
                         let buf =
                             (self.api.get_input_buffer)(guard.codec, idx as usize, &mut cap);
-                        if buf.is_null() || data.len() > cap {
+                        if buf.is_null() {
                             let _ = (self.api.queue_input_buffer)(
                                 guard.codec,
                                 idx as usize,
@@ -589,11 +1084,23 @@ mod imp {
                                 pts_us,
                                 0,
                             );
-                            return Err(format!(
-                                "input buffer too small: need {}, cap {}",
-                                data.len(),
-                                cap
+                            return Err(NdkQueueError::CodecError(
+                                "AMediaCodec_getInputBuffer returned null".into(),
                             ));
+                        }
+                        if data.len() > cap {
+                            let _ = (self.api.queue_input_buffer)(
+                                guard.codec,
+                                idx as usize,
+                                0,
+                                0,
+                                pts_us,
+                                0,
+                            );
+                            return Err(NdkQueueError::BufferTooSmall {
+                                needed: data.len(),
+                                cap,
+                            });
                         }
                         ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len());
                         let rc = (self.api.queue_input_buffer)(
@@ -605,10 +1112,16 @@ mod imp {
                             flags,
                         );
                         if rc != MEDIA_OK {
-                            return Err(format!("AMediaCodec_queueInputBuffer failed: {rc}"));
+                            return Err(NdkQueueError::CodecError(format!(
+                                "AMediaCodec_queueInputBuffer failed: {rc}"
+                            )));
                         }
                         self.wake.notify_all();
                         return Ok(true);
+                    } else if idx < -1 {
+                        return Err(NdkQueueError::CodecError(format!(
+                            "AMediaCodec_dequeueInputBuffer error: {idx}"
+                        )));
                     }
                 }
                 let now = Instant::now();
@@ -624,27 +1137,78 @@ mod imp {
             }
         }
 
-        pub fn drain_output(&self, render: bool, timeout_us: i64) -> usize {
-            let mut count = 0usize;
+        unsafe fn read_output_format_dimensions(&self, codec: *mut AMediaCodec) -> Option<(i32, i32)> {
+            let get_fmt = self.api.get_output_format?;
+            let get_i32 = self.api.format_get_int32?;
+            let fmt = get_fmt(codec);
+            if fmt.is_null() {
+                return None;
+            }
+            let mut w = 0i32;
+            let mut h = 0i32;
+            let has_w = get_i32(fmt, b"width\0".as_ptr() as *const c_char, &mut w);
+            let has_h = get_i32(fmt, b"height\0".as_ptr() as *const c_char, &mut h);
+            let (mut cl, mut ct, mut cr, mut cb) = (0i32, 0i32, 0i32, 0i32);
+            let crop = if get_i32(fmt, b"crop-left\0".as_ptr() as *const c_char, &mut cl)
+                && get_i32(fmt, b"crop-top\0".as_ptr() as *const c_char, &mut ct)
+                && get_i32(fmt, b"crop-right\0".as_ptr() as *const c_char, &mut cr)
+                && get_i32(fmt, b"crop-bottom\0".as_ptr() as *const c_char, &mut cb)
+            {
+                Some((cl, ct, cr, cb))
+            } else {
+                None
+            };
+            let _ = (self.api.format_delete)(fmt);
+            if has_w && has_h {
+                compute_output_dimensions(w, h, crop)
+            } else {
+                None
+            }
+        }
+
+        pub fn drain_output(&self, render: bool, timeout_us: i64) -> NdkDrainOutcome {
+            let mut outcome = NdkDrainOutcome::default();
             let mut info = AMediaCodecBufferInfo::default();
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mut waited = false;
             loop {
+                if guard.codec.is_null() || !guard.started {
+                    break;
+                }
                 let idx =
                     unsafe { (self.api.dequeue_output_buffer)(guard.codec, &mut info, 0) };
-                if idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED
-                    || idx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED
-                {
+                if idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED {
+                    if let Some((w, h)) = unsafe { self.read_output_format_dimensions(guard.codec) }
+                    {
+                        guard.width = w;
+                        guard.height = h;
+                        outcome.format_changed = Some((w, h));
+                    }
+                    continue;
+                }
+                if idx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED {
                     continue;
                 }
                 if idx >= 0 {
-                    unsafe {
-                        let _ = (self.api.release_output_buffer)(guard.codec, idx as usize, render);
+                    let rc = unsafe {
+                        (self.api.release_output_buffer)(guard.codec, idx as usize, render)
+                    };
+                    if rc != MEDIA_OK {
+                        guard.pending_output_error = Some(rc);
+                        outcome.codec_error = Some(rc);
+                        break;
                     }
-                    count += 1;
+                    outcome.rendered += 1;
                     continue;
                 }
-                if count == 0 && !waited && timeout_us > 0 {
+                if idx < -3 {
+                    let err = idx as i32;
+                    guard.pending_output_error = Some(err);
+                    outcome.codec_error = Some(err);
+                    self.wake.notify_all();
+                    break;
+                }
+                if outcome.rendered == 0 && !waited && timeout_us > 0 {
                     waited = true;
                     let wait = Duration::from_micros((timeout_us as u64).min(4_000));
                     let (next_guard, _) = self
@@ -656,10 +1220,10 @@ mod imp {
                 }
                 break;
             }
-            if count > 0 {
+            if outcome.rendered > 0 {
                 self.wake.notify_all();
             }
-            count
+            outcome
         }
     }
 
@@ -782,5 +1346,58 @@ mod tests {
         // Next failure after real decoded output can immediately request an IDR again.
         assert!(backoff.on_queue_result(false, true, 6, t0 + Duration::from_millis(360)));
         assert_eq!(backoff.current_interval(), Duration::from_millis(250));
+    }
+
+    #[test]
+    fn hdr_config_builds_cta861_static_info_and_handles_sdr_transition() {
+        let mut raw = [0u8; 26];
+        for (i, b) in raw[..24].iter_mut().enumerate() {
+            *b = (i as u8) + 1;
+        }
+        let hdr = NdkHdrConfig::from_control_event(true, Some(&raw));
+        assert!(hdr.enabled);
+        let info = hdr.static_info.expect("expected 25-byte CTA-861.3 buffer");
+        assert_eq!(info[0], 0);
+        assert_eq!(&info[1..25], &raw[..24]);
+
+        let sdr = NdkHdrConfig::from_control_event(false, Some(&raw));
+        assert!(!sdr.enabled);
+        assert!(sdr.static_info.is_none());
+    }
+
+    #[test]
+    fn output_dimensions_prefer_valid_crop_rectangle() {
+        assert_eq!(
+            compute_output_dimensions(1920, 1088, Some((0, 0, 1919, 1079))),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            compute_output_dimensions(1440, 2560, None),
+            Some((1440, 2560))
+        );
+        assert_eq!(compute_output_dimensions(0, 1080, None), None);
+    }
+
+    #[test]
+    fn recovery_ladder_escalates_flush_reconfigure_recreate_and_resets_on_progress() {
+        let t0 = Instant::now();
+        let mut ladder = NdkRecoveryLadder::new(10, t0);
+        assert_eq!(
+            ladder.next_stage_for_codec_error(t0 + Duration::from_millis(100)),
+            Some(1)
+        );
+        assert_eq!(
+            ladder.next_stage_for_codec_error(t0 + Duration::from_millis(200)),
+            Some(2)
+        );
+        assert_eq!(
+            ladder.next_stage_for_codec_error(t0 + Duration::from_millis(300)),
+            Some(3)
+        );
+        ladder.observe_progress(11, t0 + Duration::from_millis(350));
+        assert_eq!(
+            ladder.next_stage_for_codec_error(t0 + Duration::from_millis(500)),
+            Some(1)
+        );
     }
 }

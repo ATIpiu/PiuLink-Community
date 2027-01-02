@@ -228,11 +228,24 @@ fn diagnose_returns_app_only_json_and_upload_requires_confirmation() {
 }
 
 #[test]
+fn usage_errors_preserve_exit_code_and_json_contract() {
+    let local = UserData::new();
+    for args in [
+        &["probe", "localhost:0", "--json"][..],
+        &["--json", "prefs", "show", "missing-host-fixture"][..],
+        &["wake", "--json"][..],
+    ] {
+        let value = json_output(local.run(args, None), 64);
+        assert!(value["error"].as_str().is_some_and(|text| !text.is_empty()));
+    }
+}
+
+#[test]
 fn invalid_usage_writes_only_to_stderr() {
     let local = UserData::new();
     let cases: &[(&[&str], Option<&[u8]>)] = &[
         (&["--unknown-flag", "hosts"], None),
-        (&["probe", "localhost:0", "--json"], None),
+        (&["probe", "localhost:0"], None),
         (&["pair", "localhost"], None),
         (&["wake", "localhost", "invalid"], None),
     ];
@@ -380,9 +393,16 @@ fn client_package_wxs_hardens_custom_actions_and_firewall_scope() {
         firewall_names.push(tag[name_start..name_end].to_string());
         fw_scan = &rest[end + 2..];
     }
-    assert_eq!(firewall_names.len(), 2, "expected two client firewall rules");
-    assert_ne!(
-        firewall_names[0], firewall_names[1],
-        "Private and Domain firewall rules must not share a Name (Windows Firewall keeps only one)"
+    assert_eq!(
+        firewall_names.len(),
+        6,
+        "expected six client firewall rules (file transfer TCP + P2P UDP across Private/Domain/Public)"
+    );
+    let unique_names: std::collections::HashSet<&str> =
+        firewall_names.iter().map(String::as_str).collect();
+    assert_eq!(
+        unique_names.len(),
+        firewall_names.len(),
+        "Firewall rules must not share a Name (Windows Firewall keeps only one)"
     );
 }

@@ -792,9 +792,631 @@ fn symbol(text: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || b"_.$".contains(&byte))
 }
 
+const REDACTED_SECRET_KEYS_NORM: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "passcode",
+    "currentpassword",
+    "temppassword",
+    "secret",
+    "secretkey",
+    "clientsecret",
+    "privatekey",
+    "publickey",
+    "servercert",
+    "clientcert",
+    "cert",
+    "certificate",
+    "transportkey",
+    "token",
+    "accesstoken",
+    "refreshtoken",
+    "sessiontoken",
+    "authtoken",
+    "idtoken",
+    "xpiulinktoken",
+    "cookie",
+    "setcookie",
+    "session",
+    "sessionid",
+    "sessionkey",
+    "permit",
+    "pin",
+    "pairingpin",
+    "auth",
+    "authorization",
+    "xmeshauth",
+    "bearer",
+    "invite",
+    "invitecode",
+    "apikey",
+    "ticket",
+    "leaseid",
+    "proof",
+    "credential",
+    "hmac",
+    "signature",
+    "jwt",
+];
+
+fn is_normalized_secret_key(raw_key: &str) -> bool {
+    // Strip non-ASCII prefix (e.g. CJK in `票据ticket`) and surrounding quotes/brackets,
+    // keeping only trailing ASCII identifier characters.
+    let trimmed = raw_key.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '[' | '{' | ',' | ';')
+    });
+    let tail_start = trimmed
+        .char_indices()
+        .rev()
+        .take_while(|&(_, ch)| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+        .last()
+        .map(|(idx, _)| idx)
+        .unwrap_or(trimmed.len());
+    let candidate = &trimmed[tail_start..];
+    if candidate.is_empty() {
+        return false;
+    }
+    let norm: String = candidate
+        .bytes()
+        .filter(|b| b.is_ascii_alphanumeric())
+        .map(|b| (b as char).to_ascii_lowercase())
+        .collect();
+    REDACTED_SECRET_KEYS_NORM.contains(&norm.as_str())
+}
+
+fn scrub_pem_blocks(input: &str) -> String {
+    let mut s = input.to_owned();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let Some(begin) = lower.find("-----begin ") else {
+            break;
+        };
+        let end_span = if let Some(rel_end) = lower[begin..].find("-----end ") {
+            let after_end = begin + rel_end + "-----end ".len();
+            if let Some(close_dashes) = lower[after_end..].find("-----") {
+                after_end + close_dashes + 5
+            } else {
+                s.len()
+            }
+        } else {
+            s[begin..]
+                .find('\n')
+                .map(|nl| begin + nl)
+                .unwrap_or(s.len())
+        };
+        s.replace_range(begin..end_span, "[redacted]");
+    }
+    s
+}
+
+fn scrub_inline_spans(line: &str) -> String {
+    let mut s = scrub_quoted_and_spaced_user_paths(line);
+    s = scrub_inline_urls_and_fragments(&s);
+    s = scrub_inline_json_secrets(&s);
+    s = scrub_inline_auth_schemes(&s);
+    s = scrub_inline_kv_secrets(&s);
+    s = scrub_inline_ips(&s);
+    s
+}
+
+fn scrub_quoted_and_spaced_user_paths(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Quoted Windows user path: "C:\Users\John Doe\my file.txt"
+        if matches!(bytes[i], b'"' | b'\'') && i + 10 < bytes.len() {
+            let q = bytes[i];
+            let inner = &line[i + 1..];
+            if starts_with_win_user_root(inner) || starts_with_unix_user_root(inner) {
+                if let Some(end_q) = inner.find(q as char) {
+                    out.push(q as char);
+                    out.push_str("[path]");
+                    out.push(q as char);
+                    i += 1 + end_q + 1;
+                    continue;
+                }
+            }
+        }
+        let rest = &line[i..];
+        if let Some(span_len) = match_unquoted_user_path_len(rest) {
+            out.push_str("[path]");
+            i += span_len;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn starts_with_win_user_root(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 9 || !b[0].is_ascii_alphabetic() || b[1] != b':' || !matches!(b[2], b'\\' | b'/') {
+        return false;
+    }
+    let tail = s[3..].to_ascii_lowercase();
+    tail.starts_with("users\\")
+        || tail.starts_with("users/")
+        || tail.starts_with("documents and settings\\")
+        || tail.starts_with("documents and settings/")
+}
+
+fn starts_with_unix_user_root(s: &str) -> bool {
+    [
+        "/Users/",
+        "/home/",
+        "/root/",
+        "/data/user/",
+        "/storage/emulated/",
+        "/var/mobile/",
+        "/private/var/",
+    ]
+    .iter()
+    .any(|p| s.starts_with(p))
+}
+
+fn match_unquoted_user_path_len(s: &str) -> Option<usize> {
+    let root_len = if starts_with_win_user_root(s) {
+        let lower = s[3..].to_ascii_lowercase();
+        if lower.starts_with("users") {
+            3 + "users".len() + 1
+        } else {
+            3 + "documents and settings".len() + 1
+        }
+    } else if let Some(prefix) = [
+        "/Users/",
+        "/home/",
+        "/root/",
+        "/data/user/",
+        "/storage/emulated/",
+        "/var/mobile/",
+        "/private/var/",
+    ]
+    .into_iter()
+    .find(|p| s.starts_with(p))
+    {
+        prefix.len()
+    } else if s.starts_with(r"\\") && s.len() > 3 && !s.as_bytes()[2].is_ascii_whitespace() {
+        2
+    } else {
+        return None;
+    };
+
+    // Consume segments. Intermediate directory segments (followed by `\` or `/`) may contain
+    // up to 3 single spaces (e.g. `John Doe\Desktop\id_rsa`), provided no `:` or quote appears.
+    let bytes = s.as_bytes();
+    let mut cursor = root_len;
+    loop {
+        let seg_start = cursor;
+        let mut spaces = 0usize;
+        let mut i = cursor;
+        let mut next_slash = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if matches!(b, b'\\' | b'/') {
+                if i > seg_start && bytes[i - 1] != b' ' {
+                    next_slash = Some(i);
+                }
+                break;
+            }
+            if matches!(b, b'"' | b'\'' | b'<' | b'>' | b':' | b'\t' | b'\r' | b'\n') {
+                break;
+            }
+            if b == b' ' {
+                // Only allow single spaces followed by a non-slash character.
+                if i == seg_start
+                    || spaces >= 3
+                    || i + 1 >= bytes.len()
+                    || matches!(bytes[i + 1], b' ' | b'\\' | b'/' | b'"' | b'\'')
+                {
+                    break;
+                }
+                spaces += 1;
+            }
+            i += 1;
+        }
+        if let Some(slash_pos) = next_slash {
+            cursor = slash_pos + 1;
+            continue;
+        }
+        break;
+    }
+    // Final path leaf stops at whitespace or quotes/delimiters.
+    while cursor < bytes.len() {
+        let ch = s[cursor..].chars().next().unwrap();
+        if ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | ',' | ';' | ')') {
+            break;
+        }
+        cursor += ch.len_utf8();
+    }
+    (cursor > root_len).then_some(cursor)
+}
+
+fn scrub_inline_urls_and_fragments(line: &str) -> String {
+    let mut s = line.to_owned();
+    let schemes = ["https://", "http://", "piulink://", "rtsp://", "wss://", "ws://"];
+    let mut from = 0usize;
+    while from < s.len() {
+        if !s.is_char_boundary(from) {
+            break;
+        }
+        let lower = s[from..].to_ascii_lowercase();
+        let found = schemes
+            .iter()
+            .filter_map(|sc| lower.find(sc).map(|pos| from + pos))
+            .min();
+        let Some(start) = found else {
+            break;
+        };
+        let mut end = start;
+        for (off, ch) in s[start..].char_indices() {
+            if !ch.is_ascii()
+                || ch.is_ascii_whitespace()
+                || ch.is_ascii_control()
+                || matches!(ch, '"' | '\'' | '<' | '>')
+            {
+                break;
+            }
+            end = start + off + ch.len_utf8();
+        }
+        // Trim trailing sentence punctuation unless part of URL fragment/path.
+        while end > start && matches!(s.as_bytes()[end - 1], b',' | b';' | b')' | b']' | b'}') {
+            end -= 1;
+        }
+        s.replace_range(start..end, "[url]");
+        from = start + "[url]".len();
+    }
+
+    // Also scrub standalone invite fragments like `#room.host.key.secret.extra` or `/join#secret`.
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let tail = &s[i + 1..];
+            let tok_len = tail
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-' | b'.'))
+                .count();
+            let tok = &tail[..tok_len];
+            let dot_parts: Vec<&str> = tok.split('.').collect();
+            let is_dotted_invite =
+                dot_parts.len() >= 3 && dot_parts.iter().all(|p| p.len() >= 4);
+            let is_long_secret = tok.len() >= 12 && !tok.starts_with('[');
+            if is_dotted_invite || is_long_secret {
+                out.push_str("#[redacted]");
+                i += 1 + tok_len;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn scrub_inline_json_secrets(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            if let Some(key_end_rel) = line[i + 1..].find('"') {
+                let key = &line[i + 1..i + 1 + key_end_rel];
+                if is_normalized_secret_key(key) {
+                    let mut cur = i + 1 + key_end_rel + 1;
+                    while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                        cur += 1;
+                    }
+                    if cur < bytes.len() && bytes[cur] == b':' {
+                        cur += 1;
+                        while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                            cur += 1;
+                        }
+                        if cur < bytes.len() && bytes[cur] == b'"' {
+                            let val_start = cur + 1;
+                            let mut val_end = val_start;
+                            while val_end < bytes.len() && bytes[val_end] != b'"' {
+                                if bytes[val_end] == b'\\' && val_end + 1 < bytes.len() {
+                                    val_end += 2;
+                                } else {
+                                    val_end += 1;
+                                }
+                            }
+                            if val_end < bytes.len() && bytes[val_end] == b'"' {
+                                out.push('"');
+                                out.push_str(key);
+                                out.push_str("\": \"[redacted]\"");
+                                i = val_end + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn scrub_inline_auth_schemes(line: &str) -> String {
+    let mut s = line.to_owned();
+    for scheme in ["bearer ", "basic "] {
+        let mut from = 0usize;
+        while from < s.len() {
+            if !s.is_char_boundary(from) {
+                break;
+            }
+            let lower = s[from..].to_ascii_lowercase();
+            let Some(rel) = lower.find(scheme) else {
+                break;
+            };
+            let pos = from + rel;
+            if pos > 0 && s.as_bytes()[pos - 1].is_ascii_alphanumeric() {
+                from = pos + scheme.len();
+                continue;
+            }
+            let mut val_start = pos + scheme.len();
+            while val_start < s.len() && s.as_bytes()[val_start] == b' ' {
+                val_start += 1;
+            }
+            let tok_len = s[val_start..]
+                .bytes()
+                .take_while(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(*b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+                })
+                .count();
+            if tok_len >= 8 {
+                s.replace_range(val_start..val_start + tok_len, "[redacted]");
+                from = val_start + "[redacted]".len();
+            } else {
+                from = val_start;
+            }
+        }
+    }
+    s
+}
+
+fn scrub_inline_kv_secrets(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() {
+            let prev_is_ident = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'-');
+            if !prev_is_ident {
+                let key_start = i;
+                let mut key_end = i;
+                while key_end < bytes.len()
+                    && (bytes[key_end].is_ascii_alphanumeric()
+                        || bytes[key_end] == b'_'
+                        || bytes[key_end] == b'-')
+                {
+                    key_end += 1;
+                }
+                let key = &line[key_start..key_end];
+                if is_normalized_secret_key(key) {
+                    let mut sep_pos = key_end;
+                    while sep_pos < bytes.len() && bytes[sep_pos] == b' ' {
+                        sep_pos += 1;
+                    }
+                    if sep_pos < bytes.len() && matches!(bytes[sep_pos], b'=' | b':') {
+                        let after_sep = sep_pos + 1;
+                        // Only handle inline value on the same token here; trailing `key:` / `key=`
+                        // followed by space or newline is handled by `clean_redacted_line`'s `redact_next`.
+                        if after_sep < bytes.len() && !bytes[after_sep].is_ascii_whitespace() {
+                            let mut val_end = after_sep;
+                            if matches!(bytes[val_end], b'"' | b'\'') {
+                                let q = bytes[val_end];
+                                val_end += 1;
+                                while val_end < bytes.len() && bytes[val_end] != q {
+                                    val_end += 1;
+                                }
+                                if val_end < bytes.len() {
+                                    val_end += 1;
+                                }
+                            } else {
+                                while val_end < bytes.len() {
+                                    let ch = line[val_end..].chars().next().unwrap();
+                                    if ch.is_whitespace()
+                                        || matches!(
+                                            ch,
+                                            ',' | ';' | '"' | '\'' | '&' | ')' | ']' | '}'
+                                        )
+                                    {
+                                        break;
+                                    }
+                                    val_end += ch.len_utf8();
+                                }
+                            }
+                            let val = &line[after_sep..val_end];
+                            if val != "[redacted]" && val != "\"[redacted]\"" {
+                                out.push_str("[redacted]");
+                                i = val_end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn has_local_version_context(prefix: &str) -> bool {
+    if prefix.ends_with('v') || prefix.ends_with('V') {
+        let before = prefix[..prefix.len() - 1].chars().next_back();
+        if before.is_none_or(|c| !c.is_ascii_alphanumeric()) {
+            return true;
+        }
+    }
+    let lower = prefix.trim_end_matches([' ', '=', ':']).to_ascii_lowercase();
+    lower.ends_with("version")
+        || lower.ends_with("ver")
+        || lower.ends_with("build")
+        || lower.ends_with("sdk")
+}
+
+fn match_ipv4_at(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut cursor = 0usize;
+    for octet_idx in 0..4 {
+        let start = cursor;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() && cursor - start < 4 {
+            cursor += 1;
+        }
+        if cursor == start || cursor - start > 3 {
+            return None;
+        }
+        let val: u16 = s[start..cursor].parse().ok()?;
+        if val > 255 {
+            return None;
+        }
+        if octet_idx < 3 {
+            if cursor >= bytes.len() || bytes[cursor] != b'.' {
+                return None;
+            }
+            cursor += 1;
+        }
+    }
+    // Must not be followed immediately by another dot or ASCII alphanumeric.
+    if cursor < bytes.len() && (bytes[cursor] == b'.' || bytes[cursor].is_ascii_alphanumeric()) {
+        return None;
+    }
+    // Optional `:port`
+    if cursor < bytes.len() && bytes[cursor] == b':' {
+        let p_start = cursor + 1;
+        let mut p_end = p_start;
+        while p_end < bytes.len() && bytes[p_end].is_ascii_digit() && p_end - p_start <= 5 {
+            p_end += 1;
+        }
+        if p_end > p_start && (p_end - p_start) <= 5 {
+            if let Ok(port) = s[p_start..p_end].parse::<u32>() {
+                if port <= 65535
+                    && (p_end == bytes.len() || !bytes[p_end].is_ascii_alphanumeric())
+                {
+                    cursor = p_end;
+                }
+            }
+        }
+    }
+    Some(cursor)
+}
+
+fn match_ipv6_at(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.first() == Some(&b'[') {
+        let close = s[1..].find(']')? + 1;
+        let inner = &s[1..close];
+        let addr_part = inner.split('%').next().unwrap_or(inner);
+        if addr_part.bytes().filter(|&b| b == b':').count() >= 2
+            && addr_part
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            let mut end = close + 1;
+            if end < bytes.len() && bytes[end] == b':' {
+                let p_start = end + 1;
+                let mut p_end = p_start;
+                while p_end < bytes.len() && bytes[p_end].is_ascii_digit() && p_end - p_start <= 5 {
+                    p_end += 1;
+                }
+                if p_end > p_start && (p_end - p_start) <= 5 {
+                    end = p_end;
+                }
+            }
+            return Some(end);
+        }
+        return None;
+    }
+    let mut end = 0usize;
+    let mut colons = 0usize;
+    while end < bytes.len() && (bytes[end].is_ascii_hexdigit() || bytes[end] == b':') {
+        if bytes[end] == b':' {
+            colons += 1;
+        }
+        end += 1;
+    }
+    if colons < 2 || end < 3 {
+        return None;
+    }
+    let candidate = &s[..end];
+    let check_part = candidate.trim_end_matches(':');
+    let candidate_len = if candidate.ends_with("::") || !candidate.ends_with(':') {
+        end
+    } else {
+        check_part.len()
+    };
+    let addr_str = &s[..candidate_len];
+    if addr_str.parse::<std::net::Ipv6Addr>().is_err() {
+        return None;
+    }
+    let mut total_end = candidate_len;
+    if total_end < bytes.len() && bytes[total_end] == b'%' {
+        let mut z = total_end + 1;
+        while z < bytes.len()
+            && (bytes[z].is_ascii_alphanumeric() || matches!(bytes[z], b'.' | b'_' | b'-'))
+        {
+            z += 1;
+        }
+        if z > total_end + 1 {
+            total_end = z;
+        }
+    }
+    Some(total_end)
+}
+
+fn scrub_inline_ips(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_blocks_ip = i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric()
+                || bytes[i - 1] == b'.'
+                || (bytes[i - 1] == b':' && bytes[i] != b':' && bytes[i] != b'['));
+        if !prev_blocks_ip {
+            if let Some(v6_len) = match_ipv6_at(&line[i..]) {
+                out.push_str("[ip]");
+                i += v6_len;
+                continue;
+            }
+            if bytes[i].is_ascii_digit() {
+                if let Some(v4_len) = match_ipv4_at(&line[i..]) {
+                    if !has_local_version_context(&line[..i]) {
+                        out.push_str("[ip]");
+                        i += v4_len;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn clean_redacted_line(text: &str, redact_next: &mut bool) -> String {
-    let mut out = String::with_capacity(text.len());
-    for (idx, word) in text.split_whitespace().enumerate() {
+    let pre_scrubbed = scrub_inline_spans(text);
+    let mut out = String::with_capacity(pre_scrubbed.len());
+    for (idx, word) in pre_scrubbed.split_whitespace().enumerate() {
         if idx > 0 {
             out.push(' ');
         }
@@ -836,13 +1458,13 @@ fn is_user_path(word: &str, lower: &str) -> bool {
 }
 
 fn is_secret_kv(lower: &str) -> bool {
-    const KEYS: [&str; 5] = ["password", "passwd", "secret", "token", "pin"];
-    let Some((k, _)) = lower.split_once(['=', ':']) else {
+    let Some((k, v)) = lower.split_once(['=', ':']) else {
         return false;
     };
-    KEYS
-            .iter()
-            .any(|needle| k == *needle || k.ends_with(needle))
+    if v.trim() == "\"[redacted]\"" || v.trim() == "[redacted]" {
+        return false;
+    }
+    is_normalized_secret_key(k)
 }
 
 fn is_ip_token(word: &str) -> bool {
@@ -871,8 +1493,9 @@ fn is_ip_token(word: &str) -> bool {
 }
 
 pub(super) fn sanitize_app_only_description(input: &str) -> String {
+    let without_pem = scrub_pem_blocks(input);
     let mut redact_next = false;
-    input
+    without_pem
         .lines()
         .map(|line| clean_redacted_line(line, &mut redact_next))
         .collect::<Vec<_>>()
@@ -1181,6 +1804,45 @@ mod tests {
         assert!(sanitized.contains("[url]"));
         assert!(sanitized.contains("[path]"));
         assert!(sanitized.contains("[redacted]"));
+    }
+
+    #[test]
+    fn sanitize_app_only_description_redacts_cjk_adjacent_urls_ipv6_spaced_paths_and_protocol_secrets() {
+        let raw = concat!(
+            "邀请链接https://piulink.atipiu.org:8443/piulink/join#FAKE_INVITE_TOKEN_999 ",
+            "五段片段#r111.h222.k333.s444.e555 ",
+            "公网地址203.0.113.88连不上 ",
+            "直连peer=[2408:8207:1a2b:3c4d::99]:54321 ",
+            "票据ticket=tkt_888 leaseId=lease_777 serverCert: MIIDCert currentPassword=secret_pw ",
+            r#"{"privateKey": "MIIEvKey", "leaseId": "lease_json"} "#,
+            r"C:\Users\John Doe\AppData\Local\PiuLink\id_rsa ",
+            "-----BEGIN PRIVATE KEY-----\nSECRET_PEM_BODY_12345\n-----END PRIVATE KEY-----"
+        );
+        let sanitized = sanitize_app_only_description(raw);
+        for leaked in [
+            "FAKE_INVITE_TOKEN_999",
+            "r111",
+            "s444",
+            "e555",
+            "203.0.113.88",
+            "2408:8207",
+            "3c4d::99",
+            "tkt_888",
+            "lease_777",
+            "MIIDCert",
+            "secret_pw",
+            "MIIEvKey",
+            "lease_json",
+            "John Doe",
+            "Doe\\AppData",
+            "id_rsa",
+            "SECRET_PEM_BODY_12345",
+        ] {
+            assert!(
+                !sanitized.contains(leaked),
+                "sanitize_app_only_description leaked {leaked:?} in: {sanitized}"
+            );
+        }
     }
 
     #[test]

@@ -282,9 +282,15 @@ impl Transport {
                     return Ok(());
                 }
                 termination.start_media();
+                // A client may request a display lease immediately after PLAY.
+                playing.store(true, Ordering::Release);
             }
-            socket.write_all(&record)?;
-            socket.flush()?;
+            if let Err(error) = socket.write_all(&record).and_then(|_| socket.flush()) {
+                if play {
+                    playing.store(false, Ordering::Release);
+                }
+                return Err(error.into());
+            }
             if play {
                 if stop.load(Ordering::Acquire) {
                     return Ok(());
@@ -313,7 +319,6 @@ impl Transport {
                 }
                 let _windows = self.windows.as_deref().and_then(WindowsSessionSettings::begin);
                 let _teardown = termination.on_teardown();
-                playing.store(true, Ordering::Release);
                 diagnostics.record(Event::SessionNegotiated);
                 let ping_timeout = self.ping_timeout;
                 return media::stream(

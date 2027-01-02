@@ -41,6 +41,7 @@ import android.widget.Toast;
 public class AddComputerManually extends ThemedActivity {
     public static final String EXTRA_EXPECTED_HOST = "labs.atipiu.piulink.EXPECTED_HOST";
     public static final String EXTRA_AUTO_ADD_HOST = "labs.atipiu.piulink.AUTO_ADD_HOST";
+    public static final String EXTRA_REMEMBER_PASSWORD = "labs.atipiu.piulink.REMEMBER_PASSWORD";
     public static final String EXTRA_AUTO_ADD_PASSWORD = "labs.atipiu.piulink.AUTO_ADD_PASSWORD";
     public static final String EXTRA_ROUTE_HOST = "labs.atipiu.piulink.ROUTE_HOST";
     public static final String EXTRA_ROUTE_KEY = "labs.atipiu.piulink.ROUTE_KEY";
@@ -59,6 +60,19 @@ public class AddComputerManually extends ThemedActivity {
     private ReminderNotifications.Progress progress;
     private boolean serviceBound;
     private boolean visible;
+    private final java.util.ArrayDeque<Runnable> pendingApprovalUi = new java.util.ArrayDeque<>();
+    private final android.os.Handler approvalHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable expireStoppedApproval = () -> {
+        if (!visible) cancelAdd();
+    };
+
+    private void dispatchApproval(Runnable task) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (visible) task.run();
+            else if (addThread != null || passwordThread != null) pendingApprovalUi.addLast(task);
+        });
+    }
     private String autoAddHost;
     private URI pendingAddress;
     private String pendingHostId;
@@ -95,7 +109,13 @@ public class AddComputerManually extends ThemedActivity {
                         continue;
                     }
 
-                    if (matchesPrefix(targetAddress.getAddress(), addr.getAddress().getAddress(),
+                    byte[] localBytes = addr.getAddress().getAddress();
+                    // Android Emulator SLIRP NAT (10.0.2.0/24) transparently bridges to the host LAN.
+                    if (localBytes.length == 4 && (localBytes[0] & 0xff) == 10
+                            && (localBytes[1] & 0xff) == 0 && (localBytes[2] & 0xff) == 2) {
+                        return false;
+                    }
+                    if (matchesPrefix(targetAddress.getAddress(), localBytes,
                             addr.getNetworkPrefixLength())) {
                         return false;
                     }
@@ -155,6 +175,10 @@ public class AddComputerManually extends ThemedActivity {
     }
 
     private void submitAddress(String raw, boolean punch, String expectedHostId, boolean askOwner) {
+        submitAddress(raw, punch, expectedHostId, askOwner, false);
+    }
+
+    private void submitAddress(String raw, boolean punch, String expectedHostId, boolean askOwner, boolean networkChosen) {
         if (pendingAddress != null || addThread != null) return;
         URI presentation = com.limelight.computers.HostInvite.parsePresentation(raw.trim());
         if (presentation != null) {
@@ -175,8 +199,8 @@ public class AddComputerManually extends ThemedActivity {
             hostText.requestFocus();
             return;
         }
-        if ("https".equals(parsed.getScheme()) && com.limelight.piulink.InviteVpnChoice.offer(this,
-                () -> submitAddress(raw, punch, expectedHostId, askOwner))) return;
+        if (!networkChosen && "https".equals(parsed.getScheme()) && com.limelight.piulink.InviteVpnChoice.offer(this,
+                () -> submitAddress(raw, punch, expectedHostId, askOwner, true))) return;
         showAddressError(0);
         pendingAddress = parsed;
         pendingOwnerApproval = askOwner;
@@ -223,13 +247,13 @@ public class AddComputerManually extends ThemedActivity {
             ConnectionAttempt attempt = new ConnectionAttempt(invite ? punch ? "p2p" : "signal" : "host");
             try {
                 result = addPc(binder, address, punch, expectedHostId, askOwner ? null : supplied, askOwner, pin, connectedId, cancellation, attempt,
-                        askOwner ? () -> runOnUiThread(() -> {
+                        askOwner ? () -> dispatchApproval(() -> {
                             if (sessionId != approvalSessionId || addThread != request || !visible || isFinishing()) return;
                             dismissProgress();
                             showUnifiedApprovalDialog(sessionId, binder, address, punch, expectedHostId, pin, hostLabel, effectiveFingerprint);
                         }) : null);
             } catch (com.limelight.piulink.access.DeviceAccessFlow.ConfirmHost first) {
-                runOnUiThread(() -> {
+                dispatchApproval(() -> {
                     if (sessionId != approvalSessionId || addThread != request || !visible || isFinishing()) return;
                     addThread = null;
                     accessCancellation = null;
@@ -239,9 +263,14 @@ public class AddComputerManually extends ThemedActivity {
                         .setMessage(getString(R.string.device_verify_host,
                                 com.limelight.piulink.access.DeviceAccessFlow.shortFingerprint(first.fingerprint)))
                         .setNegativeButton(android.R.string.cancel, null).setPositiveButton(R.string.device_match, (dlg, w) -> {
-                            if (!address.equals(parseRawUserInputToUri(hostText.getText().toString()))) return;
+                            String currentInput = hostText.getText().toString();
+                            URI currentParsed = com.limelight.computers.HostInvite.parseUri(currentInput.trim());
+                            if (currentParsed == null && !punch) currentParsed = parseRawUserInputToUri(currentInput);
+                            if (!address.equals(currentParsed)) return;
                             confirmedPin = first.fingerprint;
-                            submitAddress(hostText.getText().toString(), punch, expectedHostId, true);
+                            boolean hasPrefilledPassword = connectionPassword.getText() != null
+                                    && connectionPassword.getText().length() > 0;
+                            submitAddress(currentInput, punch, expectedHostId, !hasPrefilledPassword);
                         }).show();
                 });
                 return;
@@ -259,19 +288,20 @@ public class AddComputerManually extends ThemedActivity {
                 com.limelight.DiagnosticReport.connection(this, attempt.stage, attempt.reason, 0);
             }
             final int message = result;
-            runOnUiThread(() -> {
+            dispatchApproval(() -> {
                 if (sessionId != approvalSessionId || addThread != request || !visible || isFinishing()) return;
                 addThread = null;
                 accessCancellation = null;
                 dismissProgress();
                 if (message == R.string.addpc_success) {
-                    completeAddSuccess(connectedId.get(), message);
+                    completeAddSuccess(connectedId.get(), message, askOwner ? null : supplied);
                 } else if (message == R.string.device_owner_declined) {
                     cancelPasswordAttemptOnly();
                     dismissApprovalDialog();
                     Toast.makeText(this, R.string.device_owner_declined, Toast.LENGTH_LONG).show();
                 } else if (showsPasswordPrompt(message)) {
                     showUnifiedApprovalDialog(sessionId, binder, address, punch, expectedHostId, pin, hostLabel, effectiveFingerprint);
+                    if (approvalDialog != null) approvalDialog.setWaitingForOwner(false);
                     if (message == R.string.device_access_password_wrong && approvalDialog != null) {
                         wrongPasswordAttempts++;
                         if (wrongPasswordAttempts >= com.limelight.piulink.access.DeviceAccessFlow.MAX_PASSWORD_ATTEMPTS) {
@@ -297,7 +327,7 @@ public class AddComputerManually extends ThemedActivity {
                 } else if (expectedHostId != null && getIntent().hasExtra(EXTRA_ROUTE_HOST)) {
                     cancelPasswordAttemptOnly();
                     dismissApprovalDialog();
-                    Dialog.displayDialog(this, R.string.conn_error_title, getString(message), () -> {
+                    Dialog.displayDialog(this, R.string.conn_error_title, formatAddErrorMessage(message, attempt), () -> {
                         if (visible && managerBinder != null && !isFinishing()) {
                             ConnectionRoutePicker.show(this, managerBinder, expectedHostId, this::connectRoute);
                         }
@@ -305,7 +335,7 @@ public class AddComputerManually extends ThemedActivity {
                 } else {
                     cancelPasswordAttemptOnly();
                     dismissApprovalDialog();
-                    Dialog.displayDialog(this, R.string.conn_error_title, getString(message), false);
+                    Dialog.displayDialog(this, R.string.conn_error_title, formatAddErrorMessage(message, attempt), false);
                 }
             });
         }, "PiuLink add computer");
@@ -401,12 +431,12 @@ public class AddComputerManually extends ThemedActivity {
                 result = R.string.addpc_fail;
             }
             final int message = result;
-            runOnUiThread(() -> {
+            dispatchApproval(() -> {
                 if (sessionId != approvalSessionId || passwordThread != current || !visible || isFinishing()) return;
                 passwordThread = null;
                 passwordCancellation = null;
                 if (message == R.string.addpc_success) {
-                    completeAddSuccess(pwdConnectedId.get(), message);
+                    completeAddSuccess(pwdConnectedId.get(), message, password);
                 } else if (message == R.string.device_access_password_wrong) {
                     wrongPasswordAttempts++;
                     if (wrongPasswordAttempts >= com.limelight.piulink.access.DeviceAccessFlow.MAX_PASSWORD_ATTEMPTS) {
@@ -420,7 +450,7 @@ public class AddComputerManually extends ThemedActivity {
                     cancelAdd();
                     Toast.makeText(this, R.string.device_owner_declined, Toast.LENGTH_LONG).show();
                 } else if (approvalDialog != null && approvalDialog.isShowing()) {
-                    approvalDialog.showPasswordError(getString(message), false);
+                    approvalDialog.showPasswordError(formatAddErrorMessage(message, attempt), false);
                 }
             });
         }, "PiuLink password check");
@@ -428,7 +458,14 @@ public class AddComputerManually extends ThemedActivity {
         thread.start();
     }
 
-    private void completeAddSuccess(String connectedId, int message) {
+    private void completeAddSuccess(String connectedId, int message, String password) {
+        if (connectedId != null && !connectedId.isEmpty() && password != null && !password.isEmpty()
+                && getIntent().getBooleanExtra(EXTRA_REMEMBER_PASSWORD, false)
+                && password.equals(getIntent().getStringExtra(EXTRA_AUTO_ADD_PASSWORD))) {
+            com.limelight.piulink.access.RememberedPasswordStore.save(this, connectedId, password);
+        }
+        getIntent().removeExtra(EXTRA_AUTO_ADD_PASSWORD);
+        getIntent().removeExtra(EXTRA_REMEMBER_PASSWORD);
         cancelAdd();
         if (connectedId != null) setResult(RESULT_OK, new Intent().putExtra(EXTRA_ROUTE_HOST, connectedId));
         else {
@@ -505,9 +542,20 @@ public class AddComputerManually extends ThemedActivity {
         return getString(R.string.device_host_identity);
     }
 
+    private String formatAddErrorMessage(int message, ConnectionAttempt attempt) {
+        if (message == R.string.device_companion_port_unreachable) {
+            int port = (attempt != null && attempt.companionPort > 0)
+                    ? attempt.companionPort
+                    : com.limelight.piulink.access.DeviceAccessFlow.DEFAULT_PORT;
+            return getString(R.string.device_companion_port_unreachable, port);
+        }
+        return getString(message);
+    }
+
     private static final class ConnectionAttempt {
         String stage;
         String reason = "unknown";
+        int companionPort;
 
         ConnectionAttempt(String stage) { this.stage = stage; }
 
@@ -532,7 +580,7 @@ public class AddComputerManually extends ThemedActivity {
                                 onAuthorizing.run();
                                 return;
                             }
-                            runOnUiThread(() -> {
+                            dispatchApproval(() -> {
                                 if (addThread == request && visible && !isFinishing()) {
                                     String label = getString(stage);
                                     if (progress != null) progress.setMessage(label);
@@ -547,6 +595,12 @@ public class AddComputerManually extends ThemedActivity {
                 }
                 connectedId.set(com.limelight.computers.HostInvite.deviceId(address.toString()));
                 return R.string.addpc_success;
+            }
+            catch (com.limelight.piulink.access.DeviceAccessFlow.CompanionUnreachableException companionErr) {
+                attempt.stage = "auth";
+                attempt.reason = "companion_unreachable";
+                attempt.companionPort = companionErr.port;
+                return R.string.device_companion_port_unreachable;
             }
             catch (com.limelight.piulink.access.DeviceAccessFlow.AuthRequired access) {
                 attempt.stage = "auth";
@@ -586,6 +640,12 @@ public class AddComputerManually extends ThemedActivity {
             connectedId.set(binder.addDirect(details.manualAddress, expectedHostId, pin, password, askOwner, cancellation));
             if (connectedId.get() != null) return R.string.addpc_success;
         } catch (com.limelight.piulink.access.DeviceAccessFlow.ConfirmHost first) { throw first; }
+        catch (com.limelight.piulink.access.DeviceAccessFlow.CompanionUnreachableException companionErr) {
+            attempt.stage = "auth";
+            attempt.reason = "companion_unreachable";
+            attempt.companionPort = companionErr.port;
+            return R.string.device_companion_port_unreachable;
+        }
         catch (com.limelight.piulink.access.DeviceAccessFlow.AuthRequired auth) {
             attempt.stage = "auth";
             attempt.reason = "rejected";
@@ -648,6 +708,8 @@ public class AddComputerManually extends ThemedActivity {
     }
 
     private void cancelAdd() {
+        approvalHandler.removeCallbacks(expireStoppedApproval);
+        pendingApprovalUi.clear();
         approvalSessionId++;
         wrongPasswordAttempts = 0;
         pendingAddress = null;
@@ -688,6 +750,7 @@ public class AddComputerManually extends ThemedActivity {
         setContentView(replacement);
         UiHelper.notifyNewRootView(this);
         bindLocalModel();
+        configurePaneFocusOrder();
         if (focused != null && focused.isAttachedToWindow()) focused.requestFocus();
     }
 
@@ -699,6 +762,9 @@ public class AddComputerManually extends ThemedActivity {
     @Override protected void onStart() {
         super.onStart();
         visible = true;
+        approvalHandler.removeCallbacks(expireStoppedApproval);
+        while (!pendingApprovalUi.isEmpty() && !isFinishing()) pendingApprovalUi.removeFirst().run();
+        if (isFinishing()) return;
         startSavedRoute();
         startPendingAdd();
         if (serviceBound && autoAddHost != null && !autoAddHost.isEmpty()) {
@@ -712,12 +778,19 @@ public class AddComputerManually extends ThemedActivity {
         visible = false;
         connectionPassword.setTransformationMethod(android.text.method.PasswordTransformationMethod.getInstance());
         ((android.widget.Button) findViewById(R.id.togglePassword)).setText(R.string.access_show);
-        cancelAdd();
-        Dialog.closeDialogs(this);
+        if (isFinishing() || isChangingConfigurations()) {
+            cancelAdd();
+            Dialog.closeDialogs(this);
+        } else {
+            // A short trip to a password manager must not tear down approval.
+            approvalHandler.postDelayed(expireStoppedApproval, 60_000L);
+        }
         super.onStop();
     }
 
     @Override protected void onDestroy() {
+        cancelAdd();
+        Dialog.closeDialogs(this);
         if (serviceBound) unbindService(serviceConnection);
         super.onDestroy();
     }
@@ -864,6 +937,89 @@ public class AddComputerManually extends ThemedActivity {
     private void updateInviteAction(View punch) {
         boolean invitation = com.limelight.computers.HostInvite.parseUri(hostText.getText().toString().trim()) != null;
         punch.setVisibility(invitation ? View.VISIBLE : View.GONE);
+        configurePaneFocusOrder();
+    }
+
+    private void configurePaneFocusOrder() {
+        View backBtn = findViewById(R.id.addPcBackButton);
+        View historyBtn = findViewById(R.id.historyButton);
+        View privateNetBtn = findViewById(R.id.addPcPrivateNetworkButton);
+        View hostField = findViewById(R.id.hostTextView);
+        View pwdField = findViewById(R.id.connectionPassword);
+        View togglePwd = findViewById(R.id.togglePassword);
+        View connectBtn = findViewById(R.id.addPcButton);
+        View ownerBtn = findViewById(R.id.requestOwner);
+        View punchBtn = findViewById(R.id.punchButton);
+        View scanBtn = findViewById(R.id.scanInvite);
+        boolean twoPane = findViewById(R.id.connectionLocalModel) != null;
+
+        View[] all = new View[] {
+                backBtn, historyBtn, privateNetBtn, hostField, pwdField,
+                togglePwd, connectBtn, ownerBtn, punchBtn, scanBtn
+        };
+        if (!twoPane) {
+            for (View v : all) {
+                if (v == null) continue;
+                v.setNextFocusLeftId(View.NO_ID);
+                v.setNextFocusRightId(View.NO_ID);
+                v.setNextFocusUpId(View.NO_ID);
+                v.setNextFocusDownId(View.NO_ID);
+            }
+            return;
+        }
+
+        if (backBtn != null) {
+            backBtn.setNextFocusUpId(R.id.addPcBackButton);
+            backBtn.setNextFocusLeftId(R.id.addPcBackButton);
+            backBtn.setNextFocusRightId(R.id.hostTextView);
+            backBtn.setNextFocusDownId(R.id.historyButton);
+        }
+        if (historyBtn != null) {
+            historyBtn.setNextFocusUpId(R.id.addPcBackButton);
+            historyBtn.setNextFocusLeftId(R.id.historyButton);
+            historyBtn.setNextFocusRightId(R.id.addPcPrivateNetworkButton);
+            historyBtn.setNextFocusDownId(R.id.historyButton);
+        }
+        if (privateNetBtn != null) {
+            privateNetBtn.setNextFocusUpId(R.id.addPcBackButton);
+            privateNetBtn.setNextFocusLeftId(R.id.historyButton);
+            privateNetBtn.setNextFocusRightId(R.id.hostTextView);
+            privateNetBtn.setNextFocusDownId(R.id.addPcPrivateNetworkButton);
+        }
+        if (hostField != null) {
+            hostField.setNextFocusLeftId(R.id.addPcBackButton);
+            hostField.setNextFocusUpId(R.id.addPcBackButton);
+            hostField.setNextFocusDownId(R.id.connectionPassword);
+            hostField.setNextFocusRightId(R.id.hostTextView);
+        }
+        if (pwdField != null) {
+            pwdField.setNextFocusUpId(R.id.hostTextView);
+            pwdField.setNextFocusLeftId(R.id.addPcPrivateNetworkButton);
+            pwdField.setNextFocusRightId(R.id.togglePassword);
+            pwdField.setNextFocusDownId(R.id.addPcButton);
+        }
+        if (togglePwd != null) {
+            togglePwd.setNextFocusUpId(R.id.hostTextView);
+            togglePwd.setNextFocusLeftId(R.id.connectionPassword);
+            togglePwd.setNextFocusRightId(R.id.togglePassword);
+            togglePwd.setNextFocusDownId(R.id.addPcButton);
+        }
+
+        java.util.ArrayList<View> actionStack = new java.util.ArrayList<>(4);
+        for (View action : new View[] { connectBtn, ownerBtn, punchBtn, scanBtn }) {
+            if (action != null && action.getVisibility() == View.VISIBLE) {
+                actionStack.add(action);
+            }
+        }
+        for (int i = 0; i < actionStack.size(); i++) {
+            View cur = actionStack.get(i);
+            int upId = (i == 0) ? R.id.connectionPassword : actionStack.get(i - 1).getId();
+            int downId = (i + 1 < actionStack.size()) ? actionStack.get(i + 1).getId() : cur.getId();
+            cur.setNextFocusUpId(upId);
+            cur.setNextFocusDownId(downId);
+            cur.setNextFocusLeftId(R.id.addPcPrivateNetworkButton);
+            cur.setNextFocusRightId(cur.getId());
+        }
     }
 
     private void startSavedRoute() {

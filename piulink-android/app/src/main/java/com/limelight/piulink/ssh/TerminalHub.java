@@ -9,7 +9,27 @@ public final class TerminalHub extends ThemedActivity {
         panel = new TerminalPanel(this, state == null ? getIntent().getStringExtra("host") : null);
         setContentView(panel);
         com.limelight.utils.UiHelper.notifyNewRootView(this);
+        if (state != null) {
+            panel.restoreState(state);
+        }
     }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        if (panel != null) {
+            panel.saveState(outState);
+        }
+        super.onSaveInstanceState(outState);
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (panel != null) {
+            panel.dismissActiveDialog();
+        }
+        super.onDestroy();
+    }
+
     @Override protected void onResume() { super.onResume(); panel.refresh(); }
 
     @Override

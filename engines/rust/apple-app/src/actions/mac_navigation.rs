@@ -21,12 +21,13 @@ impl AppleAppController {
                 #[cfg(target_os = "macos")]
                 if let Some(ref mut rt) = self.mac_rt {
                     rt.cancel_background_approval();
-                    if action == "cancel-startup" {
+                    if action == "cancel-startup" && self.pending_read.is_none() {
                         rt.stop_stream();
                         self.state.live_stream.active = false;
                         self.state.live_stream.available = false;
                     }
                 }
+                self.pending_read = None;
                 self.pending_connect_app = None;
                 self.pending_connect_device_id = None;
                 self.state.modal = None;
@@ -130,7 +131,7 @@ impl AppleAppController {
             | "native-settings" | "live-stream-mode" => {
                 let mut res = DispatchResult::ok(action, format!("已执行 {action}。"));
                 if action == "diagnostics" || action == "logs" {
-                    let already_diag = self.state.modal.as_deref() == Some("settings")
+                    let already_diag = (self.state.modal.as_deref() == Some("settings") || self.state.active_view == "settings")
                         && self.state.settings_scope == "client"
                         && matches!(self.state.settings_tab.as_str(), "diagnostics" | "appearance");
                     let force_upload = payload
@@ -151,24 +152,39 @@ impl AppleAppController {
                             res.external_url = Some(format!("file://{}", log_file.display()));
                             self.state.toast = Some("已在系统默认应用中打开主机日志文件。".into());
                         } else if action == "diagnostics" && (already_diag || force_upload) {
-                            match rt.upload_diagnostics_report(&self.state, user_desc) {
-                                Ok(receipt) => {
-                                    let msg = format!("脱敏诊断摘要已上传，20 位回执编号：{receipt}");
-                                    self.state.diagnostics_summary = format!(
-                                        "{} · 最近上传回执：{receipt}",
-                                        self.state.diagnostics_summary
-                                    );
-                                    self.state.toast = Some(msg.clone());
-                                    res.message = msg;
-                                }
-                                Err(err) => {
-                                    let msg = format!(
-                                        "上传脱敏诊断摘要失败：{err}（可改用「导出诊断报告」保存到本地）"
-                                    );
-                                    self.state.toast = Some(msg.clone());
-                                    return Some(DispatchResult::err(action, msg));
-                                }
-                            }
+                            let paired_target_raw = self
+                                .active_stream_device_id
+                                .as_deref()
+                                .or(self.state.selected_device_id.as_deref())
+                                .and_then(|id| self.state.devices.iter().find(|d| d.id == id))
+                                .filter(|d| d.paired)
+                                .map(|d| {
+                                    d.preferred_route_id
+                                        .as_deref()
+                                        .and_then(|rid| d.routes.iter().find(|r| r.id == rid))
+                                        .map(|r| r.address.as_str())
+                                        .or_else(|| {
+                                            d.routes
+                                                .iter()
+                                                .find(|r| r.active)
+                                                .map(|r| r.address.as_str())
+                                        })
+                                        .unwrap_or(d.address.as_str())
+                                        .trim()
+                                        .to_owned()
+                                });
+                            let started = rt.start_background_diagnostics_upload(
+                                &self.state,
+                                user_desc,
+                                paired_target_raw,
+                            );
+                            let msg = if started {
+                                "正在后台上传脱敏诊断摘要…".to_owned()
+                            } else {
+                                "脱敏诊断摘要正在后台上传中，请稍候…".to_owned()
+                            };
+                            self.state.toast = Some(msg.clone());
+                            res.message = msg;
                         }
                     }
                 } else if action == "link" {
@@ -281,6 +297,18 @@ impl AppleAppController {
             | "apply-custom-res"
             | "set-res-pill"
             | "set-stream-pill"
+            | "hero-clear-history"
+            | "hero-connect-history"
+            | "hero-pick-history"
+            | "hero-remove-history"
+            | "hero-toggle-history"
+            | "hero-toggle-pwd"
+            | "host-cancel-temp-password"
+            | "host-edit-temp-password"
+            | "host-save-temp-password"
+            | "host-save-temp-password-rotation"
+            | "host-onboarding-step"
+            | "select-menu"
             | "host-create-vdd"
             | "live-apply-custom-mode"
             | "live-display-mode"

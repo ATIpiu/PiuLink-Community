@@ -308,6 +308,10 @@ fn inheritable(file: &File) -> io::Result<OwnedHandle> {
 fn build_windows_environment_block(env: &BTreeMap<String, String>) -> Result<Vec<u16>> {
     let mut sorted = BTreeMap::<String, (String, String)>::new();
     for (key, value) in env {
+        // Windows may include per-drive current-directory entries such as =C:.
+        if matches!(key.as_bytes(), [b'=', drive, b':'] if drive.is_ascii_alphabetic()) {
+            continue;
+        }
         ensure!(
             !key.is_empty() && !key.contains('='),
             "invalid environment variable name"
@@ -326,6 +330,40 @@ fn build_windows_environment_block(env: &BTreeMap<String, String>) -> Result<Vec
     }
     environment.push(0);
     Ok(environment)
+}
+
+const ELEVATION_REQUIRED: &str =
+    "此应用需要管理员权限。请在被控电脑上确认权限并以管理员身份启动串流主机后重试。跨权限启动的进程无法随会话可靠关闭。";
+
+pub(super) fn require_launch_privilege(requested: bool) -> Result<()> {
+    if !requested {
+        return Ok(());
+    }
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    let mut raw = null_mut();
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut returned = 0;
+    unsafe {
+        checked(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw))
+            .context("无法检查串流主机权限")?;
+        let token = OwnedHandle::from_raw_handle(raw);
+        checked(GetTokenInformation(
+            token.as_raw_handle(), TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32, &mut returned,
+        )).context("无法读取串流主机权限")?;
+    }
+    ensure!(elevation.TokenIsElevated != 0, ELEVATION_REQUIRED);
+    Ok(())
+}
+
+fn launch_error(error: io::Error) -> anyhow::Error {
+    if error.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED as i32) {
+        return anyhow::Error::new(error).context(ELEVATION_REQUIRED);
+    }
+    error.into()
 }
 
 pub struct Process {
@@ -393,12 +431,12 @@ impl Process {
                 CREATE_SUSPENDED
                     | CREATE_UNICODE_ENVIRONMENT
                     | EXTENDED_STARTUPINFO_PRESENT
-                    | CREATE_NEW_CONSOLE,
+                    | if cfg!(test) { CREATE_NO_WINDOW } else { CREATE_NEW_CONSOLE },
                 environment.as_ptr().cast(),
                 directory.as_ptr(),
                 &startup.StartupInfo,
                 &mut child,
-            ))?;
+            )).map_err(launch_error)?;
             let process = OwnedHandle::from_raw_handle(child.hProcess);
             let thread = OwnedHandle::from_raw_handle(child.hThread);
             let start = || -> io::Result<()> {
@@ -517,6 +555,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tracked_process_is_closed_with_its_windows_job() {
+        let root = std::env::var("SystemRoot").unwrap();
+        let command = format!(r#""{root}\System32\ping.exe" -n 30 127.0.0.1"#);
+        let env = std::env::vars().collect();
+        let process = Process::spawn(&command, &root, &env, None, true).unwrap();
+        assert!(process.group_running().unwrap());
+        process.close(Duration::ZERO);
+        assert!(!process.group_running().unwrap());
+        assert!(process.exit_code().unwrap().is_some());
+    }
+
+    #[test]
+    fn explicit_elevation_and_manifest_errors_explain_the_local_boundary() {
+        require_launch_privilege(false).unwrap();
+        if let Err(err) = require_launch_privilege(true) {
+            assert_eq!(err.to_string(), ELEVATION_REQUIRED);
+        }
+        let error = launch_error(io::Error::from_raw_os_error(740));
+        assert_eq!(error.to_string(), ELEVATION_REQUIRED);
+        assert_ne!(launch_error(io::Error::from_raw_os_error(2)).to_string(), ELEVATION_REQUIRED);
+    }
+
+    #[test]
     fn assoc_template_quotes_unquoted_target_and_blocks_shell_handlers() {
         let out = expand_assoc_template(r#"C:\Viewer\app.exe %1"#, r"C:\My Docs\a b.pdf", "").unwrap();
         assert_eq!(out, r#"C:\Viewer\app.exe "C:\My Docs\a b.pdf""#);
@@ -547,6 +608,7 @@ mod tests {
     #[test]
     fn env_block_sorts_case_insensitively_and_dedups() {
         let mut env = BTreeMap::new();
+        env.insert("=C:".to_string(), "C:\\Temp".to_string());
         env.insert("z_var".to_string(), "1".to_string());
         env.insert("A_VAR".to_string(), "2".to_string());
         env.insert("Path".to_string(), "old".to_string());

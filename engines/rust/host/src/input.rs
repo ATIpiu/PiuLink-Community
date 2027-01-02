@@ -137,12 +137,25 @@ impl PartialEq for PendingInput {
 
 impl Eq for PendingInput {}
 
+#[derive(Clone)]
+struct UnicodeCancelHandle {
+    shared: std::sync::Arc<(std::sync::Mutex<UnicodeQueueState>, std::sync::Condvar)>,
+    pending: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl UnicodeCancelHandle {
+    fn cancel_pending(&self) -> (Vec<key_state::Stroke>, Vec<u8>) {
+        cancel_unicode_queue(&self.shared, &self.pending)
+    }
+}
+
 #[derive(Default)]
 struct SessionHeldSnapshot {
     keys: Vec<key_state::Stroke>,
     buttons: Vec<u8>,
     secure_touch: bool,
     revoked: bool,
+    pacer_cancel: Option<UnicodeCancelHandle>,
 }
 
 fn session_held_registry() -> &'static Mutex<HashMap<u64, Arc<Mutex<SessionHeldSnapshot>>>> {
@@ -174,6 +187,7 @@ pub struct SessionInput {
     locked_abs_anchor: Option<([i32; 2], [i32; 2])>,
     pointers: Option<native_pointer::Pointers>,
     secure_touch_id: Option<u32>,
+    last_control_packet_at: Option<Instant>,
     needs_recovery: bool,
     last_rejection: Option<Instant>,
     desktop: InputDesktop,
@@ -213,6 +227,7 @@ impl Default for SessionInput {
             locked_abs_anchor: None,
             pointers: None,
             secure_touch_id: None,
+            last_control_packet_at: None,
             needs_recovery: false,
             last_rejection: None,
             desktop: InputDesktop::default(),
@@ -234,6 +249,7 @@ pub struct Settings {
     native_pointer: bool,
     controls: policy::Settings,
     keyboard: key_state::Settings,
+    pub(crate) is_primary: bool,
 }
 
 impl Settings {
@@ -251,6 +267,7 @@ impl Settings {
                 high_resolution_scrolling: enabled(config, "high_resolution_scrolling"),
             },
             keyboard: key_state::Settings::read(config),
+            is_primary: true,
         }
     }
 
@@ -766,6 +783,68 @@ struct UnicodeQueueState {
     queue: VecDeque<WorkerTask>,
     closed: bool,
     cancel_gen: u64,
+    in_flight: bool,
+}
+
+fn cancel_unicode_queue(
+    shared: &std::sync::Arc<(std::sync::Mutex<UnicodeQueueState>, std::sync::Condvar)>,
+    pending: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> (Vec<key_state::Stroke>, Vec<u8>) {
+    let mut pending_key_ups = Vec::new();
+    let mut pending_button_ups = Vec::new();
+    let (lock, cvar) = &**shared;
+    if let Ok(mut guard) = lock.lock() {
+        let dropped = guard.queue.len();
+        let mut uninjected_key_downs: Vec<(u8, u8)> = Vec::new();
+        let mut uninjected_button_downs: Vec<u8> = Vec::new();
+        for task in guard.queue.drain(..) {
+            match task.kind {
+                WorkerTaskKind::Keyboard(stroke) => {
+                    let key_id = (stroke.code, stroke.packet_flags);
+                    if !stroke.release {
+                        uninjected_key_downs.push(key_id);
+                    } else if let Some(pos) = uninjected_key_downs.iter().position(|&k| k == key_id)
+                    {
+                        // Both down and up were still queued and never reached SendInput.
+                        uninjected_key_downs.swap_remove(pos);
+                    } else {
+                        pending_key_ups.push(stroke);
+                    }
+                }
+                WorkerTaskKind::MouseButton { code, released } => {
+                    if !released {
+                        uninjected_button_downs.push(code);
+                    } else if let Some(pos) =
+                        uninjected_button_downs.iter().position(|&b| b == code)
+                    {
+                        uninjected_button_downs.swap_remove(pos);
+                    } else {
+                        pending_button_ups.push(code);
+                    }
+                }
+                _ => {}
+            }
+        }
+        guard.cancel_gen = guard.cancel_gen.wrapping_add(1);
+        if dropped > 0 {
+            pending.fetch_sub(dropped, std::sync::atomic::Ordering::AcqRel);
+        }
+        cvar.notify_all();
+        // Wait briefly for any currently executing worker step to complete so an in-flight
+        // press never lands in SendInput after the caller flushes release strokes.
+        let wait_deadline = Instant::now() + Duration::from_millis(50);
+        while guard.in_flight {
+            let now = Instant::now();
+            if now >= wait_deadline {
+                break;
+            }
+            match cvar.wait_timeout(guard, wait_deadline - now) {
+                Ok((g, _)) => guard = g,
+                Err(_) => break,
+            }
+        }
+    }
+    (pending_key_ups, pending_button_ups)
 }
 
 /// Ordered, cancellable per-session worker for paced multi-character Unicode
@@ -789,6 +868,7 @@ impl UnicodeWorker {
                 queue: VecDeque::new(),
                 closed: false,
                 cancel_gen: 0,
+                in_flight: false,
             }),
             std::sync::Condvar::new(),
         ));
@@ -820,6 +900,10 @@ impl UnicodeWorker {
                         let Some(task) = guard.queue.pop_front() else {
                             continue;
                         };
+                        guard.in_flight = matches!(
+                            task.kind,
+                            WorkerTaskKind::Keyboard(_) | WorkerTaskKind::MouseButton { .. }
+                        );
                         (task, guard.cancel_gen)
                     };
 
@@ -907,6 +991,11 @@ impl UnicodeWorker {
                         }
                     }
                     worker_pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    let (lock, cvar) = &*worker_shared;
+                    if let Ok(mut guard) = lock.lock() {
+                        guard.in_flight = false;
+                        cvar.notify_all();
+                    }
                 }
             })
             .ok()?;
@@ -918,31 +1007,15 @@ impl UnicodeWorker {
         })
     }
 
-    fn cancel_pending(&self) -> (Vec<key_state::Stroke>, Vec<u8>) {
-        let mut pending_key_ups = Vec::new();
-        let mut pending_button_ups = Vec::new();
-        let (lock, cvar) = &*self.shared;
-        if let Ok(mut guard) = lock.lock() {
-            let dropped = guard.queue.len();
-            for task in guard.queue.drain(..) {
-                match task.kind {
-                    WorkerTaskKind::Keyboard(stroke) if stroke.release => {
-                        pending_key_ups.push(stroke);
-                    }
-                    WorkerTaskKind::MouseButton { code, released: true } => {
-                        pending_button_ups.push(code);
-                    }
-                    _ => {}
-                }
-            }
-            guard.cancel_gen = guard.cancel_gen.wrapping_add(1);
-            if dropped > 0 {
-                self.pending
-                    .fetch_sub(dropped, std::sync::atomic::Ordering::AcqRel);
-            }
-            cvar.notify_all();
+    fn cancel_handle(&self) -> UnicodeCancelHandle {
+        UnicodeCancelHandle {
+            shared: std::sync::Arc::clone(&self.shared),
+            pending: std::sync::Arc::clone(&self.pending),
         }
-        (pending_key_ups, pending_button_ups)
+    }
+
+    fn cancel_pending(&self) -> (Vec<key_state::Stroke>, Vec<u8>) {
+        cancel_unicode_queue(&self.shared, &self.pending)
     }
 }
 
@@ -974,6 +1047,10 @@ impl UnicodePacer {
         self.worker.as_ref().is_some_and(|worker| {
             worker.pending.load(std::sync::atomic::Ordering::Acquire) > 0
         })
+    }
+
+    fn cancel_handle(&self) -> Option<UnicodeCancelHandle> {
+        self.worker.as_ref().map(UnicodeWorker::cancel_handle)
     }
 
     fn cancel_pending(&self) -> (Vec<key_state::Stroke>, Vec<u8>) {
@@ -1104,6 +1181,14 @@ impl UnicodePacer {
         if text.is_empty() {
             return Ok(());
         }
+        // Windows clipboard text uses CRLF. Emit just one Enter per newline.
+        let normalized;
+        let text = if text.contains("\r\n") {
+            normalized = text.replace("\r\n", "\n");
+            normalized.as_str()
+        } else {
+            text
+        };
         let mut chars = text.chars();
         let first = chars.next().unwrap();
         // Fast path: single-character commit with no queued work injects
@@ -1289,6 +1374,7 @@ impl SessionInput {
         {
             input.test_arbiter = None;
         }
+        input.is_primary = settings.is_primary;
         input.policy = policy::Policy::new(settings.controls);
         input.keys = key_state::Keyboard::new(settings.keyboard);
         input.gamepads = crate::gamepad::Gamepads::new(settings.gamepads);
@@ -1336,6 +1422,9 @@ impl SessionInput {
         guard.release_session(self.session_id)
     }
 
+    const CONTROL_SILENCE_STOP_REPEAT: Duration = Duration::from_millis(450);
+    const CONTROL_SILENCE_RELEASE_HELD: Duration = Duration::from_millis(1500);
+
     fn sync_held_snapshot(&self) {
         let mut snap = self.held_snapshot.lock().unwrap_or_else(|e| e.into_inner());
         snap.keys.clear();
@@ -1343,7 +1432,29 @@ impl SessionInput {
         snap.buttons.clear();
         snap.buttons.extend(self.buttons.held());
         snap.secure_touch = self.secure_touch_id.is_some();
+        snap.pacer_cancel = self.unicode_pacer.cancel_handle();
         snap.revoked = false;
+    }
+
+    fn enforce_control_liveness(&mut self, now: Instant) {
+        let Some(last_pkt) = self.last_control_packet_at else {
+            return;
+        };
+        let silence = now.saturating_duration_since(last_pkt);
+        if silence >= Self::CONTROL_SILENCE_STOP_REPEAT {
+            self.keys.cancel_repeat();
+        }
+        if silence >= Self::CONTROL_SILENCE_RELEASE_HELD {
+            let has_held = self.keys.releases().next().is_some()
+                || self.buttons.held().next().is_some()
+                || self.secure_touch_id.is_some()
+                || self.unicode_pacer.has_pending();
+            if has_held {
+                let prefer_broker = self.should_prefer_broker(now);
+                let _ = with_broker_preference(prefer_broker, || self.release_held_input());
+            }
+            self.release_arbiter_session();
+        }
     }
 
     fn clear_if_revoked(&mut self) -> bool {
@@ -1354,13 +1465,25 @@ impl SessionInput {
                 snap.keys.clear();
                 snap.buttons.clear();
                 snap.secure_touch = false;
+                snap.pacer_cancel = None;
                 true
             } else {
                 false
             }
         };
         if was_revoked {
-            let _ = self.unicode_pacer.cancel_pending();
+            let (key_ups, button_ups) = self.unicode_pacer.cancel_pending();
+            if !key_ups.is_empty() || !button_ups.is_empty() {
+                let prefer_broker = Self::prefer_broker_for_uipi(
+                    self.desktop.is_secure(),
+                    crate::secure_input_client::configured(),
+                    self.uipi_diagnostics.is_blocked(),
+                );
+                let inject_fn = self.injector();
+                with_broker_preference(prefer_broker, || {
+                    Self::flush_cancelled_releases(inject_fn, key_ups, button_ups);
+                });
+            }
             self.keys.clear_held();
             let _ = self.buttons.release_all(|_, _| Ok::<_, ()>(()));
             self.locked_abs_anchor = None;
@@ -1385,15 +1508,20 @@ impl SessionInput {
         let Some(target) = target else {
             return;
         };
-        let (keys, buttons, secure_touch) = {
+        let (keys, buttons, secure_touch, pacer_cancel) = {
             let mut snap = target.lock().unwrap_or_else(|e| e.into_inner());
             snap.revoked = true;
             (
                 std::mem::take(&mut snap.keys),
                 std::mem::take(&mut snap.buttons),
                 std::mem::take(&mut snap.secure_touch),
+                snap.pacer_cancel.take(),
             )
         };
+        if let Some(cancel) = pacer_cancel {
+            let (pacer_key_ups, pacer_button_ups) = cancel.cancel_pending();
+            Self::flush_cancelled_releases(inject_fn, pacer_key_ups, pacer_button_ups);
+        }
         if secure_touch {
             let _ = send_button_with(1, true, inject_fn);
         }
@@ -1420,36 +1548,40 @@ impl SessionInput {
         }
     }
     pub fn poll_keyboard(&mut self) -> Result<()> {
+        let now = Instant::now();
         self.clear_if_revoked();
+        self.enforce_control_liveness(now);
         self.sync_worker_failures();
-        let prefer_broker = self.should_prefer_broker(Instant::now());
+        let prefer_broker = self.should_prefer_broker(now);
         let inject_fn = self.injector();
         let result = with_broker_preference(prefer_broker, || {
             if self.unicode_pacer.has_pending() {
-                self.keys.poll(Instant::now(), |stroke| {
+                self.keys.poll(now, |stroke| {
                     self.unicode_pacer
                         .enqueue_keyboard(stroke, prefer_broker, inject_fn)
                 })
             } else {
                 self.keys
-                    .poll(Instant::now(), |stroke| send_keyboard_with(stroke, inject_fn))
+                    .poll(now, |stroke| send_keyboard_with(stroke, inject_fn))
             }
         });
         self.input_result(result).map(|_| ())
     }
     pub fn poll_mouse(&mut self) -> Result<bool> {
+        let now = Instant::now();
         self.clear_if_revoked();
+        self.enforce_control_liveness(now);
         self.sync_worker_failures();
-        let prefer_broker = self.should_prefer_broker(Instant::now());
+        let prefer_broker = self.should_prefer_broker(now);
         let inject_fn = self.injector();
         let result = with_broker_preference(prefer_broker, || {
             if self.unicode_pacer.has_pending() {
-                self.buttons.poll(Instant::now(), |code, released| {
+                self.buttons.poll(now, |code, released| {
                     self.unicode_pacer
                         .enqueue_mouse_button(code, released, prefer_broker, inject_fn)
                 })
             } else {
-                self.buttons.poll(Instant::now(), |code, released| {
+                self.buttons.poll(now, |code, released| {
                     send_button_with(code, released, inject_fn)
                 })
             }
@@ -1516,6 +1648,7 @@ impl SessionInput {
         if !self.replay.accept(seq) {
             return Ok(None);
         }
+        self.last_control_packet_at = Some(Instant::now());
         let kind = u16::from_le_bytes(record[24..26].try_into()?);
         let body = &record[28..];
         if kind != 0x0206 {
@@ -1919,6 +2052,7 @@ impl SessionInput {
                 let prefer_scancode = self.desktop.is_secure() || is_password_focus();
                 self.unicode_pacer
                     .dispatch(&body[8..], prefer_scancode, prefer_broker, inject_fn)?;
+                self.sync_held_snapshot();
             }
             pointer_packet::TOUCH | pointer_packet::PEN => {
                 if let Some(packet) = pointer_packet::Packet::decode(body) {
@@ -1993,17 +2127,15 @@ impl SessionInput {
 }
 impl Drop for SessionInput {
     fn drop(&mut self) {
+        self.desktop.follow_input();
         let already_revoked = self.clear_if_revoked();
         if let Ok(mut reg) = session_held_registry().lock() {
             reg.remove(&self.session_id);
         }
         self.release_arbiter_session();
         input_arbiter::global_gamepad_pool().release_session(self.session_id);
-        self.unicode_pacer.cancel_pending();
+        let (pacer_key_ups, pacer_button_ups) = self.unicode_pacer.cancel_pending();
         self.unicode_pacer.worker.take();
-        if already_revoked {
-            return;
-        }
         let prefer_broker = Self::prefer_broker_for_uipi(
             self.desktop.is_secure(),
             crate::secure_input_client::configured(),
@@ -2011,6 +2143,10 @@ impl Drop for SessionInput {
         );
         let inject_fn = self.injector();
         with_broker_preference(prefer_broker, || {
+            Self::flush_cancelled_releases(inject_fn, pacer_key_ups, pacer_button_ups);
+            if already_revoked {
+                return;
+            }
             if self.secure_touch_id.take().is_some() {
                 let _ = send_button_with(1, true, inject_fn);
             }
@@ -2864,5 +3000,227 @@ mod tests {
         // Dropping revoked Session A must NOT emit duplicate Shift up or LMB up.
         drop(session_a);
         assert_eq!(CAPTURED.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn control_silence_stops_key_repeat_at_450ms_and_releases_held_inputs_at_1500ms() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Ev {
+            Key { release: bool },
+            MouseLeft { release: bool },
+        }
+        static EVENTS: Mutex<Vec<Ev>> = Mutex::new(Vec::new());
+        fn stub_inject(events: &[INPUT]) -> Result<usize> {
+            let mut guard = EVENTS.lock().unwrap();
+            for ev in events {
+                unsafe {
+                    if ev.r#type == INPUT_KEYBOARD {
+                        let ki = ev.Anonymous.ki;
+                        guard.push(Ev::Key {
+                            release: (ki.dwFlags & KEYEVENTF_KEYUP) != KEYBD_EVENT_FLAGS(0),
+                        });
+                    } else if ev.r#type == INPUT_MOUSE {
+                        let flags = ev.Anonymous.mi.dwFlags;
+                        if (flags & MOUSEEVENTF_LEFTDOWN) != MOUSE_EVENT_FLAGS(0) {
+                            guard.push(Ev::MouseLeft { release: false });
+                        }
+                        if (flags & MOUSEEVENTF_LEFTUP) != MOUSE_EVENT_FLAGS(0) {
+                            guard.push(Ev::MouseLeft { release: true });
+                        }
+                    }
+                }
+            }
+            Ok(events.len())
+        }
+
+        EVENTS.lock().unwrap().clear();
+        let mut session = SessionInput::default();
+        session.policy = policy::Policy::new(policy::Settings {
+            keyboard: true,
+            mouse: true,
+            high_resolution_scrolling: true,
+        });
+        session.keys = key_state::Keyboard::new(key_state::Settings::read(
+            "key_repeat_delay=40\nkey_repeat_frequency=50",
+        ));
+        session.test_inject = Some(stub_inject);
+
+        let make_key_pkt = |vk: u8, release: bool| -> [u8; 14] {
+            let mut p = [0u8; 14];
+            p[..4].copy_from_slice(&10u32.to_be_bytes());
+            p[4..8].copy_from_slice(&(if release { 4u32 } else { 3u32 }).to_le_bytes());
+            p[9..11].copy_from_slice(&u16::from(vk).to_le_bytes());
+            p
+        };
+
+        // Hold W (0x57) and LMB (1) while control keepalive is fresh.
+        session.last_control_packet_at = Some(Instant::now());
+        session.input(&make_key_pkt(0x57, false)).unwrap();
+        session.input(&[0, 0, 0, 5, 8, 0, 0, 0, 1]).unwrap();
+        std::thread::sleep(Duration::from_millis(55));
+        session.last_control_packet_at = Some(Instant::now());
+        session.poll_keyboard().unwrap();
+        let count_while_alive = EVENTS.lock().unwrap().len();
+        assert!(count_while_alive >= 3, "expected repeat while control is alive");
+
+        // Simulate sudden Wi-Fi drop: control silent for 500ms -> repeat MUST stop immediately!
+        session.last_control_packet_at = Some(Instant::now() - Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(30));
+        session.poll_keyboard().unwrap();
+        assert_eq!(
+            EVENTS.lock().unwrap().len(),
+            count_while_alive,
+            "auto-repeat must stop once control channel goes silent >= 450ms"
+        );
+
+        // After 1550ms of control silence, held W and LMB must be proactively released.
+        session.last_control_packet_at = Some(Instant::now() - Duration::from_millis(1550));
+        session.poll_keyboard().unwrap();
+        let evs = EVENTS.lock().unwrap().clone();
+        assert!(evs.contains(&Ev::Key { release: true }));
+        assert!(evs.contains(&Ev::MouseLeft { release: true }));
+        assert!(session.keys.releases().next().is_none());
+        assert!(session.buttons.held().next().is_none());
+    }
+
+    #[test]
+    fn unicode_pacer_flushes_queued_releases_on_drop_and_session_switch() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Ev {
+            Unicode { up: bool },
+            Key { scan: u16, vk: u16, release: bool },
+            MouseLeft { release: bool },
+        }
+        static PACER_EVENTS: Mutex<Vec<Ev>> = Mutex::new(Vec::new());
+        fn stub_inject(events: &[INPUT]) -> Result<usize> {
+            let mut guard = PACER_EVENTS.lock().unwrap();
+            for ev in events {
+                unsafe {
+                    if ev.r#type == INPUT_KEYBOARD {
+                        let ki = ev.Anonymous.ki;
+                        let is_up = (ki.dwFlags & KEYEVENTF_KEYUP) != KEYBD_EVENT_FLAGS(0);
+                        if (ki.dwFlags & KEYEVENTF_UNICODE) != KEYBD_EVENT_FLAGS(0) {
+                            guard.push(Ev::Unicode { up: is_up });
+                        } else {
+                            guard.push(Ev::Key {
+                                scan: ki.wScan,
+                                vk: ki.wVk.0,
+                                release: is_up,
+                            });
+                        }
+                    } else if ev.r#type == INPUT_MOUSE {
+                        let flags = ev.Anonymous.mi.dwFlags;
+                        if (flags & MOUSEEVENTF_LEFTDOWN) != MOUSE_EVENT_FLAGS(0) {
+                            guard.push(Ev::MouseLeft { release: false });
+                        }
+                        if (flags & MOUSEEVENTF_LEFTUP) != MOUSE_EVENT_FLAGS(0) {
+                            guard.push(Ev::MouseLeft { release: true });
+                        }
+                    }
+                }
+            }
+            Ok(events.len())
+        }
+
+        let make_key_pkt = |vk: u8, release: bool| -> [u8; 14] {
+            let mut p = [0u8; 14];
+            p[..4].copy_from_slice(&10u32.to_be_bytes());
+            p[4..8].copy_from_slice(&(if release { 4u32 } else { 3u32 }).to_le_bytes());
+            p[9..11].copy_from_slice(&u16::from(vk).to_le_bytes());
+            p
+        };
+        let make_unicode_pkt = |text: &str| -> Vec<u8> {
+            let bytes = text.as_bytes();
+            let mut pkt = Vec::with_capacity(8 + bytes.len());
+            pkt.extend_from_slice(&((4 + bytes.len()) as u32).to_be_bytes());
+            pkt.extend_from_slice(&0x17u32.to_le_bytes());
+            pkt.extend_from_slice(bytes);
+            pkt
+        };
+
+        // Case 1: Hold Ctrl & LMB BEFORE Unicode, start multi-char Unicode pacing ("测试中文输入字符串"),
+        // then release Ctrl & LMB (queued into UnicodePacer!) and immediately drop SessionInput.
+        PACER_EVENTS.lock().unwrap().clear();
+        let mut s1 = SessionInput::default();
+        s1.policy = policy::Policy::new(policy::Settings {
+            keyboard: true,
+            mouse: true,
+            high_resolution_scrolling: true,
+        });
+        s1.test_inject = Some(stub_inject);
+
+        s1.input(&make_key_pkt(0x11, false)).unwrap(); // Ctrl down (injected immediately)
+        s1.input(&[0, 0, 0, 5, 8, 0, 0, 0, 1]).unwrap(); // LMB down (injected immediately)
+        s1.input(&make_unicode_pkt("测试中文输入字符串一二三四五六")).unwrap();
+        assert!(s1.unicode_pacer.has_pending());
+        s1.input(&make_key_pkt(0x11, true)).unwrap(); // Ctrl up (queued in UnicodePacer, removed from s1.keys.held!)
+        s1.input(&[0, 0, 0, 5, 9, 0, 0, 0, 1]).unwrap(); // LMB up (queued in UnicodePacer, removed from s1.buttons.held!)
+        drop(s1);
+
+        let ctrl_scan = unsafe { MapVirtualKeyW(0xA2, MAPVK_VK_TO_VSC) as u16 };
+        let expected_ctrl_vk = if ctrl_scan != 0 { 0 } else { 0xA2 };
+        let evs1 = PACER_EVENTS.lock().unwrap().clone();
+        assert!(
+            evs1.contains(&Ev::Key {
+                scan: ctrl_scan,
+                vk: expected_ctrl_vk,
+                release: true,
+            }),
+            "Ctrl release queued in UnicodePacer must be flushed on SessionInput::drop: {evs1:?}"
+        );
+        assert!(
+            evs1.contains(&Ev::MouseLeft { release: true }),
+            "LMB release queued in UnicodePacer must be flushed on SessionInput::drop: {evs1:?}"
+        );
+
+        // Case 2: Same queued Ctrl/LMB release, then Session 2 takes over KBM via SwitchFrom!
+        PACER_EVENTS.lock().unwrap().clear();
+        let shared_arb = Arc::new(Mutex::new(InputArbiter::new(
+            input_arbiter::KbmMode::ImplicitLease {
+                timeout: Duration::from_millis(20),
+            },
+        )));
+        let mut sa = SessionInput::default();
+        sa.policy = policy::Policy::new(policy::Settings {
+            keyboard: true,
+            mouse: true,
+            high_resolution_scrolling: true,
+        });
+        sa.test_inject = Some(stub_inject);
+        sa.test_arbiter = Some(Arc::clone(&shared_arb));
+
+        let mut sb = SessionInput::default();
+        sb.policy = policy::Policy::new(policy::Settings {
+            keyboard: true,
+            mouse: true,
+            high_resolution_scrolling: true,
+        });
+        sb.test_inject = Some(stub_inject);
+        sb.test_arbiter = Some(Arc::clone(&shared_arb));
+
+        sa.input(&make_key_pkt(0x11, false)).unwrap();
+        sa.input(&[0, 0, 0, 5, 8, 0, 0, 0, 1]).unwrap();
+        sa.input(&make_unicode_pkt("测试中文输入字符串一二三四五六七八九十")).unwrap();
+        sa.input(&make_key_pkt(0x11, true)).unwrap();
+        sa.input(&[0, 0, 0, 5, 9, 0, 0, 0, 1]).unwrap();
+
+        std::thread::sleep(Duration::from_millis(30));
+        sb.input(&make_key_pkt(0x41, false)).unwrap(); // Triggers SwitchFrom(sa) -> release_previous_session_held
+
+        let evs2 = PACER_EVENTS.lock().unwrap().clone();
+        assert!(
+            evs2.contains(&Ev::Key {
+                scan: ctrl_scan,
+                vk: expected_ctrl_vk,
+                release: true,
+            }),
+            "Ctrl release queued in UnicodePacer must be flushed on SwitchFrom: {evs2:?}"
+        );
+        assert!(
+            evs2.contains(&Ev::MouseLeft { release: true }),
+            "LMB release queued in UnicodePacer must be flushed on SwitchFrom: {evs2:?}"
+        );
+        drop(sb);
+        drop(sa);
     }
 }

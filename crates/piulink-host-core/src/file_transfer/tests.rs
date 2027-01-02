@@ -170,6 +170,40 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCert {
 }
 
 #[test]
+fn reverse_route_delivers_to_the_live_pinned_receiver_only() {
+    let dir = temp_dir("reverse");
+    let inbox = dir.join("inbox");
+    let receiver = FileTransferManager::new(dir.join("rx.json"), dir.join("rx-stage"));
+    let token = receiver.set_inbox_dir(&inbox).unwrap().token;
+    let sender = FileTransferManager::new(dir.join("tx.json"), dir.join("tx-stage"));
+    let rx = HostTlsIdentity::generate().unwrap();
+    let tx = HostTlsIdentity::load_or_create(&dir).unwrap();
+    let mut auth = DeviceAccessAuthority::open(dir.join("access.json")).unwrap();
+    auth.register_device(&tx.fingerprint_sha256_upper, "Host", true).unwrap();
+    let mut server = FileTransferTlsServer::start("127.0.0.1:0".parse().unwrap(),
+        receiver, Arc::new(Mutex::new(auth)), &rx).unwrap();
+    sender.register_paired_peer("device-12345678".into(), "Client".into(),
+        "::ffff:127.0.0.1".into(), Some(48013), rx.fingerprint_sha256_upper.clone(), token).unwrap();
+    let cert = rustls_pemfile::certs(&mut std::io::Cursor::new(rx.cert_pem.as_bytes()))
+        .next().unwrap().unwrap();
+    let route = crate::direct_invite::test_reverse_route(cert.as_ref(), server.local_addr().port());
+    let (sent, errors) = send_text_to_paired_peers(&sender, &dir, "text.txt", "routed");
+    assert_eq!(sent, 1, "{errors:?}");
+    assert_eq!(fs::read(inbox.join("text.txt")).unwrap(), b"routed");
+    let source = dir.join("file.bin");
+    fs::write(&source, b"payload").unwrap();
+    assert_eq!(send_file_to_paired_peers(&sender, &dir, &source).0, 1);
+    assert_eq!(fs::read(inbox.join("file.bin")).unwrap(), b"payload");
+    drop(route);
+    let (sent, errors) = send_text_to_paired_peers(&sender, &dir, "lost.txt", "expired");
+    assert_eq!(sent, 0);
+    assert_eq!(errors.len(), 1);
+    assert!(!inbox.join("lost.txt").exists());
+    server.stop();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn file_transfer_tls_server_receives_and_verifies_token() {
     let dir = temp_dir("tls-rx");
     let inbox = dir.join("inbox");

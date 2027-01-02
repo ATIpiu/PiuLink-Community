@@ -101,13 +101,12 @@ pub(crate) fn find_saved(target: &str) -> Result<PublicProfile, Error> {
 }
 
 pub(crate) fn reset_stream_settings(id: Uuid, cancel: &AtomicBool) -> Result<Device, Error> {
-    let defaults = super::load_default_stream_settings();
     let device = Repository::local()?.mutate_with::<Device, Error>(cancel, |profiles| {
         let profile = profiles
             .iter_mut()
             .find(|profile| profile.id() == Some(id))
             .ok_or_else(missing)?;
-        profile.configure(&defaults);
+        profile.reset_stream_settings();
         Ok(profile.device()?)
     })?;
     super::clear_player_display_mode(id);

@@ -20,6 +20,16 @@ fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
+fn looks_like_mime_header(line: &str) -> bool {
+    let Some((name, _)) = line.split_once(':') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
@@ -70,9 +80,7 @@ pub(crate) fn read_mcp_message<R: BufRead>(
                 .map_err(|e| format!("Invalid JSON-RPC line: {e}"));
             return Ok(Some((parsed, FramingMode::Newline)));
         }
-        if starts_with_ignore_ascii_case(trimmed, "content-length:")
-            || starts_with_ignore_ascii_case(trimmed, "content-type:")
-        {
+        if looks_like_mime_header(trimmed) {
             let mut content_length: Option<usize> = None;
             if starts_with_ignore_ascii_case(trimmed, "content-length:") {
                 let val = trimmed["content-length:".len()..].trim();
@@ -420,7 +428,7 @@ fn call_tool(name: &str, args: &Value, cancel: &AtomicBool) -> Result<Value, (i6
     }
 }
 
-pub(crate) fn handle_rpc_request(req: &Value, cancel: &AtomicBool) -> Option<Value> {
+fn handle_single_rpc_request(req: &Value, cancel: &AtomicBool) -> Option<Value> {
     let Some(obj) = req.as_object() else {
         return Some(jsonrpc_err(Value::Null, -32600, "Invalid Request: expected JSON object"));
     };
@@ -491,6 +499,28 @@ pub(crate) fn handle_rpc_request(req: &Value, cancel: &AtomicBool) -> Option<Val
             format!("Method not found: {method}"),
         )),
     }
+}
+
+pub(crate) fn handle_rpc_request(req: &Value, cancel: &AtomicBool) -> Option<Value> {
+    if let Some(batch) = req.as_array() {
+        if batch.is_empty() {
+            return Some(jsonrpc_err(
+                Value::Null,
+                -32600,
+                "Invalid Request: empty JSON-RPC batch",
+            ));
+        }
+        let responses: Vec<Value> = batch
+            .iter()
+            .filter_map(|item| handle_single_rpc_request(item, cancel))
+            .collect();
+        return if responses.is_empty() {
+            None
+        } else {
+            Some(Value::Array(responses))
+        };
+    }
+    handle_single_rpc_request(req, cancel)
 }
 
 pub(crate) fn serve_stream<R: BufRead, W: Write>(
@@ -770,5 +800,74 @@ mod tests {
                 .expect("non-string jsonrpc must return Invalid Request");
         assert_eq!(non_string_no_id["id"], Value::Null);
         assert_eq!(non_string_no_id["error"]["code"], -32600);
+    }
+
+    #[test]
+    fn leading_custom_mime_header_preserves_content_length_framing_and_supports_jsonrpc_batches() {
+        let single_body = br#"{"jsonrpc":"2.0","id":"x1","method":"ping"}"#;
+        let batch_body = br#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"ping"}]"#;
+        let notif_only_batch = br#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#;
+        let empty_batch = br#"[]"#;
+
+        let mut input = Vec::new();
+        input.extend_from_slice(
+            format!(
+                "X-Custom: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                single_body.len()
+            )
+            .as_bytes(),
+        );
+        input.extend_from_slice(single_body);
+
+        input.extend_from_slice(
+            format!(
+                "X-Trace-Id: abc-123\r\nContent-Length: {}\r\n\r\n",
+                batch_body.len()
+            )
+            .as_bytes(),
+        );
+        input.extend_from_slice(batch_body);
+
+        input.extend_from_slice(
+            format!("Content-Length: {}\r\n\r\n", notif_only_batch.len()).as_bytes(),
+        );
+        input.extend_from_slice(notif_only_batch);
+
+        input.extend_from_slice(
+            format!("Content-Length: {}\r\n\r\n", empty_batch.len()).as_bytes(),
+        );
+        input.extend_from_slice(empty_batch);
+
+        let mut reader = Cursor::new(input);
+        let mut out = Vec::new();
+        let cancel = AtomicBool::new(false);
+        serve_stream(&mut reader, &mut out, &cancel).unwrap();
+
+        let out_str = String::from_utf8(out.clone()).unwrap();
+        assert!(
+            out_str.starts_with("Content-Length: "),
+            "stream must never emit raw unframed JSONL before Content-Length: {out_str}"
+        );
+
+        let mut resp_reader = Cursor::new(out);
+        let mut responses = Vec::new();
+        while let Some((res, mode)) = read_mcp_message(&mut resp_reader).unwrap() {
+            assert_eq!(mode, FramingMode::ContentLength);
+            responses.push(res.unwrap());
+        }
+        // 3 responses: single ping, 2-element batch array (notification omitted), and empty-batch -32600 error.
+        assert_eq!(responses.len(), 3);
+        assert_eq!(responses[0]["id"], "x1");
+        assert_eq!(responses[0]["result"], json!({}));
+
+        let batch_resp = responses[1].as_array().expect("batch response array");
+        assert_eq!(batch_resp.len(), 2);
+        assert_eq!(batch_resp[0]["id"], 1);
+        assert_eq!(batch_resp[0]["result"], json!({}));
+        assert_eq!(batch_resp[1]["id"], 2);
+        assert_eq!(batch_resp[1]["result"], json!({}));
+
+        assert_eq!(responses[2]["id"], Value::Null);
+        assert_eq!(responses[2]["error"]["code"], -32600);
     }
 }

@@ -6,6 +6,7 @@ import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Build;
 import android.text.InputFilter;
 import android.text.InputType;
@@ -46,6 +47,7 @@ public final class HostApprovalDialog {
     private final TextView hostNameView;
     private final TextView fingerprintBadge;
     private final TextView waitingLabel;
+    private final LinearLayout waitingPill;
     private final LinearLayout passwordSection;
     private final EditText passwordInput;
     private final TextView togglePasswordButton;
@@ -100,7 +102,7 @@ public final class HostApprovalDialog {
         root.addView(fingerprintBadge, badgeLp);
 
         // Live waiting status pill with subtle spinner (no countdown timer)
-        LinearLayout waitingPill = new LinearLayout(activity);
+        waitingPill = new LinearLayout(activity);
         waitingPill.setOrientation(LinearLayout.HORIZONTAL);
         waitingPill.setGravity(Gravity.CENTER_VERTICAL);
         waitingPill.setPadding(dp(density, 14), dp(density, 12), dp(density, 14), dp(density, 12));
@@ -169,7 +171,7 @@ public final class HostApprovalDialog {
         LinearLayout passwordBox = new LinearLayout(activity);
         passwordBox.setOrientation(LinearLayout.HORIZONTAL);
         passwordBox.setGravity(Gravity.CENTER_VERTICAL);
-        passwordBox.setPadding(dp(density, 14), dp(density, 4), dp(density, 8), dp(density, 4));
+        passwordBox.setPadding(dp(density, 12), dp(density, 4), dp(density, 6), dp(density, 4));
         GradientDrawable inputBg = new GradientDrawable();
         inputBg.setCornerRadius(dp(density, 12));
         inputBg.setColor(ContextCompat.getColor(activity, R.color.airbuddy_input_fill));
@@ -180,6 +182,7 @@ public final class HostApprovalDialog {
         passwordInput = new EditText(activity);
         passwordInput.setBackground(null);
         passwordInput.setSingleLine(true);
+        passwordInput.setEllipsize(TextUtils.TruncateAt.END);
         passwordInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         passwordInput.setTransformationMethod(PasswordTransformationMethod.getInstance());
         passwordInput.setFilters(new InputFilter[] { new InputFilter.LengthFilter(128) });
@@ -190,8 +193,11 @@ public final class HostApprovalDialog {
         passwordInput.setHint(R.string.device_approval_password_placeholder);
         passwordInput.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_primary));
         passwordInput.setHintTextColor(ContextCompat.getColor(activity, R.color.piulink_text_secondary));
-        passwordInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        passwordInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         passwordInput.setMinHeight(dp(density, 42));
+        passwordInput.setOnFocusChangeListener((v, hasFocus) -> inputBg.setStroke(
+                hasFocus ? Math.max(2, Math.round(2.5f * density)) : Math.max(1, dp(density, 1)),
+                ContextCompat.getColor(activity, hasFocus ? R.color.piulink_focus : R.color.airbuddy_input_rim)));
         passwordInput.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         passwordInput.setOnEditorActionListener((v, actionId, event) -> {
             if (actionId == EditorInfo.IME_ACTION_DONE) {
@@ -209,7 +215,9 @@ public final class HostApprovalDialog {
         togglePasswordButton.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         togglePasswordButton.setTextColor(ContextCompat.getColor(activity, R.color.piulink_blue));
         togglePasswordButton.setGravity(Gravity.CENTER);
-        togglePasswordButton.setPadding(dp(density, 10), dp(density, 8), dp(density, 10), dp(density, 8));
+        togglePasswordButton.setPadding(dp(density, 8), dp(density, 6), dp(density, 8), dp(density, 6));
+        togglePasswordButton.setFocusable(true);
+        togglePasswordButton.setBackgroundResource(R.drawable.bg_dialog_choice);
         togglePasswordButton.setOnClickListener(v -> togglePasswordVisibility());
         FluidMotion.installPressSpring(togglePasswordButton);
         passwordBox.addView(togglePasswordButton, new LinearLayout.LayoutParams(
@@ -219,7 +227,7 @@ public final class HostApprovalDialog {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView trustHintView = new TextView(activity);
-        trustHintView.setText("提示：控制端不保存密码；如需免密重连，请在被控端「安全与已配对设备」中将本设备设为信任。");
+        trustHintView.setText(R.string.device_approval_trust_hint);
         trustHintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         trustHintView.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_secondary));
         LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
@@ -265,12 +273,26 @@ public final class HostApprovalDialog {
         cancelButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
         cancelButton.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         cancelButton.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_primary));
+        StateListDrawable cancelStates = new StateListDrawable();
+        GradientDrawable cancelFocused = new GradientDrawable();
+        cancelFocused.setCornerRadius(dp(density, 12));
+        cancelFocused.setColor(ContextCompat.getColor(activity, R.color.piulink_surface_pressed));
+        cancelFocused.setStroke(Math.max(2, dp(density, 3)),
+                ContextCompat.getColor(activity, R.color.piulink_focus));
+        cancelStates.addState(new int[] { android.R.attr.state_focused }, cancelFocused);
+        GradientDrawable cancelPressed = new GradientDrawable();
+        cancelPressed.setCornerRadius(dp(density, 12));
+        cancelPressed.setColor(ContextCompat.getColor(activity, R.color.piulink_surface_pressed));
+        cancelPressed.setStroke(Math.max(1, dp(density, 1)),
+                ContextCompat.getColor(activity, R.color.airbuddy_glass_rim_strong));
+        cancelStates.addState(new int[] { android.R.attr.state_pressed }, cancelPressed);
         GradientDrawable cancelBg = new GradientDrawable();
         cancelBg.setCornerRadius(dp(density, 12));
         cancelBg.setColor(ContextCompat.getColor(activity, R.color.piulink_surface_secondary));
         cancelBg.setStroke(Math.max(1, dp(density, 1)),
                 ContextCompat.getColor(activity, R.color.airbuddy_input_rim));
-        cancelButton.setBackground(cancelBg);
+        cancelStates.addState(new int[] {}, cancelBg);
+        cancelButton.setBackground(cancelStates);
         cancelButton.setMinHeight(dp(density, 44));
         cancelButton.setMinimumHeight(dp(density, 44));
         cancelButton.setStateListAnimator(null);
@@ -323,8 +345,13 @@ public final class HostApprovalDialog {
         this.listener = listener;
     }
 
+    public void setWaitingForOwner(boolean waiting) {
+        waitingPill.setVisibility(waiting ? View.VISIBLE : View.GONE);
+    }
+
     public void setConnectingMode(boolean connecting, String statusMessage) {
         this.connectingMode = connecting;
+        setWaitingForOwner(true);
         if (connecting) {
             passwordSection.setVisibility(View.GONE);
             updateStatusMessage(statusMessage != null && !statusMessage.trim().isEmpty()

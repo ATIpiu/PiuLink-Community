@@ -338,7 +338,7 @@
     <string name="perf_mode_detail">內容調碼 %1$s</string>
     <string name="invalid_resolution_error">解析度無效（寬高須為 320~8192 之間的偶數）</string>
     <string name="invalid_fps_error">幀率無效（須為 24~240 FPS）</string>
-    <string name="custom_port_invalid_toast">連接埠無效（填 0 恢復預設，或 1024~65535）</string>
+    <string name="custom_port_invalid_toast">連接埠無效（填 0 恢復預設，或 1024~65514）</string>
     <string name="right_dock_config_corrupt">右側捷徑列設定異常，已恢復預設並保留損壞備份</string>
     <string name="right_dock_max_items">最多新增 12 個按鈕</string>
     <string name="right_dock_restored_left_handle">已自動恢復左側懸浮球，避免隱藏所有選單入口</string>
@@ -383,4 +383,14 @@
     <string name="stream_toast_gyro_mouse_on">陀螺儀控鼠 · 已開啟</string>
     <string name="stream_toast_gyro_mouse_off">陀螺儀控鼠 · 已關閉</string>
     <string name="stream_toast_gyro_mouse_unavailable">目前裝置不支援陀螺儀感測器</string>
+    <string name="transfer_permanent_trust_required">請先在電腦端將此裝置設為永久信任，再瀏覽或下載檔案。</string>
+    <string name="joint_upload_sent">電腦端已收到聯合診斷請求。</string>
+    <string name="joint_upload_offline">沒有可用的配對主機位址，已略過電腦端診斷。</string>
+    <string name="joint_upload_failed">電腦端未確認收到診斷請求，請檢查連線。</string>
+    <string name="transfer_session_only">此 Android 版本僅在應用程式執行期間保留檔案傳輸授權。程序結束後需重新授權。</string>
+    <string name="reconnect_quit_confirm">已停止重新連線。要結束主機上本次串流的應用程式嗎？未儲存的進度可能遺失。</string>
+    <string name="reconnect_quit_host">結束主機工作階段</string>
+    <string name="reconnect_leave_only">僅返回</string>
+    <string name="file_send_channel">傳送檔案</string>
+    <string name="file_send_active">正在傳送檔案至電腦</string>
 </resources>

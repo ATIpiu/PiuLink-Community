@@ -129,7 +129,7 @@ public class AbsoluteTouchContext implements TouchContext {
     }
 
     private boolean distanceExceeds(int deltaX, int deltaY, double limit) {
-        return Math.sqrt(Math.pow(deltaX, 2) + Math.pow(deltaY, 2)) > limit;
+        return Math.hypot(deltaX * targetView.getScaleX(), deltaY * targetView.getScaleY()) > limit;
     }
 
     private void updatePosition(int eventX, int eventY) {

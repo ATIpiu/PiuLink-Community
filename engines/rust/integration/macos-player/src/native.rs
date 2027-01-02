@@ -151,6 +151,9 @@ mod ffi {
         pub fn pl_window_is_desktop_mouse_mode(win: *mut c_void) -> bool;
         pub fn pl_window_is_focused(win: *mut c_void) -> bool;
         pub fn pl_window_toggle_fullscreen(win: *mut c_void);
+        pub fn pl_window_set_fullscreen(win: *mut c_void, value: bool);
+        pub fn pl_window_set_compact(win: *mut c_void, value: bool);
+        pub fn pl_window_set_cursor_style(win: *mut c_void, visible: bool, scale: i32);
         pub fn pl_window_toggle_mouse_capture(win: *mut c_void);
         pub fn pl_window_set_view_only(win: *mut c_void, view_only: bool);
         pub fn pl_window_set_capture_system_keys(win: *mut c_void, mode: i32);
@@ -316,6 +319,27 @@ impl NativeWindow {
         {
             let _ = text;
         }
+    }
+
+    pub fn set_fullscreen(&self, value: bool) {
+        #[cfg(target_os = "macos")]
+        unsafe { ffi::pl_window_set_fullscreen(self.raw as *mut std::ffi::c_void, value); }
+        #[cfg(not(target_os = "macos"))]
+        let _ = value;
+    }
+
+    pub fn set_compact(&self, value: bool) {
+        #[cfg(target_os = "macos")]
+        unsafe { ffi::pl_window_set_compact(self.raw as *mut std::ffi::c_void, value); }
+        #[cfg(not(target_os = "macos"))]
+        let _ = value;
+    }
+
+    pub fn set_cursor_style(&self, visible: bool, scale: i32) {
+        #[cfg(target_os = "macos")]
+        unsafe { ffi::pl_window_set_cursor_style(self.raw as *mut std::ffi::c_void, visible, scale); }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (visible, scale);
     }
 
     pub fn toggle_fullscreen(&self) {

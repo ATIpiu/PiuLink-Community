@@ -194,7 +194,15 @@ public final class MobileSettingsOverview extends LinearLayout {
         int pillHeightDp = shortLandscape ? 32 : 36;
         for (int i = 0; i < tabs.length; i++) {
             final FilterTab tab = tabs[i];
-            Button pill = createPillButton(activity.getString(tab.labelRes), 13.5f, pillHeightDp, 8);
+            String tabLabel = activity.getString(tab.labelRes);
+            Button pill = createPillButton(tabLabel, 12.5f, pillHeightDp, 4);
+            pill.setSingleLine(true);
+            pill.setMaxLines(1);
+            pill.setEllipsize(TextUtils.TruncateAt.END);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                pill.setAutoSizeTextTypeUniformWithConfiguration(
+                        10, 13, 1, TypedValue.COMPLEX_UNIT_SP);
+            }
             pill.setOnClickListener(v -> {
                 if (activeFilter != tab) {
                     activeFilter = tab;
@@ -202,7 +210,8 @@ public final class MobileSettingsOverview extends LinearLayout {
                     updateFilterPills();
                 }
             });
-            LayoutParams lp = new LayoutParams(0, -2, 1f);
+            float weight = Math.max(1.0f, Math.min(1.45f, tabLabel.length() / 6.8f));
+            LayoutParams lp = new LayoutParams(0, -2, weight);
             if (i > 0) lp.setMarginStart(dp(2));
             filterBarWrap.addView(pill, lp);
             filterButtons[i] = pill;
@@ -281,19 +290,19 @@ public final class MobileSettingsOverview extends LinearLayout {
         // Inline global virtual-screen default switch
         View[] defaultVirtualRowOut = new View[1];
         defaultVirtualScreenSwitch = addSwitchRow(studioCard, R.string.settings_default_virtual_screen,
-                "连接任意电脑时默认使用虚拟屏，不打扰主机实体屏幕",
+                activity.getString(R.string.settings_default_virtual_screen_sub),
                 MonitorSelection.PREF_GLOBAL_DEFAULT_VIRTUAL_SCREEN, false, true, defaultVirtualRowOut);
         defaultVirtualScreenRow = defaultVirtualRowOut[0];
 
         // Inline Smart Super Display switch (matches master_4 & master_5)
         View[] smartRowOut = new View[1];
         smartDisplaySwitch = addSwitchRow(studioCard, R.string.settings_quick_smart_display,
-                "自动匹配本机屏幕比例，断开串流后恢复电脑原布局",
+                activity.getString(R.string.settings_smart_display_sub),
                 "checkbox_smart_display", true, true, smartRowOut);
         smartDisplayRow = smartRowOut[0];
         View[] portraitRow = new View[1];
         portraitSuperScreenSwitch = addSwitchRow(studioCard, R.string.settings_portrait_super_screen,
-                "竖屏握持时优先请求竖向虚拟屏分辨率（需开启智能超级屏）",
+                activity.getString(R.string.settings_portrait_super_screen_sub),
                 MonitorSelection.PORTRAIT_SUPER_SCREEN, false, true, portraitRow);
         portraitSuperScreenRow = portraitRow[0];
 
@@ -524,7 +533,7 @@ public final class MobileSettingsOverview extends LinearLayout {
         touchSegLabel.setText(R.string.stream_touch_mode);
         touchTitleCol.addView(touchSegLabel, new LayoutParams(-1, -2));
         TextView touchSegSub = label(12f, R.color.piulink_text_secondary);
-        touchSegSub.setText("触控板像笔记本一样滑光标；直接触控指哪点哪");
+        touchSegSub.setText(R.string.settings_touch_mode_sub);
         touchSegSub.setPadding(0, dp(2), dp(8), 0);
         touchTitleCol.addView(touchSegSub, new LayoutParams(-1, -2));
         touchSegWrap.addView(touchTitleCol, new LayoutParams(0, -2, 1));
@@ -550,7 +559,7 @@ public final class MobileSettingsOverview extends LinearLayout {
 
         View[] cursorRowOut = new View[1];
         localCursorSwitch = addSwitchRow(inputCard, R.string.title_checkbox_local_cursor,
-                "在本地直接绘制鼠标指针，大幅降低移动拖尾感",
+                activity.getString(R.string.settings_local_cursor_sub),
                 "checkbox_local_cursor", true, true, cursorRowOut);
         localCursorRow = cursorRowOut[0];
         if (activity.getPackageManager().hasSystemFeature(PackageManager.FEATURE_SENSOR_GYROSCOPE)) {
@@ -588,7 +597,7 @@ public final class MobileSettingsOverview extends LinearLayout {
                 true, true, this::showAccessibilityGuideDialog);
         hwPadValue = addSectionRow(inputCard, R.string.settings_row_external_gamepad, 2, true, open, sections);
         gamepadValue = addSectionRow(inputCard, R.string.settings_row_virtual_gamepad, 4, true, open, sections);
-        addActionRow(inputCard, "更多操控设置", false, false, () -> open.accept(3));
+        addActionRow(inputCard, R.string.settings_more_input, false, false, () -> open.accept(3));
 
         // 3. 外观与体验 (Appearance & Experience)
         appearanceGroup = column();
@@ -622,10 +631,10 @@ public final class MobileSettingsOverview extends LinearLayout {
 
         View[] pipRowOut = new View[1];
         pipSwitch = addSwitchRow(appearanceCard, R.string.settings_row_pip,
-                "切回桌面或回复消息时自动缩成小窗继续保持连接",
+                activity.getString(R.string.settings_pip_sub),
                 "checkbox_enable_pip", true, true, pipRowOut);
         pipRow = pipRowOut[0];
-        addActionRow(appearanceCard, "更多外观设置", false, false, () -> open.accept(6));
+        addActionRow(appearanceCard, R.string.settings_more_appearance, false, false, () -> open.accept(6));
 
         // 4. 音频 (Audio)
         audioGroup = column();
@@ -661,10 +670,10 @@ public final class MobileSettingsOverview extends LinearLayout {
 
         View[] hostAudioRowOut = new View[1];
         hostAudioSwitch = addSwitchRow(audioGamepadCard, R.string.settings_quick_host_audio,
-                "串流时被控电脑扬声器也同步播放声音",
+                activity.getString(R.string.settings_host_audio_sub),
                 "checkbox_host_audio", false, true, hostAudioRowOut);
         hostAudioRow = hostAudioRowOut[0];
-        addActionRow(audioGamepadCard, "更多音频设置", false, false, () -> open.accept(1));
+        addActionRow(audioGamepadCard, R.string.settings_more_audio, false, false, () -> open.accept(1));
 
         // 5. 工具与帮助 (Tools & Help)
         toolsGroup = column();
@@ -675,7 +684,7 @@ public final class MobileSettingsOverview extends LinearLayout {
         autoUnlockValue = addActionRow(toolsCard, R.string.settings_auto_unlock_title, true, true,
                 () -> AutoUnlockDialog.showForSavedHosts(activity, () -> refresh(false)));
         rendezvousValue = addActionRow(toolsCard, R.string.title_rendezvous_servers,
-                "跨网直连时用于协助建立点对点连接的信令节点", true, true,
+                activity.getString(R.string.settings_rendezvous_sub), true, true,
                 () -> RendezvousServersDialog.show(activity, () -> refresh(false)));
         addActionRow(toolsCard, R.string.settings_row_view_logs, false, true,
                 () -> activity.startActivity(new Intent(activity, LogActivity.class)));
@@ -685,7 +694,7 @@ public final class MobileSettingsOverview extends LinearLayout {
                     PiuLinkTransitions.applyModalEnter(activity);
                 });
         addActionRow(toolsCard, R.string.settings_row_tailscale,
-                "通过私有虚拟局域网远程访问不在同一 Wi-Fi 下的电脑", false, true,
+                activity.getString(R.string.settings_tailscale_sub), false, true,
                 () -> TailscaleLauncher.openAppOrPlayStore(activity));
         addActionRow(toolsCard, R.string.settings_connection_guide, false, true,
                 () -> activity.startActivity(new Intent(activity, SetupActivity.class)));
@@ -1303,6 +1312,14 @@ public final class MobileSettingsOverview extends LinearLayout {
                 HudPreferences.setEnabled(store, next);
             } else if (StreamLayout.BAR.equals(prefKey)) {
                 StreamLayout.syncBarEnabled(store, next);
+            } else if ("checkbox_auto_bitrate".equals(prefKey)) {
+                SharedPreferences.Editor editor = store.edit().putBoolean(prefKey, next);
+                if (!next) {
+                    int currentBitrate = PreferenceConfiguration.readPreferences(activity).bitrate;
+                    int clamped = Math.max(BITRATE_MIN_KBPS, Math.min(BITRATE_MAX_KBPS, currentBitrate));
+                    editor.putInt("seekbar_bitrate_kbps", clamped);
+                }
+                editor.apply();
             } else {
                 store.edit().putBoolean(prefKey, next).apply();
             }
@@ -1573,16 +1590,16 @@ public final class MobileSettingsOverview extends LinearLayout {
         box.addView(times, new LayoutParams(-2, -2));
         box.addView(hInput, new LayoutParams(0, -2, 1f));
 
-        new android.app.AlertDialog.Builder(activity)
-                .setTitle("自定义分辨率")
-                .setMessage("输入偶数宽高（宽 320–8192，高 240–8192）")
+        new TouchDialog(activity)
+                .setTitle(R.string.settings_custom_res_title)
+                .setMessage(R.string.settings_custom_res_message)
                 .setView(box)
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(android.R.string.ok, (d, which) -> {
                     String candidate = wInput.getText().toString().trim() + "x" + hInput.getText().toString().trim();
                     if (PreferenceConfiguration.parseResolutionString(candidate) == null) {
                         android.widget.Toast.makeText(activity,
-                                "请输入偶数宽高（宽 320–8192，高 240–8192）",
+                                R.string.settings_custom_res_message,
                                 android.widget.Toast.LENGTH_SHORT).show();
                         return;
                     }

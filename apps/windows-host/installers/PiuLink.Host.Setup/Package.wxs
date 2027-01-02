@@ -74,11 +74,12 @@
                   ExeCommand="&quot;[System64Folder]pnputil.exe&quot; /remove-device &quot;ROOT\PIULINKVIRTUALMICROPHONE\0000&quot;"
                   Execute="commit" Impersonate="no" Return="ignore" />
     <?endif?>
-    <?if $(var.BundleVirtualDisplay) = 1 ?>
+    <!-- Runtime installation also creates this PiuLink-owned node. -->
     <Property Id="PIULINK_DISPLAY_DEVICE_NAME">
       <RegistrySearch Id="OwnedDisplayDeviceName" Root="HKLM" Key="SYSTEM\CurrentControlSet\Enum\ROOT\DISPLAY\PIULINK"
                       Name="FriendlyName" Type="raw" Bitness="always64" />
     </Property>
+    <?if $(var.BundleVirtualDisplay) = 1 ?>
     <CustomAction Id="InstallBundledVirtualDisplay" Directory="INSTALLFOLDER"
                   ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-install-display [ProductCode]"
                   Execute="deferred" Impersonate="no" Return="ignore" />
@@ -88,10 +89,10 @@
     <CustomAction Id="CommitBundledVirtualDisplay" Directory="INSTALLFOLDER"
                   ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-commit-display [ProductCode]"
                   Execute="commit" Impersonate="no" Return="ignore" />
+    <?endif?>
     <CustomAction Id="RemoveOwnedVirtualDisplay" Directory="System64Folder"
                   ExeCommand="&quot;[System64Folder]pnputil.exe&quot; /remove-device &quot;ROOT\DISPLAY\PIULINK&quot;"
                   Execute="commit" Impersonate="no" Return="ignore" />
-    <?endif?>
     <?if $(var.BundleVirtualSpeaker) = 1 ?>
     <CustomAction Id="InstallBundledVirtualSpeaker" Directory="INSTALLFOLDER"
                   ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-install-speaker [ProductCode]"
@@ -102,10 +103,10 @@
     <CustomAction Id="CommitBundledVirtualSpeaker" Directory="INSTALLFOLDER"
                   ExeCommand="&quot;[INSTALLFOLDER]PiuLink.Host.exe&quot; --msi-commit-speaker [ProductCode]"
                   Execute="commit" Impersonate="no" Return="ignore" />
+    <?endif?>
     <CustomAction Id="RemoveOwnedVirtualSpeaker" Directory="System64Folder"
                   ExeCommand="&quot;[System64Folder]pnputil.exe&quot; /remove-device &quot;ROOT\PIULINKVIRTUALSPEAKER\0000&quot;"
                   Execute="commit" Impersonate="no" Return="ignore" />
-    <?endif?>
     <?if $(var.ShareEnabled) = 1 ?>
     <?if $(var.PublicPreview) = 1 ?>
     <?define ShareRegistrationReturn = "ignore" ?>
@@ -133,8 +134,15 @@
     <CustomAction Id="CleanupLegacyPiuLinkServiceOnInstall" Directory="INSTALLFOLDER"
                   ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand JABpAHAAPQAoAGcAcAAgACcASABLAEwATQA6AFwAUwBZAFMAVABFAE0AXABDAHUAcgByAGUAbgB0AEMAbwBuAHQAcgBvAGwAUwBlAHQAXABTAGUAcgB2AGkAYwBlAHMAXABTAHUAbgBzAGgAaQBuAGUAUwBlAHIAdgBpAGMAZQAnACAALQBFAEEAIAAwACkALgBJAG0AYQBnAGUAUABhAHQAaAAKAGkAZgAoACQAaQBwACkAewAKACAAIAAkAGkAcAA9AFsARQBuAHYAaQByAG8AbgBtAGUAbgB0AF0AOgA6AEUAeABwAGEAbgBkAEUAbgB2AGkAcgBvAG4AbQBlAG4AdABWAGEAcgBpAGEAYgBsAGUAcwAoACQAaQBwAC4AVAByAGkAbQAoACkAKQAKACAAIAAkAHEAPQBbAGMAaABhAHIAXQAzADQACgAgACAAaQBmACgAJABpAHAALgBTAHQAYQByAHQAcwBXAGkAdABoACgAJABxACkAKQB7ACAAJABlAHgAZQA9ACQAaQBwAC4AUwB1AGIAcwB0AHIAaQBuAGcAKAAxACkALgBTAHAAbABpAHQAKAAkAHEAKQBbADAAXQAgAH0ACgAgACAAZQBsAHMAZQBpAGYAKAAkAGkAcAAgAC0AbQBhAHQAYwBoACAAJwBeACgALgArAD8AXAAuAGUAeABlACkAKAA/ADoAXABzAHwAJAApACcAKQB7ACAAJABlAHgAZQA9ACQAbQBhAHQAYwBoAGUAcwBbADEAXQAgAH0ACgAgACAAZQBsAHMAZQAgAHsAIAAkAGUAeABlAD0AJABpAHAAIAB9AAoAIAAgACQAcgBvAG8AdABzAD0AQAAoACgASgBvAGkAbgAtAFAAYQB0AGgAIAAkAGUAbgB2ADoAUAByAG8AZwByAGEAbQBGAGkAbABlAHMAIAAnAEEAVABJAFAAaQB1ACAATABhAGIAcwBcAFAAaQB1AEwAaQBuAGsAIABIAG8AcwB0ACcAKQApAAoAIAAgACQAaQBuAHMAdAA9AFsARQBuAHYAaQByAG8AbgBtAGUAbgB0AF0AOgA6AEMAdQByAHIAZQBuAHQARABpAHIAZQBjAHQAbwByAHkACgAgACAAaQBmACgAJABpAG4AcwB0ACkAewAgACQAcgBvAG8AdABzACsAPQAkAGkAbgBzAHQAIAB9AAoAIAAgACQAbwBrAD0AJABmAGEAbABzAGUACgAgACAAdAByAHkAewAKACAAIAAgACAAJABmAHUAbABsAD0AWwBJAE8ALgBQAGEAdABoAF0AOgA6AEcAZQB0AEYAdQBsAGwAUABhAHQAaAAoACQAZQB4AGUAKQAKACAAIAAgACAAZgBvAHIAZQBhAGMAaAAoACQAcgAgAGkAbgAgACQAcgBvAG8AdABzACkAewAKACAAIAAgACAAIAAgAGkAZgAoACQAcgApAHsACgAgACAAIAAgACAAIAAgACAAJABwAHIAZQBmAGkAeAA9AFsASQBPAC4AUABhAHQAaABdADoAOgBHAGUAdABGAHUAbABsAFAAYQB0AGgAKAAkAHIAKQAuAFQAcgBpAG0ARQBuAGQAKAAnAFwAJwApACsAJwBcACcACgAgACAAIAAgACAAIAAgACAAaQBmACgAJABmAHUAbABsAC4AUwB0AGEAcgB0AHMAVwBpAHQAaAAoACQAcAByAGUAZgBpAHgALABbAFMAdAByAGkAbgBnAEMAbwBtAHAAYQByAGkAcwBvAG4AXQA6ADoATwByAGQAaQBuAGEAbABJAGcAbgBvAHIAZQBDAGEAcwBlACkAKQB7ACAAJABvAGsAPQAkAHQAcgB1AGUAOwAgAGIAcgBlAGEAawAgAH0ACgAgACAAIAAgACAAIAB9AAoAIAAgACAAIAB9AAoAIAAgAH0AYwBhAHQAYwBoAHsAfQAKACAAIABpAGYAKAAkAG8AawApAHsACgAgACAAIAAgAHMAYwAuAGUAeABlACAAcwB0AG8AcAAgAFMAdQBuAHMAaABpAG4AZQBTAGUAcgB2AGkAYwBlACAAfAAgAE8AdQB0AC0ATgB1AGwAbAAKACAAIAAgACAAZgBvAHIAKAAkAGkAPQAwADsAIAAkAGkAIAAtAGwAdAAgADQAMAA7ACAAJABpACsAKwApAHsAIAAkAHMAPQBHAGUAdAAtAFMAZQByAHYAaQBjAGUAIABTAHUAbgBzAGgAaQBuAGUAUwBlAHIAdgBpAGMAZQAgAC0ARQBBACAAMAA7ACAAaQBmACgALQBuAG8AdAAgACQAcwAgAC0AbwByACAAJABzAC4AUwB0AGEAdAB1AHMAIAAtAGUAcQAgACcAUwB0AG8AcABwAGUAZAAnACkAewBiAHIAZQBhAGsAfQA7ACAAUwB0AGEAcgB0AC0AUwBsAGUAZQBwACAALQBNAGkAbABsAGkAcwBlAGMAbwBuAGQAcwAgADUAMAAwACAAfQAKACAAIAAgACAAcwBjAC4AZQB4AGUAIABkAGUAbABlAHQAZQAgAFMAdQBuAHMAaABpAG4AZQBTAGUAcgB2AGkAYwBlACAAfAAgAE8AdQB0AC0ATgB1AGwAbAAKACAAIAAgACAAZgBvAHIAKAAkAGkAPQAwADsAIAAkAGkAIAAtAGwAdAAgADIAMAA7ACAAJABpACsAKwApAHsAIABpAGYAKAAtAG4AbwB0ACAAKABHAGUAdAAtAFMAZQByAHYAaQBjAGUAIABTAHUAbgBzAGgAaQBuAGUAUwBlAHIAdgBpAGMAZQAgAC0ARQBBACAAMAApACkAewBiAHIAZQBhAGsAfQA7ACAAUwB0AGEAcgB0AC0AUwBsAGUAZQBwACAALQBNAGkAbABsAGkAcwBlAGMAbwBuAGQAcwAgADUAMAAwACAAfQAKACAAIAB9AAoAfQA="
                   Execute="deferred" Impersonate="no" Return="ignore" />
+    <?if $(var.RustEngine) = 1 ?>
+    <!-- Use the interactive user's state after the watchdog and its child have
+         stopped, while the worker executable still exists. Keep failed journals. -->
+    <CustomAction Id="RecoverPiuLinkWorkerState" Directory="ENGINEFOLDER"
+                  ExeCommand="&quot;[ENGINEFOLDER]piulink-stream-host.exe&quot; --recover-worker-state"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
+    <?endif?>
     <CustomAction Id="CleanupPiuLinkDisplayRecoveryOnUninstall" Directory="System64Folder"
-                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoP -W Hidden -C &quot;$r=Join-Path $env:LOCALAPPDATA 'PiuLink'; foreach($d in 'DisplayRecovery','RustAudioRecovery','TerminalHistory'){ri (Join-Path $r $d) -Rec -Fo -EA 0}; ri (Join-Path $r 'RustHost\*.log') -Fo -EA 0; if((Test-Path -LiteralPath $r) -and -not (gci -LiteralPath $r -Force -EA 0)){ri -LiteralPath $r -Fo -EA 0}&quot;"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoP -W Hidden -C &quot;$r=Join-Path $env:LOCALAPPDATA 'PiuLink'; ri (Join-Path $r 'TerminalHistory') -Rec -Fo -EA 0; ri (Join-Path $r 'RustHost\*.log') -Fo -EA 0; if((Test-Path -LiteralPath $r) -and -not (gci -LiteralPath $r -Force -EA 0)){ri -LiteralPath $r -Fo -EA 0}&quot;"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
     <CustomAction Id="CleanupPiuLinkHostUserDataOnUninstall" Directory="System64Folder"
                   ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoP -W Hidden -C &quot;$r=Join-Path $env:LOCALAPPDATA 'PiuLink'; ri (Join-Path $r 'RustHost') -Rec -Fo -EA 0; if((Test-Path -LiteralPath $r) -and -not (gci -LiteralPath $r -Force -EA 0)){ri -LiteralPath $r -Fo -EA 0}&quot;"
@@ -176,9 +184,9 @@
       <?endif?>
       <Custom Action="InstallBundledVirtualDisplay" After="RollbackBundledVirtualDisplay" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
       <Custom Action="CommitBundledVirtualDisplay" After="InstallBundledVirtualDisplay" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
+      <?endif?>
       <Custom Action="RemoveOwnedVirtualDisplay" Before="InstallFinalize"
               Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND PIULINK_DISPLAY_DEVICE_NAME=&quot;PiuLink Virtual Display&quot;" />
-      <?endif?>
       <?if $(var.BundleVirtualSpeaker) = 1 ?>
       <?if $(var.BundleVirtualDisplay) = 1 ?>
       <Custom Action="RollbackBundledVirtualSpeaker" After="CommitBundledVirtualDisplay" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
@@ -189,9 +197,9 @@
       <?endif?>
       <Custom Action="InstallBundledVirtualSpeaker" After="RollbackBundledVirtualSpeaker" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
       <Custom Action="CommitBundledVirtualSpeaker" After="InstallBundledVirtualSpeaker" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
+      <?endif?>
       <Custom Action="RemoveOwnedVirtualSpeaker" Before="InstallFinalize"
               Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
-      <?endif?>
       <?if $(var.ShareEnabled) = 1 ?>
       <?if $(var.PublicPreview) = 1 ?>
       <Custom Action="RegisterPiuLinkShareTarget" After="InstallFiles" Condition="NOT (REMOVE~=&quot;ALL&quot;) AND PIULINK_REGISTER_SHARE&lt;&gt;&quot;0&quot;" />
@@ -200,7 +208,12 @@
       <?endif?>
       <Custom Action="UnregisterPiuLinkShareTarget" Before="RemoveFiles" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <?endif?>
+      <?if $(var.RustEngine) = 1 ?>
+      <Custom Action="StopPiuLinkHostOnUninstall" Before="RecoverPiuLinkWorkerState" Condition="Installed AND REMOVE=&quot;ALL&quot;" />
+      <Custom Action="RecoverPiuLinkWorkerState" Before="RemoveFiles" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <?else?>
       <Custom Action="StopPiuLinkHostOnUninstall" Before="RemoveFiles" Condition="Installed AND REMOVE=&quot;ALL&quot;" />
+      <?endif?>
       <Custom Action="CleanupPiuLinkHostMachineStartupOnUninstall" Before="RemoveFiles" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="CleanupPiuLinkStartupOnUninstall" Before="RemoveFiles" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="CleanupPiuLinkServiceResidualOnUninstall" After="StopPiuLinkHostOnUninstall" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />

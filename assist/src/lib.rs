@@ -115,6 +115,14 @@ pub mod client {
         stream.set_read_timeout(Some(Duration::from_secs(30)))?;
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
         let (mut ws, _) = client_tls(req, stream)?;
+        // Keep the handshake timeout short, then allow the relay's code and
+        // confirmation windows (600 s and 120 s) plus transport slack.
+        let wait = Some(Duration::from_secs(if path == "user" { 615 } else { 135 }));
+        match ws.get_mut() {
+            MaybeTlsStream::Plain(s) => s.set_read_timeout(wait)?,
+            MaybeTlsStream::Rustls(s) => s.get_mut().set_read_timeout(wait)?,
+            _ => return Err("不支持的协助连接类型".into()),
+        }
         ws.set_config(|c| {
             c.max_message_size = Some(2048);
             c.max_frame_size = Some(2048)

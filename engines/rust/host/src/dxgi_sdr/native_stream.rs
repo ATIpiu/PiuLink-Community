@@ -21,7 +21,7 @@ use std::{
 };
 use windows::core::Interface;
 use windows::Win32::Graphics::{
-    Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN},
+    Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
     Direct3D11::*,
     Dxgi::Common::*,
     Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, DXGI_OUTPUT_DESC},
@@ -29,7 +29,7 @@ use windows::Win32::Graphics::{
 };
 
 // DESCRIBE precedes codec negotiation. Check for a working native RFI path
-// on the default capture adapter; each live encoder checks its own codec caps.
+// on an NVIDIA adapter; each live encoder checks its own codec caps.
 pub fn probe_invalidation() -> Result<()> {
     probe(0, false, false, true)
 }
@@ -250,14 +250,75 @@ fn probe_amf(codec: u32, main10: bool) -> Result<()> {
     Ok(())
 }
 
+fn nvenc_probe_adapter() -> Result<windows::Win32::Graphics::Dxgi::IDXGIAdapter1> {
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
+    let mut selected = None;
+    for index in 0.. {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else { break };
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { continue };
+        if desc.VendorId != 0x10de {
+            continue;
+        }
+        let has_output = unsafe { adapter.EnumOutputs(0) }.is_ok();
+        if has_output || selected.is_none() {
+            selected = Some(adapter);
+        }
+        if has_output {
+            break;
+        }
+    }
+    selected.context("no NVIDIA DXGI adapter found for NVENC probe")
+}
+
+#[test]
+#[ignore = "requires an NVIDIA adapter with H.264 NVENC"]
+fn rejected_ultrawide_resize_preserves_active_nvenc_output() -> Result<()> {
+    let adapter = nvenc_probe_adapter()?;
+    let mut device = None;
+    unsafe {
+        D3D11CreateDevice(
+            &adapter, D3D_DRIVER_TYPE_UNKNOWN, Default::default(), Default::default(),
+            None, D3D11_SDK_VERSION, Some(&mut device), None, None,
+        )?;
+    }
+    let device = device.context("missing NVENC test device")?;
+    let make = |width, format| super::gpu::texture(&device, &D3D11_TEXTURE2D_DESC {
+        Width: width, Height: 240, Format: format, ArraySize: 1, MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        ..Default::default()
+    });
+    let color = Colorspace::from_client(2, 0, false);
+    let surface = make(320, DXGI_FORMAT_NV12)?;
+    let old = make(320, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+    let mut converter = Converter::with_texture(&old, 320, 240, color, 0., 0, Some(&surface))?;
+    let mut encoder = Encoder::open(&surface, &Settings {
+        codec: 0, width: 320, height: 240, numerator: 30, denominator: 1,
+        kbps: 3000, refs: 0, color: desktop_codec_color(color), options: configured_tuning(),
+    })?;
+    converter.render(&old, 0)?;
+    assert!(encoder.encode(1, true)?.1);
+    let width = 5120.max(encoder.max_encode_dimensions().0 + 2);
+    let wide = make(width, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+    let next = make(width, DXGI_FORMAT_NV12)?;
+    let reason = encoder.reconfigure_resolution(width, 240, Some(&next)).unwrap_err();
+    converter.fit_local_input(&wide, &surface, 1, color, 0., 0)?;
+    converter.render(&wide, 0)?;
+    let frame = encoder.encode(2, true)?;
+    assert!(frame.1 && !frame.0.is_empty());
+    eprintln!("Resize rejected: {reason}, fallback IDR {} bytes", frame.0.len());
+    Ok(())
+}
+
 fn probe(codec: u32, main10: bool, chroma444: bool, invalidation: bool) -> Result<()> {
     let (format, rows) = surface_format(main10, chroma444);
+    let adapter = nvenc_probe_adapter()?;
     let mut device = None;
     let mut surface = None;
     unsafe {
         D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
+            &adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
             Default::default(),
             Default::default(),
             None,
@@ -267,7 +328,7 @@ fn probe(codec: u32, main10: bool, chroma444: bool, invalidation: bool) -> Resul
             None,
         )?;
         device
-            .context("missing default D3D11 device")?
+            .context("missing NVIDIA D3D11 device")?
             .CreateTexture2D(
                 &D3D11_TEXTURE2D_DESC {
                     Width: 320,
@@ -1358,6 +1419,11 @@ pub fn stream_with_backend(args: &[String], backend: NativeBackend) -> Result<()
                                         }
                                     }
                                     }
+                                    // A failed reconfiguration keeps the old encoder surface, but
+                                    // capture has already switched to the new input dimensions.
+                                    converter.fit_local_input(
+                                        &texture, &_surface, rows, color, white, rotation,
+                                    )?;
                                 }
                                 converter.render(&texture, slice)?;
                                 local.lost_since = None;

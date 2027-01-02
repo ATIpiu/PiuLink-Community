@@ -134,7 +134,7 @@ public final class NativeTunnel {
     }
 
     public static String checkUpdate(String channel, String installedVersion) throws IOException {
-        return nativeCheckUpdate(channel, installedVersion);
+        return nativeCheckUpdate(channel, installedVersion, PiuLinkRustBridge.updateCache().getAbsolutePath());
     }
 
     public static String verifyUpdateCatalog(
@@ -142,7 +142,15 @@ public final class NativeTunnel {
             byte[] sigBytes,
             String channel,
             String installedVersion) throws IOException {
-        return nativeVerifyUpdateCatalog(catalogBytes, sigBytes, channel, installedVersion);
+        return nativeVerifyUpdateCatalog(catalogBytes, sigBytes, channel, installedVersion,
+                PiuLinkRustBridge.updateCache().getAbsolutePath(), "", "", "");
+    }
+
+    public static String verifyDownloadedUpdate(byte[] catalogBytes, byte[] sigBytes, String channel,
+            String installedVersion, String stagedFileName, String version, String sha256) throws IOException {
+        if (stagedFileName == null || stagedFileName.isEmpty()) throw new IOException("Missing staged installer");
+        return nativeVerifyUpdateCatalog(catalogBytes, sigBytes, channel, installedVersion,
+                PiuLinkRustBridge.updateCache().getAbsolutePath(), stagedFileName, version, sha256);
     }
 
     public static String prepareConfirmedUpdate(
@@ -171,12 +179,16 @@ public final class NativeTunnel {
     private static native String nativePeerAddress(long handle);
     private static native String nativeStatsJson(long handle);
     private static native void nativeDestroy(long handle);
-    private static native String nativeCheckUpdate(String channel, String installedVersion) throws IOException;
+    private static native String nativeCheckUpdate(String channel, String installedVersion, String cacheDir) throws IOException;
     private static native String nativeVerifyUpdateCatalog(
             byte[] catalogBytes,
             byte[] sigBytes,
             String channel,
-            String installedVersion) throws IOException;
+            String installedVersion,
+            String cacheDir,
+            String stagedFileName,
+            String version,
+            String sha256) throws IOException;
     private static native String nativePrepareConfirmedUpdate(
             String channel,
             String installedVersion,

@@ -279,11 +279,10 @@ fn run_sequence(credential: Zeroizing<String>) {
         ) {
             continue;
         }
-        if !send_with_transient_retry(
-            || crate::input::send_secure_text(&credential),
-            "credential input",
-        ) {
-            continue;
+        // A failed write can include a partial credential. Never append a retry.
+        if crate::input::send_secure_text(&credential).is_err() {
+            eprintln!("Auto-unlock: input incomplete, cancelling this request");
+            return;
         }
         thread::sleep(Duration::from_millis(180));
         if !can_auto_unlock() {

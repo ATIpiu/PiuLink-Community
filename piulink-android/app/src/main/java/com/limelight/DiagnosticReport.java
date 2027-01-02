@@ -49,6 +49,7 @@ public final class DiagnosticReport {
     private static final Pattern SCRUB_PATH = Pattern.compile("(?i)(?:[a-z]:[/\\\\]users[/\\\\]|/Users/|/home/|/data/user/\\d+/|/storage/emulated/\\d+/)[^\\s\"'<>]+");
     private static final Set<String> ALLOWED_EVENTS = new HashSet<>(Arrays.asList(
             "diag.snapshot", "diag.start",
+            "stream.hud.detailed_log_started", "stream.hud.detailed_log_stopped", "stream.hud.detailed_stats",
             "legacy.debug", "legacy.error", "legacy.message", "legacy.severe", "legacy.warning",
             "p2p.connected", "p2p.ice_failed", "p2p.relay_fallback", "p2p.stun_failed",
             "pair.completed", "pair.failed", "pair.rejected", "pair.started",
@@ -223,7 +224,8 @@ public final class DiagnosticReport {
         for (int i = Math.max(0, files.length - 2); i < files.length; i++) {
             if (!files[i].getName().matches("piulink-android-[0-9]{8}-[0-9]+\\.jsonl")) continue;
             try (RandomAccessFile file = new RandomAccessFile(files[i], "r")) {
-                int size = (int)Math.min(file.length(), 65536);
+                // Preserve room for disconnects before a burst of telemetry.
+                int size = (int)Math.min(file.length(), 256 * 1024);
                 long start = file.length() - size;
                 file.seek(start);
                 byte[] tail = new byte[size];
@@ -312,9 +314,11 @@ public final class DiagnosticReport {
         }
         // 3) Fill remaining slots up to 72 with up to 16 newest INFO/DEBUG context events.
         int routineAdded = 0;
+        int hudAdded = 0;
         for (int i = recent.size() - 1; i >= 0 && selected.size() < maxRecent; i--) {
             if (selected.contains(i)) continue;
             String c = recent.get(i).optString("code", "");
+            if ("stream.hud.detailed_stats".equals(c) && ++hudAdded > 3) continue;
             if ("legacy.message".equals(c)) {
                 if (routineAdded >= 16) continue;
                 routineAdded++;
@@ -628,51 +632,93 @@ public final class DiagnosticReport {
      * send a lightweight `POST /v1/diagnostics/upload` signal carrying the same correlationId
      * so both client and host diagnostics are uploaded together.
      */
+    static java.util.Set<com.limelight.nvstream.http.ComputerDetails.AddressTuple> diagnosticRoutes(
+            com.limelight.nvstream.http.ComputerDetails pc,
+            com.limelight.nvstream.http.ComputerDetails.AddressTuple tunnel) {
+        java.util.Set<com.limelight.nvstream.http.ComputerDetails.AddressTuple> routes = new java.util.LinkedHashSet<>();
+        for (com.limelight.nvstream.http.ComputerDetails.AddressTuple route :
+                new com.limelight.nvstream.http.ComputerDetails.AddressTuple[] {
+                        tunnel, pc.activeAddress, pc.localAddress, pc.manualAddress,
+                        pc.remoteAddress, pc.ipv6Address }) {
+            if (route == null || route.address == null || route.address.trim().isEmpty()
+                    || route.port <= 0 || route.port > 65535) continue;
+            if (route != tunnel && com.limelight.nvstream.http.ComputerDetails.isLoopbackAddress(route.address)) continue;
+            String clean = com.limelight.utils.NetHelper.stripIpv6Zone(route.address);
+            if (!clean.isEmpty()) routes.add(new com.limelight.nvstream.http.ComputerDetails.AddressTuple(clean, route.port));
+        }
+        return routes;
+    }
+
+    interface DiagnosticTransport {
+        JSONObject request(JSONObject rpc) throws Exception;
+    }
+
+    static boolean signalDiagnosticHost(String address, int port, byte[] pin, String receiptId,
+            long remainingMs, DiagnosticTransport transport) {
+        if (remainingMs < 2000 || pin == null || pin.length == 0 || port < 1 || port > 65535
+                || receiptId == null || receiptId.isEmpty()) return false;
+        try {
+            JSONObject body = new JSONObject()
+                    .put("correlationId", receiptId).put("clientPlatform", "android")
+                    .put("clientReportId", receiptId).put("reason", "user_diagnostic_upload");
+            JSONObject rpc = new JSONObject()
+                    .put("host", address).put("port", port).put("method", "POST")
+                    .put("path", "/v1/diagnostics/upload").put("body", body.toString())
+                    .put("timeoutMs", Math.min(4000, remainingMs))
+                    .put("contentType", "application/json")
+                    .put("serverCertDerB64", android.util.Base64.encodeToString(pin, android.util.Base64.NO_WRAP));
+            JSONObject reply = transport.request(rpc);
+            if (reply.optInt("status", 0) != 200) return false;
+            JSONObject ack = new JSONObject(reply.getString("body"));
+            return ack.optBoolean("accepted", false) && receiptId.equals(ack.optString("correlationId"))
+                    && (!ack.has("ok") || ack.optBoolean("ok", false));
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     private static void triggerJointHostUploadAsync(Context ctx, String receiptId) {
         if (ctx == null || receiptId == null || receiptId.isEmpty()) return;
         final Context appCtx = ctx.getApplicationContext();
+        final long deadline = android.os.SystemClock.elapsedRealtime() + 20000;
+        android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+        java.util.concurrent.atomic.AtomicBoolean delivered = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.function.IntConsumer notify = message -> {
+            if (delivered.compareAndSet(false, true))
+                android.widget.Toast.makeText(appCtx, message, android.widget.Toast.LENGTH_LONG).show();
+        };
+        Runnable timeout = () -> notify.accept(R.string.joint_upload_failed);
+        ui.postDelayed(timeout, 20000);
         Thread t = new Thread(() -> {
             com.limelight.computers.ComputerDatabaseManager db = null;
+            int result = R.string.joint_upload_offline;
             try {
                 db = new com.limelight.computers.ComputerDatabaseManager(appCtx);
-                java.util.List<com.limelight.nvstream.http.ComputerDetails> pcs = db.getAllComputers();
-                for (com.limelight.nvstream.http.ComputerDetails pc : pcs) {
+                hostLoop: for (com.limelight.nvstream.http.ComputerDetails pc : db.getAllComputers()) {
                     if (pc == null || pc.serverCert == null) continue;
-                    com.limelight.nvstream.http.ComputerDetails.AddressTuple addr =
-                            pc.activeAddress != null ? pc.activeAddress
-                                    : (pc.localAddress != null ? pc.localAddress : pc.manualAddress);
-                    if (addr == null || addr.address == null || addr.address.trim().isEmpty()) continue;
-                    String cleanHost = com.limelight.utils.NetHelper.stripIpv6Zone(addr.address);
-                    int port = com.limelight.piulink.access.DeviceAccessFlow.companionPort(appCtx, pc.uuid, cleanHost);
-                    try {
-                        JSONObject body = new JSONObject();
-                        body.put("correlationId", receiptId);
-                        body.put("clientPlatform", "android");
-                        body.put("clientReportId", receiptId);
-                        body.put("reason", "user_diagnostic_upload");
-
-                        JSONObject rpc = new JSONObject();
-                        rpc.put("host", cleanHost);
-                        rpc.put("port", port);
-                        rpc.put("method", "POST");
-                        rpc.put("path", "/v1/diagnostics/upload");
-                        rpc.put("body", body.toString());
-                        rpc.put("contentType", "application/json");
-                        rpc.put("serverCertDerB64", android.util.Base64.encodeToString(
-                                pc.serverCert.getEncoded(), android.util.Base64.NO_WRAP));
-
-                        JSONObject res = com.limelight.piulink.PiuLinkRustBridge.invoke("companionHttpsRequest", rpc);
-                        if (res.optInt("status", 0) == 200) {
-                            LimeLog.infoEvent("diag.joint_upload", "diagnostics",
-                                    "主机端已收到联合日志上传信号: correlation=" + receiptId, null, null);
-                            break;
+                    com.limelight.nvstream.http.ComputerDetails.AddressTuple tunnel =
+                            com.limelight.computers.DirectInviteTunnel.preferred(appCtx, pc.uuid);
+                    for (com.limelight.nvstream.http.ComputerDetails.AddressTuple route : diagnosticRoutes(pc, tunnel)) {
+                        result = R.string.joint_upload_failed;
+                        long remaining = deadline - android.os.SystemClock.elapsedRealtime();
+                        if (remaining < 2000 || delivered.get()) break hostLoop;
+                        int port = com.limelight.piulink.access.DeviceAccessFlow.companionPort(
+                                appCtx, pc.uuid, route.address, route.port);
+                        if (signalDiagnosticHost(route.address, port, pc.serverCert.getEncoded(), receiptId,
+                                remaining, rpc -> com.limelight.piulink.PiuLinkRustBridge.invoke("companionHttpsRequest", rpc))) {
+                            result = R.string.joint_upload_sent;
+                            break hostLoop;
                         }
-                    } catch (Exception ignored) {
-                        // Host offline or older host without /v1/diagnostics/upload; skip quietly.
                     }
                 }
             } catch (Exception ignored) {
+                result = R.string.joint_upload_failed;
             } finally {
+                final int message = result;
+                ui.post(() -> {
+                    ui.removeCallbacks(timeout);
+                    notify.accept(message);
+                });
                 if (db != null) {
                     try { db.close(); } catch (Exception ignored) { }
                 }

@@ -21,18 +21,98 @@ pub struct CompanionProbeResult {
     pub fingerprint: String,
 }
 
+#[derive(Debug)]
+pub struct CompanionHttpStatusError {
+    pub status: u16,
+    pub first_line: String,
+}
+
+impl std::fmt::Display for CompanionHttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Companion GET /v1/displays rejected (HTTP {}): {}",
+            self.status, self.first_line
+        )
+    }
+}
+
+impl std::error::Error for CompanionHttpStatusError {}
+
+/// Formats a host and port as `host:port` for IPv4/hostnames and `[host]:port` for IPv6 literals.
+pub fn format_host_port(host: &str, port: u16) -> String {
+    let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if bare.contains(':') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    }
+}
+
+/// Parses `host`, `host:port`, `[ipv6]`, or `[ipv6]:port` while rejecting raw invite URLs / `#`
+/// fragments without echoing any secret fragment in error messages.
+pub fn parse_host_and_optional_port(raw: &str) -> Result<(String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Host must be non-empty.");
+    }
+    if trimmed.contains("://") || trimmed.contains('#') {
+        bail!("Do not pass raw invite URLs to probe; provide a saved host UUID, hostname, or IP address.");
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ipv6, tail)) = rest.split_once(']') else {
+            bail!("Invalid bracketed IPv6 address.");
+        };
+        let ipv6 = ipv6.trim();
+        if ipv6.is_empty() {
+            bail!("Host must be non-empty.");
+        }
+        if tail.is_empty() {
+            return Ok((ipv6.to_string(), None));
+        }
+        let Some(port_str) = tail.strip_prefix(':') else {
+            bail!("Invalid trailing characters after bracketed IPv6 address.");
+        };
+        let port: u16 = port_str
+            .parse()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| anyhow::anyhow!("Port must be between 1 and 65535."))?;
+        return Ok((ipv6.to_string(), Some(port)));
+    }
+    if trimmed.matches(':').count() == 1 {
+        let (host_part, port_str) = trimmed.rsplit_once(':').unwrap();
+        let host_part = host_part.trim();
+        if host_part.is_empty() {
+            bail!("Host must be non-empty.");
+        }
+        let port: u16 = port_str
+            .trim()
+            .parse()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| anyhow::anyhow!("Port must be between 1 and 65535."))?;
+        return Ok((host_part.to_string(), Some(port)));
+    }
+    Ok((trimmed.to_string(), None))
+}
+
 pub(crate) fn connect_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
     let trimmed = host.trim();
+    if trimmed.contains("://") || trimmed.contains('#') {
+        bail!("Do not pass raw invite URLs as Companion host addresses.");
+    }
     let unbracketed = trimmed
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
+    let display_ep = format_host_port(unbracketed, port);
     let addrs: Vec<_> = (unbracketed, port)
         .to_socket_addrs()
-        .with_context(|| format!("resolve Companion address {host}:{port}"))?
+        .with_context(|| format!("resolve Companion address {display_ep}"))?
         .collect();
     if addrs.is_empty() {
-        bail!("no socket addresses resolved for Companion at {host}:{port}");
+        bail!("no socket addresses resolved for Companion at {display_ep}");
     }
     let mut last_err = None;
     for addr in addrs {
@@ -43,8 +123,8 @@ pub(crate) fn connect_with_timeout(host: &str, port: u16, timeout: Duration) -> 
     }
     Err(last_err
         .map(anyhow::Error::from)
-        .unwrap_or_else(|| anyhow::anyhow!("failed to connect to Companion at {host}:{port}")))
-        .with_context(|| format!("connect to Companion at {host}:{port}"))
+        .unwrap_or_else(|| anyhow::anyhow!("failed to connect to Companion at {display_ep}")))
+        .with_context(|| format!("connect to Companion at {display_ep}"))
 }
 
 /// Connects to a PiuLink Host Companion server via TCP Marker `0x02` and reads
@@ -54,7 +134,13 @@ pub fn probe_companion_fingerprint(
     port: u16,
     timeout: Duration,
 ) -> Result<CompanionProbeResult> {
-    let mut stream = connect_with_timeout(host, port, timeout)?;
+    let (clean_host, inline_port) = parse_host_and_optional_port(host)?;
+    let effective_port = if port == DEFAULT_COMPANION_PORT {
+        inline_port.unwrap_or(port)
+    } else {
+        port
+    };
+    let mut stream = connect_with_timeout(&clean_host, effective_port, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     stream.write_all(&[MARKER_FINGERPRINT])?;
@@ -68,11 +154,30 @@ pub fn probe_companion_fingerprint(
     if fp.len() != 64 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("invalid Companion fingerprint returned: {fp}");
     }
+    let formatted_host = if clean_host.contains(':') {
+        format!("[{clean_host}]")
+    } else {
+        clean_host
+    };
     Ok(CompanionProbeResult {
-        host: host.to_string(),
-        port,
+        host: formatted_host,
+        port: effective_port,
         fingerprint: fp,
     })
+}
+
+fn read_unexpected_http_status_from_binary_stream<R: Read>(stream: &mut R) -> String {
+    let mut rest = [0u8; 124];
+    let n = stream.read(&mut rest).unwrap_or(0);
+    let mut full = Vec::with_capacity(4 + n);
+    full.extend_from_slice(b"HTTP");
+    full.extend_from_slice(&rest[..n]);
+    String::from_utf8_lossy(&full)
+        .lines()
+        .next()
+        .unwrap_or("HTTP error")
+        .trim()
+        .to_string()
 }
 
 /// Connects to a PiuLink Host Companion server via TCP Marker `0x03` and decodes
@@ -92,6 +197,10 @@ pub fn fetch_companion_displays(
     stream
         .read_exact(&mut len_buf)
         .context("read Companion inventory length prefix")?;
+    if &len_buf == b"HTTP" {
+        let status_line = read_unexpected_http_status_from_binary_stream(&mut stream);
+        bail!("Companion binary Marker 0x03 rejected with {status_line}");
+    }
     let len = u32::from_be_bytes(len_buf) as usize;
     if len == 0 || len > 1024 * 1024 {
         bail!("unexpected Companion inventory payload size: {len}");
@@ -104,7 +213,7 @@ pub fn fetch_companion_displays(
     CompanionInventory::from_json(&raw)
 }
 
-fn fp_bytes_to_hex(fp: &[u8; 32]) -> String {
+pub(crate) fn fp_bytes_to_hex(fp: &[u8; 32]) -> String {
     let mut out = String::with_capacity(64);
     for b in fp {
         use std::fmt::Write;
@@ -133,8 +242,9 @@ pub fn fetch_companion_displays_http_mtls(
         .context("init Companion HTTP mTLS connection")?;
     let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
 
+    let host_hdr = format_host_port(host, port);
     let req = format!(
-        "GET /v1/displays HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+        "GET /v1/displays HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n"
     );
     tls.write_all(req.as_bytes())?;
     tls.flush()?;
@@ -172,9 +282,13 @@ pub fn fetch_companion_displays_http_mtls(
         .position(|w| w == b"\r\n\r\n")
         .context("Companion HTTP /v1/displays missing header separator")?;
     let head = String::from_utf8_lossy(&resp[..pos]);
-    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
-        let first_line = head.lines().next().unwrap_or("empty response");
-        bail!("Companion GET /v1/displays rejected: {first_line}");
+    let status = parse_http_status_code(&head);
+    if status != 200 {
+        let first_line = head.lines().next().unwrap_or("empty response").to_string();
+        return Err(anyhow::Error::new(CompanionHttpStatusError {
+            status,
+            first_line,
+        }));
     }
     let raw = String::from_utf8(resp[pos + 4..].to_vec())
         .context("Companion /v1/displays body is not valid UTF-8")?;
@@ -207,6 +321,10 @@ pub fn fetch_companion_displays_mtls(
     let mut len_buf = [0u8; 4];
     tls.read_exact(&mut len_buf)
         .context("read mTLS Companion inventory length prefix")?;
+    if &len_buf == b"HTTP" {
+        let status_line = read_unexpected_http_status_from_binary_stream(&mut tls);
+        bail!("Companion mTLS Marker 0x03 rejected with {status_line}");
+    }
     let len = u32::from_be_bytes(len_buf) as usize;
     if len == 0 || len > 1024 * 1024 {
         bail!("unexpected mTLS Companion inventory payload size: {len}");
@@ -216,6 +334,49 @@ pub fn fetch_companion_displays_mtls(
         .context("read mTLS Companion inventory payload")?;
     let raw = String::from_utf8(body).context("mTLS Companion inventory is not valid UTF-8")?;
     CompanionInventory::from_json(&raw)
+}
+
+/// Queries Companion display inventory preferring standard pinned mTLS HTTP `GET /v1/displays`
+/// (supported natively across Windows, macOS, and Linux hosts).
+///
+/// - If the host speaks HTTP and explicitly rejects client authorization (`401`/`403`), fails
+///   immediately without sending a binary `0x03` frame onto an HTTP-only mTLS server (preventing
+///   the cross-platform `:48011` read timeout hang).
+/// - Otherwise falls back with a bounded timeout to binary mTLS Marker `0x03` for legacy hosts.
+pub fn fetch_companion_displays_prefer_http_mtls(
+    host: &str,
+    port: u16,
+    identity: &crate::gamestream::ClientIdentity,
+    pinned_fp: [u8; 32],
+    timeout: Duration,
+) -> Result<CompanionInventory> {
+    match fetch_companion_displays_http_mtls(host, port, identity, pinned_fp, timeout) {
+        Ok(inv) => Ok(inv),
+        Err(http_err) => {
+            if let Some(status_err) = http_err.downcast_ref::<CompanionHttpStatusError>() {
+                if matches!(status_err.status, 401 | 403) {
+                    return Err(http_err).context(
+                        "client certificate is not paired/authorized on remote Companion; run Authorize & Connect first",
+                    );
+                }
+            }
+            // Do not attempt a second full timeout if TLS pinning itself failed or connection was refused.
+            let msg = format!("{http_err:#}");
+            if msg.contains("UnknownIssuer")
+                || msg.contains("InvalidCertificate")
+                || msg.contains("Connection refused")
+            {
+                return Err(http_err);
+            }
+            let fallback_timeout = timeout.min(Duration::from_millis(1500));
+            fetch_companion_displays_mtls(host, port, identity, pinned_fp, fallback_timeout)
+                .map_err(|legacy_err| {
+                    anyhow::anyhow!(
+                        "display query failed (HTTP mTLS: {http_err:#}; Marker 0x03 fallback: {legacy_err:#})"
+                    )
+                })
+        }
+    }
 }
 
 /// Calls Companion pinned mTLS `POST /v1/displays/select` with `accessPermit` (aligned with
@@ -253,12 +414,49 @@ pub fn prepare_host_display_select(
         return Ok(None);
     };
 
-    // 2. Pick target display from Companion inventory strictly over pinned mTLS (HTTP /v1/displays -> mTLS 0x03)
-    let inv = fetch_companion_displays_http_mtls(host, companion_port, identity, pinned_fp, timeout)
-        .or_else(|err| {
-            eprintln!("warn: GET /v1/displays failed on {host}:{companion_port}: {err:#}");
-            fetch_companion_displays_mtls(host, companion_port, identity, pinned_fp, timeout)
-        })?;
+    prepare_display_with_permit(
+        host, companion_port, identity, pinned_fp, preferred_display_id,
+        smart_super_screen, &permit, timeout,
+    )
+}
+
+/// Consume the permit from the same device access exchange. A one-time
+/// approval or invite cannot be replayed by opening a second exchange.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_display_with_permit(
+    host: &str,
+    companion_port: u16,
+    identity: &crate::gamestream::ClientIdentity,
+    pinned_fp: [u8; 32],
+    preferred_display_id: Option<&str>,
+    smart_super_screen: bool,
+    permit: &str,
+    timeout: Duration,
+) -> Result<Option<String>> {
+    prepare_display_with_takeover(host, companion_port, identity, pinned_fp,
+        preferred_display_id, smart_super_screen, permit, timeout, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_display_with_takeover(
+    host: &str,
+    companion_port: u16,
+    identity: &crate::gamestream::ClientIdentity,
+    pinned_fp: [u8; 32],
+    preferred_display_id: Option<&str>,
+    smart_super_screen: bool,
+    permit: &str,
+    timeout: Duration,
+    replace_session: bool,
+) -> Result<Option<String>> {
+    // 2. Pick target display from Companion inventory strictly over pinned mTLS (HTTP /v1/displays -> bounded mTLS 0x03)
+    let inv = fetch_companion_displays_prefer_http_mtls(
+        host,
+        companion_port,
+        identity,
+        pinned_fp,
+        timeout,
+    )?;
     let chosen = preferred_display_id
         .and_then(|id| inv.displays.iter().find(|d| d.device_id == id))
         .or_else(|| inv.displays.iter().find(|d| d.is_selected && !d.is_virtual))
@@ -270,13 +468,10 @@ pub fn prepare_host_display_select(
     };
 
     let request_id = uuid::Uuid::new_v4().to_string();
-    let body = serde_json::to_vec(&serde_json::json!({
-        "deviceId": disp.device_id,
-        "exclusive": false,
-        "smartSuperScreen": smart_super_screen,
-        "requestId": request_id,
-        "accessPermit": permit,
-    }))?;
+    let request = display_selection_body(
+        &disp.device_id, &request_id, permit, smart_super_screen, replace_session,
+    );
+    let body = serde_json::to_vec(&request)?;
 
     // 3. POST /v1/displays/select over pinned Companion mTLS (48011)
     let mut tcp = connect_with_timeout(host, companion_port, timeout)?;
@@ -332,38 +527,104 @@ pub fn prepare_host_display_select(
     Ok(Some(request_id))
 }
 
-/// Switches active host display by capture index over pinned Companion mTLS `/v1/displays/select`.
+fn display_selection_body(
+    device_id: &str,
+    request_id: &str,
+    permit: &str,
+    smart_super_screen: bool,
+    replace_session: bool,
+) -> serde_json::Value {
+    let mut request = serde_json::json!({
+        "deviceId": device_id,
+        "exclusive": false,
+        "requestId": request_id,
+        "accessPermit": permit,
+    });
+    // macOS uses a strict Selection schema for macos:<CGDirectDisplayID>
+    // and rejects this optional extension even when its value is false.
+    if !device_id.starts_with("macos:") {
+        request["smartSuperScreen"] = smart_super_screen.into();
+    }
+    if replace_session {
+        request["replaceSession"] = true.into();
+    }
+    request
+}
+
+#[test]
+fn macos_display_selection_uses_only_supported_fields() {
+    let body = display_selection_body("macos:27", "request", "permit", false, false);
+    assert_eq!(body, serde_json::json!({
+        "deviceId":"macos:27", "exclusive":false, "requestId":"request", "accessPermit":"permit"
+    }));
+    let linux = display_selection_body("linux-x11-DP-1", "request", "permit", true, false);
+    assert_eq!(linux["smartSuperScreen"], true);
+    assert!(linux.get("replaceSession").is_none());
+}
+
+/// The launch request ID owns the live capture. A display change cannot
+/// request another launch permit or supersede the current lease.
 pub fn select_host_display_by_index(
     host: &str,
     companion_port: u16,
     identity: &crate::gamestream::ClientIdentity,
     pinned_fp: [u8; 32],
-    device_key: &crate::device_access::DeviceKey,
+    prepared_request_id: Option<&str>,
     display_index: i32,
     timeout: Duration,
 ) -> Result<String> {
-    let inv = fetch_companion_displays_http_mtls(host, companion_port, identity, pinned_fp, timeout)
-        .or_else(|_| fetch_companion_displays_mtls(host, companion_port, identity, pinned_fp, timeout))?;
+    let inv = fetch_companion_displays_prefer_http_mtls(
+        host,
+        companion_port,
+        identity,
+        pinned_fp,
+        timeout,
+    )?;
     let target = inv
         .displays
         .iter()
         .find(|d| i32::try_from(d.capture_index).ok() == Some(display_index))
         .or_else(|| usize::try_from(display_index).ok().and_then(|i| inv.displays.get(i)))
         .ok_or_else(|| anyhow::anyhow!("remote display index {display_index} not found"))?;
-    let device_id = target.device_id.clone();
-    prepare_host_display_select(
-        host,
-        companion_port,
-        identity,
-        pinned_fp,
-        device_key,
-        Some(&device_id),
-        false,
-        None,
-        timeout,
-    )?
-    .ok_or_else(|| anyhow::anyhow!("host did not authorize display switch"))?;
-    Ok(device_id)
+    let session = prepared_request_id.filter(|s| !s.is_empty()).context("missing display lease")?;
+    let body = serde_json::to_vec(&serde_json::json!({
+        "sessionId": session, "action": "capture", "key": target.device_id,
+    }))?;
+    let (status, _, bytes) = mtls_http_request(
+        host, companion_port, identity, pinned_fp, "POST", "/v1/displays/session", Some(&body), timeout,
+    )?;
+    if status != 200 {
+        bail!("Companion live display switch rejected (HTTP {status})");
+    }
+    let response = serde_json::from_slice(&bytes)?;
+    if !capture_confirmed(&response, target.session_output_key.as_deref(), &target.name, target.is_virtual) {
+        bail!("host did not confirm requested capture");
+    }
+    Ok(target.device_id.clone())
+}
+
+fn capture_confirmed(reply: &serde_json::Value, key: Option<&str>, name: &str, virtual_output: bool) -> bool {
+    let Some(outputs) = reply["outputs"].as_array() else { return false };
+    let mut matching = outputs.iter().filter(|row| {
+        row["virtual"].as_bool() == Some(virtual_output) && match key.filter(|s| !s.is_empty()) {
+            Some(key) => row["key"].as_str().is_some_and(|k| k.eq_ignore_ascii_case(key)),
+            None => !name.is_empty() && row["name"].as_str() == Some(name),
+        }
+    });
+    matching.next().is_some_and(|row| row["active"] == true && row["capture"] == true)
+        && matching.next().is_none()
+        && outputs.iter().filter(|row| row["capture"] == true).count() == 1
+}
+
+#[test]
+fn capture_acknowledgement_requires_one_matching_active_screen() {
+    let row = serde_json::json!({"key":"p1", "active":true, "capture":true, "virtual":false});
+    let one = serde_json::json!({"outputs":[row]});
+    assert!(capture_confirmed(&one, Some("P1"), "", false));
+    assert!(!capture_confirmed(&one, Some("p2"), "", false));
+    assert!(!capture_confirmed(&one, Some("p1"), "", true));
+    let duplicate = serde_json::json!({"outputs":[row,row]});
+    assert!(!capture_confirmed(&duplicate, Some("p1"), "", false));
 }
 
 // ===== Bidirectional File Transfer (Companion mTLS) =====
@@ -441,7 +702,7 @@ fn find_header_value<'a>(header_text: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-fn mtls_http_request(
+pub(crate) fn mtls_http_request(
     host: &str,
     port: u16,
     identity: &crate::gamestream::ClientIdentity,
@@ -482,6 +743,12 @@ fn mtls_http_request(
         match tls.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
+                if path == "/v1/displays/clipboard" && resp.len() + n > 2 * 1024 * 1024 {
+                    bail!("oversized clipboard response");
+                }
+                if path == "/v1/displays/session" && resp.len() + n > 256 * 1024 {
+                    bail!("oversized display session response");
+                }
                 resp.extend_from_slice(&chunk[..n]);
                 if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
                     let header_str = String::from_utf8_lossy(&resp[..pos]);
@@ -852,6 +1119,26 @@ pub fn upload_transfer_file(
     local_path: &Path,
     timeout: Duration,
 ) -> Result<UploadTransferResult> {
+    upload_transfer_file_with_port_map(
+        host,
+        companion_port,
+        identity,
+        pinned_fp,
+        local_path,
+        timeout,
+        |p| p,
+    )
+}
+
+pub fn upload_transfer_file_with_port_map(
+    host: &str,
+    companion_port: u16,
+    identity: &crate::gamestream::ClientIdentity,
+    pinned_fp: [u8; 32],
+    local_path: &Path,
+    timeout: Duration,
+    map_transfer_port: impl FnOnce(u16) -> u16,
+) -> Result<UploadTransferResult> {
     let meta = fs::symlink_metadata(local_path)
         .with_context(|| format!("stat local file {}", local_path.display()))?;
     if meta.file_type().is_symlink() {
@@ -914,8 +1201,9 @@ pub fn upload_transfer_file(
     }
 
     // 2. Connect via pinned mTLS to host transfer port and transmit PIULINK1 header + payload
+    let effective_transfer_port = map_transfer_port(reply.port);
     let header_bytes = encode_transfer_v1_header(&device_id, &reply.token, &file_name, size)?;
-    let mut tcp = connect_with_timeout(host, reply.port, timeout)?;
+    let mut tcp = connect_with_timeout(host, effective_transfer_port, timeout)?;
     let io_timeout = timeout.max(Duration::from_secs(120));
     tcp.set_read_timeout(Some(io_timeout))?;
     tcp.set_write_timeout(Some(io_timeout))?;
@@ -957,7 +1245,7 @@ pub fn upload_transfer_file(
         local_path: local_path.to_string_lossy().to_string(),
         file_name,
         size_bytes: size,
-        transfer_port: reply.port,
+        transfer_port: effective_transfer_port,
     })
 }
 
@@ -1018,9 +1306,26 @@ pub fn upload_dropped_transfer_file(
     drop_ny: f32,
     timeout: Duration,
 ) -> Result<UploadTransferResult> {
+    upload_dropped_transfer_file_with_port_map(
+        host, companion_port, identity, pinned_fp, local_path, drop_nx, drop_ny, timeout, |p| p,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn upload_dropped_transfer_file_with_port_map(
+    host: &str,
+    companion_port: u16,
+    identity: &crate::gamestream::ClientIdentity,
+    pinned_fp: [u8; 32],
+    local_path: &Path,
+    drop_nx: f32,
+    drop_ny: f32,
+    timeout: Duration,
+    map_port: impl Fn(u16) -> u16,
+) -> Result<UploadTransferResult> {
     let has_coords = (0.0..=1.0).contains(&drop_nx) && (0.0..=1.0).contains(&drop_ny);
     if !has_coords {
-        return upload_transfer_file(host, companion_port, identity, pinned_fp, local_path, timeout);
+        return upload_transfer_file_with_port_map(host, companion_port, identity, pinned_fp, local_path, timeout, map_port);
     }
 
     match upload_transfer_file_v2(
@@ -1032,13 +1337,14 @@ pub fn upload_dropped_transfer_file(
         drop_nx,
         drop_ny,
         timeout,
+        &map_port,
     ) {
         Ok(res) => Ok(res),
         Err(v2_err) => {
             crate::append_client_log(&format!(
                 "drop-upload PIULINK2 failed ({v2_err}), falling back to PIULINK1"
             ));
-            upload_transfer_file(host, companion_port, identity, pinned_fp, local_path, timeout)
+            upload_transfer_file_with_port_map(host, companion_port, identity, pinned_fp, local_path, timeout, map_port)
         }
     }
 }
@@ -1053,6 +1359,7 @@ fn upload_transfer_file_v2(
     drop_nx: f32,
     drop_ny: f32,
     timeout: Duration,
+    map_port: impl FnOnce(u16) -> u16,
 ) -> Result<UploadTransferResult> {
     let meta = fs::symlink_metadata(local_path)
         .with_context(|| format!("stat local file {}", local_path.display()))?;
@@ -1124,7 +1431,8 @@ fn upload_transfer_file_v2(
         drop_ny,
         transfer_id,
     )?;
-    let mut tcp = connect_with_timeout(host, reply.port, timeout)?;
+    let transfer_port = map_port(reply.port);
+    let mut tcp = connect_with_timeout(host, transfer_port, timeout)?;
     let io_timeout = timeout.max(Duration::from_secs(120));
     tcp.set_read_timeout(Some(io_timeout))?;
     tcp.set_write_timeout(Some(io_timeout))?;
@@ -1188,7 +1496,7 @@ fn upload_transfer_file_v2(
         local_path: local_path.to_string_lossy().to_string(),
         file_name,
         size_bytes: size,
-        transfer_port: reply.port,
+        transfer_port,
     })
 }
 
@@ -1236,5 +1544,40 @@ mod transfer_tests {
         assert_eq!(sanitize_download_filename("../../etc/passwd"), "passwd");
         assert_eq!(sanitize_download_filename("C:\\Users\\a\\report.pdf"), "report.pdf");
         assert_eq!(sanitize_download_filename(".."), "download.bin");
+    }
+
+    #[test]
+    fn parses_host_and_optional_port_and_rejects_invite_secrets() {
+        assert_eq!(
+            parse_host_and_optional_port("127.0.0.1:48011").unwrap(),
+            ("127.0.0.1".to_string(), Some(48011))
+        );
+        assert_eq!(
+            parse_host_and_optional_port("192.168.1.8").unwrap(),
+            ("192.168.1.8".to_string(), None)
+        );
+        assert_eq!(
+            parse_host_and_optional_port("[::1]:48011").unwrap(),
+            ("::1".to_string(), Some(48011))
+        );
+        assert_eq!(
+            parse_host_and_optional_port("[::1]").unwrap(),
+            ("::1".to_string(), None)
+        );
+        assert_eq!(
+            parse_host_and_optional_port("::1").unwrap(),
+            ("::1".to_string(), None)
+        );
+        assert_eq!(format_host_port("::1", 48011), "[::1]:48011");
+        assert_eq!(format_host_port("127.0.0.1", 48011), "127.0.0.1:48011");
+
+        let err = parse_host_and_optional_port(
+            "https://47.93.41.226:8443/piulink/join#TOP_SECRET_FRAGMENT_123",
+        )
+        .unwrap_err();
+        assert!(
+            !err.to_string().contains("TOP_SECRET_FRAGMENT_123"),
+            "error must never echo secret fragment: {err}"
+        );
     }
 }

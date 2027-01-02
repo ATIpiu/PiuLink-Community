@@ -59,7 +59,7 @@ import {
   BUTTON_ACTION_RELEASE
 } from '../service/streaming/MoonBridge';
 import { SuperCmd, NvHttp } from '../service/streaming/NvHttp';
-import { VirtualKey, KeyAction, sendShortcutKeys } from '../service/customkey/CustomKeyTypes';
+import { VirtualKey, KeyAction, CustomKeyDef, createDefaultKeyDef, KeyboardAction, MouseButtonAction, sendShortcutKeys } from '../service/customkey/CustomKeyTypes';
 import { pointer } from '@kit.InputKit';
 import { InputInterceptorService } from '../service/input/InputInterceptorService';
 import { PreferencesUtil } from '../utils/PreferencesUtil';
@@ -378,6 +378,7 @@ struct StreamPage {
   @State touchPassthrough: boolean = false;
   /** 虚拟手柄缩放比例 */
   @State controllerScaleValue: number = 1.0;
+  @State controllerMirrorX: boolean = false;
   /** 虚拟手柄透明度 */
   @State controllerOpacityValue: number = 0.75;
   /** 双指缩放模式开关（启用后触摸用于缩放/平移，不发送给远端） */
@@ -1168,7 +1169,7 @@ struct StreamPage {
     }
   }
 
-  private onPageHide(): void {
+  private onStreamPageHidden(): void {
     this.stopDetailedHudLogging();
   }
 
@@ -2082,6 +2083,7 @@ struct StreamPage {
       onControllerOpacityChange: (opacity: number) => {
         this.controllerOpacityValue = opacity;
         VirtualControllerOverlay.saveOpacity(opacity);
+        PreferencesUtil.put(SettingsKeys.OSC_OPACITY, Math.round(opacity * 100)).catch(() => {});
       },
       onControllerScaleChange: (scale: number) => {
         this.controllerScaleValue = scale;
@@ -2280,7 +2282,10 @@ struct StreamPage {
       onResetGamepadPosition: () => {
         this.resetGamepadLayout();
       },
-      onApplyGamepadPreset: (presetId: string) => {
+      onApplyGamepadPreset: (presetId: string, mirrorX: boolean) => {
+        this.controllerMirrorX = mirrorX;
+        PreferencesUtil.put('piulink.controller.mirrorX', mirrorX).catch(() => {});
+        if (!this.viewModel.showController) this.viewModel.toggleController();
         const label = presetId === 'builtin_gamepad_1' ? '紧凑布局'
           : (presetId === 'builtin_gamepad_2' ? '左手模式' : '标准布局');
         ToastQueue.show({ message: `已应用手柄预设 · ${label}`, duration: 1600 });
@@ -2726,8 +2731,12 @@ struct StreamPage {
     this.gamepadOffsetY = 0;
     this.controllerScaleValue = 1.0;
     this.controllerOpacityValue = 0.75;
+    this.controllerMirrorX = false;
+    PreferencesUtil.put('piulink.controller.mirrorX', false).catch(() => {});
+    VirtualControlPresetStore.setActiveId('gamepad', 'builtin_gamepad_0').catch(() => {});
     VirtualControllerOverlay.saveScale(1.0);
     VirtualControllerOverlay.saveOpacity(0.75);
+    PreferencesUtil.put(SettingsKeys.OSC_OPACITY, Math.round(0.75 * 100)).catch(() => {});
     const saved = await this.saveGamepadLayout();
     ToastQueue.show({
       message: saved ? '虚拟手柄位置与外观已重置' : '虚拟手柄布局保存失败，请重试',
@@ -2902,6 +2911,37 @@ struct StreamPage {
     const parsed = parseKeysPresetData(target.data);
     if (!parsed) return;
 
+    // Keep the user's current layout intact when they try a built-in preset.
+    const buttons: CustomKeyDef[] = [];
+    for (const source of parsed.buttons) {
+      const key = createDefaultKeyDef();
+      key.label = source.label;
+      key.xPercent = source.xRatio;
+      key.yPercent = source.yRatio;
+      key.width = source.sizeVp;
+      key.height = source.sizeVp;
+      if (source.mouseButton !== undefined && source.mouseButton >= 1 && source.mouseButton <= 5) {
+        key.action = { type: 'mouse', button: source.mouseButton } as MouseButtonAction;
+      } else if (source.vk !== undefined && source.vk > 0 && source.vk <= 255) {
+        key.action = { type: 'keyboard', vk: source.vk } as KeyboardAction;
+      } else {
+        continue;
+      }
+      buttons.push(key);
+    }
+    if (buttons.length > 0) {
+      const profileName = 'PiuLink · ' + target.name;
+      if (!(await CustomKeyStore.switchProfile(profileName))) {
+        if (!(await CustomKeyStore.createProfile(profileName))) {
+          ToastQueue.show({ message: '无法保存按键预设', duration: 1800 });
+          return;
+        }
+        await CustomKeyStore.saveKeys(buttons);
+      }
+      this.customKeyEditMode = false;
+      this.customKeyProfileVersion++;
+      this.setCustomKeysVisible(true);
+    }
     this.showVirtualWasd = parsed.wasdEnabled;
     PreferencesUtil.put('piulink.virtualWasd.visible', parsed.wasdEnabled).catch(() => {});
     this.cameraLookZoneConfig = parsed.cameraLookZone;
@@ -3592,7 +3632,10 @@ struct StreamPage {
       this.cursorScalePercent = this.clampCursorScale(savedCursorScale);
       this.useVirtualKeyboard = await PreferencesUtil.get<boolean>(SettingsKeys.ENABLE_ONSCREEN_KEYBOARD, false);
       this.controllerScaleValue = await VirtualControllerOverlay.loadScale();
-      this.controllerOpacityValue = await VirtualControllerOverlay.loadOpacity();
+      const oldOpacity = await VirtualControllerOverlay.loadOpacity();
+      const savedOpacity = await PreferencesUtil.get<number>(SettingsKeys.OSC_OPACITY, Math.round(oldOpacity * 100));
+      this.controllerOpacityValue = Math.max(0.1, Math.min(1, savedOpacity / 100));
+      this.controllerMirrorX = await PreferencesUtil.get<boolean>('piulink.controller.mirrorX', false);
       await this.gamepadManager.reloadSettings();
 
       // 配置 ESC 菜单按键（可替换为 F1/F12/~ 等）
@@ -4902,6 +4945,30 @@ struct StreamPage {
         })
       }
 
+      // UU 风格右半屏 3D 视角滑动区（位于虚拟按键与 WASD 摇杆下方，右侧按键可正常点击，空白区滑动旋转视角）
+      if (this.viewModel.isConnected && (this.showCameraLookZone || this.cameraLookZoneEditMode) && !this.showStreamReport) {
+        RightCameraLookZone({
+          editMode: this.cameraLookZoneEditMode,
+          inputEnabled: !this.menuMouseSuspended && !this.hotkeyHelpVisible && !this.rightDockEditorOpen && !this.wasdEditMode && !this.customKeyEditMode && this.streamWindowFocused,
+          config: this.cameraLookZoneConfig,
+          onMouseMove: (dx: number, dy: number): void => {
+            MoonBridge.sendMouseMove(dx, dy);
+          },
+          onMouseButton: (button: number, isDown: boolean): void => {
+            MoonBridge.sendMouseButton(isDown ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, button);
+          },
+          onConfigChange: (cfg: CameraLookZoneConfig): void => {
+            this.cameraLookZoneConfig = cfg;
+          },
+          onExitEditMode: (): void => {
+            this.cameraLookZoneEditMode = false;
+            saveCameraLookZoneConfig(this.cameraLookZoneConfig).catch(() => {});
+            ToastQueue.show({ message: '3D 视角滑动区已保存', duration: 1500 });
+          }
+        })
+          .zIndex(this.cameraLookZoneEditMode ? 30 : 0)
+      }
+
       // 虚拟控制器层（动态避让底部快捷键栏与安全区，支持偏移与可视化编辑）
       if (this.viewModel.isConnected && this.viewModel.showController) {
         Stack() {
@@ -4909,6 +4976,7 @@ struct StreamPage {
             touchPassthrough: $touchPassthrough,
             allowUnderlyingTouch: this.gameLookMode || this.isDs5TouchMode(this.viewModel.touchMode),
             controllerScale: $controllerScaleValue,
+            mirrorX: this.controllerMirrorX,
             controllerOpacity: $controllerOpacityValue,
             onlyL3R3: this.viewModel.inputSettings?.onlyL3R3 ?? false,
             showGuideButton: this.viewModel.inputSettings?.showGuideButton ?? true,
@@ -4953,30 +5021,6 @@ struct StreamPage {
       if (this.viewModel.isConnected && this.isDs5TouchMode(this.viewModel.touchMode) &&
         this.ds5TouchIndicators.length > 0) {
         this.Ds5TouchpadFeedbackOverlay()
-      }
-
-      // UU 风格右半屏 3D 视角滑动区（位于虚拟按键与 WASD 摇杆下方，右侧按键可正常点击，空白区滑动旋转视角）
-      if (this.viewModel.isConnected && (this.showCameraLookZone || this.cameraLookZoneEditMode) && !this.showStreamReport) {
-        RightCameraLookZone({
-          editMode: this.cameraLookZoneEditMode,
-          inputEnabled: !this.menuMouseSuspended && !this.hotkeyHelpVisible && !this.rightDockEditorOpen && !this.wasdEditMode && !this.customKeyEditMode && this.streamWindowFocused,
-          config: this.cameraLookZoneConfig,
-          onMouseMove: (dx: number, dy: number): void => {
-            MoonBridge.sendMouseMove(dx, dy);
-          },
-          onMouseButton: (button: number, isDown: boolean): void => {
-            MoonBridge.sendMouseButton(isDown ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, button);
-          },
-          onConfigChange: (cfg: CameraLookZoneConfig): void => {
-            this.cameraLookZoneConfig = cfg;
-          },
-          onExitEditMode: (): void => {
-            this.cameraLookZoneEditMode = false;
-            saveCameraLookZoneConfig(this.cameraLookZoneConfig).catch(() => {});
-            ToastQueue.show({ message: '3D 视角滑动区已保存', duration: 1500 });
-          }
-        })
-          .zIndex(this.cameraLookZoneEditMode ? 30 : 0)
       }
 
       // 自定义按键覆盖层
@@ -5245,7 +5289,7 @@ struct StreamPage {
     })
     .hideTitleBar(true)
     .onShown(() => this.onPageShow())
-    .onHidden(() => this.onPageHide())
+    .onHidden(() => this.onStreamPageHidden())
     .onBackPressed(() => this.onBackPress())
   }
 
@@ -5487,6 +5531,7 @@ struct StreamPage {
             .onChange((val: number) => {
               this.controllerOpacityValue = Math.round(val) / 100;
               VirtualControllerOverlay.saveOpacity(this.controllerOpacityValue);
+              PreferencesUtil.put(SettingsKeys.OSC_OPACITY, Math.round(this.controllerOpacityValue * 100)).catch(() => {});
             })
           Text(`${Math.round(this.controllerOpacityValue * 100)}%`)
             .fontSize(11).fontColor('#94B7FF').width(38).textAlign(TextAlign.End)

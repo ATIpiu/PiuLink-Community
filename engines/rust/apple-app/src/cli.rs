@@ -584,6 +584,11 @@ pub(crate) fn probe_target_json(raw_target: &str) -> Result<(bool, serde_json::V
         return Err("Pass host[:port] only (raw invite URLs are not accepted by probe).".into());
     }
     let (host, port) = parse_probe_host_port(trimmed)?;
+    let target = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
     use std::net::ToSocketAddrs as _;
     let start = std::time::Instant::now();
     let resolved = (host.as_str(), port)
@@ -594,20 +599,20 @@ pub(crate) fn probe_target_json(raw_target: &str) -> Result<(bool, serde_json::V
         Some(addr) => match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
             Ok(_) => {
                 let ms = start.elapsed().as_millis().max(1) as u64;
-                (true, Some(ms), format!("Reached {host}:{port} in {ms} ms."))
+                (true, Some(ms), format!("Reached {target} in {ms} ms."))
             }
-            Err(err) => (false, None, format!("Could not reach {host}:{port}: {err}")),
+            Err(err) => (false, None, format!("Could not reach {target}: {err}")),
         },
         None => (
             false,
             None,
-            format!("Could not resolve target host '{host}'."),
+            format!("Could not resolve target host '{target}'."),
         ),
     };
     Ok((
         reachable,
         json!({
-            "target": format!("{host}:{port}"),
+            "target": target,
             "isReachable": reachable,
             "latencyMs": rtt_ms,
             "detail": detail,
@@ -703,7 +708,7 @@ const SKILL_TARGETS: &[(&str, [&str; 2])] = &[
     ("gemini", [".gemini", "skills"]),
 ];
 
-pub(crate) fn build_skill_status_json() -> Result<serde_json::Value, String> {
+pub(crate) fn build_skill_status_json(redact_home: bool) -> Result<serde_json::Value, String> {
     let home = user_home_dir().ok_or_else(|| "Unable to resolve user HOME directory.".to_string())?;
     let items: Vec<_> = SKILL_TARGETS
         .iter()
@@ -717,7 +722,11 @@ pub(crate) fn build_skill_status_json() -> Result<serde_json::Value, String> {
                 });
             json!({
                 "agent": name,
-                "path": skill_path.display().to_string(),
+                "path": if redact_home {
+                    format!("~/{}/{}/piulink-diagnose/SKILL.md", rel[0], rel[1])
+                } else {
+                    skill_path.display().to_string()
+                },
                 "installed": installed,
                 "upToDate": up_to_date,
             })
@@ -748,7 +757,7 @@ fn skill_cmd(mut args: Vec<String>, as_json: bool) -> Result<u8, String> {
             Ok(0)
         }
         "status" => {
-            let payload = build_skill_status_json()?;
+            let payload = build_skill_status_json(false)?;
             if as_json {
                 println!(
                     "{}",
@@ -1156,6 +1165,23 @@ pub fn run_cli(raw_args: &[String]) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipv6_probe_target_round_trips_with_brackets() {
+        let (_, payload) = probe_target_json("[::1]:48989").unwrap();
+        let target = payload["target"].as_str().unwrap();
+        assert_eq!(target, "[::1]:48989");
+        assert_eq!(parse_probe_host_port(target).unwrap(), ("::1".into(), 48989));
+        assert!(payload["detail"].as_str().unwrap().contains(target));
+    }
+
+    #[test]
+    fn mcp_skill_status_uses_only_home_relative_paths() {
+        let status = build_skill_status_json(true).unwrap();
+        for target in status["targets"].as_array().unwrap() {
+            assert!(target["path"].as_str().unwrap().starts_with("~/."));
+        }
+    }
 
     fn read_u16(buf: &[u8], off: usize) -> u16 {
         u16::from_le_bytes([buf[off], buf[off + 1]])

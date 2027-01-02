@@ -52,4 +52,47 @@ public class TerminalInputBufferTest {
         buffer.offer(new byte[5], 0, 5); buffer.clear();
         assertTrue(buffer.isEmpty());
     }
+
+    @Test public void gboardComposingSequenceEmitsEachCharacterOnceWithoutSuffixDuplication() {
+        TerminalInputBuffer.ComposingTracker tracker = new TerminalInputBuffer.ComposingTracker();
+        StringBuilder sent = new StringBuilder();
+        sent.append(tracker.onComposingText("e"));
+        sent.append(tracker.onComposingText("ex"));
+        sent.append(tracker.onComposingText("exi"));
+        sent.append(tracker.onComposingText("exit"));
+        sent.append(tracker.onCommitText("exit"));
+        assertEquals("exit", sent.toString());
+        assertFalse(tracker.hasActiveComposing());
+    }
+
+    @Test public void gboardEchoUnderscoreSequenceNeverDuplicatesWordTails() {
+        TerminalInputBuffer.ComposingTracker tracker = new TerminalInputBuffer.ComposingTracker();
+        String target = "echo_PIULINK_R2_TERM_OK";
+        StringBuilder sent = new StringBuilder();
+        StringBuilder composing = new StringBuilder();
+        for (int i = 0; i < target.length(); i++) {
+            char c = target.charAt(i);
+            if (c == '_') {
+                // Simulate Gboard committing current word on underscore, then committing underscore
+                sent.append(tracker.onCommitText(composing.toString()));
+                composing.setLength(0);
+                sent.append(tracker.onCommitText("_"));
+            } else {
+                composing.append(c);
+                sent.append(tracker.onComposingText(composing.toString()));
+            }
+        }
+        if (composing.length() > 0) {
+            tracker.onFinishComposing();
+        }
+        assertEquals(target, sent.toString());
+    }
+
+    @Test public void pinyinCandidateCommitReplacesComposingLettersWithBackspaces() {
+        TerminalInputBuffer.ComposingTracker tracker = new TerminalInputBuffer.ComposingTracker();
+        assertEquals("n", tracker.onComposingText("n"));
+        assertEquals("i", tracker.onComposingText("ni"));
+        assertEquals("\u007f\u007f你", tracker.onCommitText("你"));
+        assertFalse(tracker.hasActiveComposing());
+    }
 }

@@ -722,8 +722,9 @@ pub(super) fn send_prompt_decision(
     if keep_auth_open {
         let mut to_save: Option<(String, Zeroizing<String>)> = None;
         let mut to_remove: Option<String> = None;
-        if let Some(p) = st.pending_prompt.as_mut() {
-            let host_key = p.prompt.host.clone();
+        let key = st.pending_prompt.as_ref()
+            .map(|p| st.prompt_password_key(p.serial, &p.prompt.host));
+        if let (Some(p), Some(host_key)) = (st.pending_prompt.as_mut(), key) {
             let remember = p.remember_password;
             p.password_input.zeroize();
             if let Some(ref pwd) = password {

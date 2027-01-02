@@ -152,6 +152,7 @@ pub(super) fn handle_device_access_tls(
                 (auth.has_password(), auth.has_any_password())
             };
             if has_any_password && !password.is_empty() {
+                let peer_ip = peer_ip.to_canonical();
                 let peer_key = if peer_ip.is_loopback() {
                     format!("fp:{peer_fp}")
                 } else {
@@ -308,14 +309,7 @@ pub(super) fn handle_device_access_tls(
             peer_cert.as_ref(),
             &peer_fp,
         );
-    }
-
-    if status == "Authorized" {
-        let mut grants = ctx
-            .authorized_peers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        grants.insert(peer_fp.to_ascii_uppercase(), Instant::now());
+        ctx.authorize_peer(&peer_fp);
     }
 
     write_framed_json(

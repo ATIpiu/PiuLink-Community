@@ -115,6 +115,7 @@ fn display_refresher_updates_inventory_dynamically() {
                 height: 1080,
             },
             scale_percent: None,
+            exact_scale: None,
             transform: None,
             modes: vec![DisplayMode {
                 width: 1920,
@@ -629,6 +630,7 @@ fn sessions_disconnect_route_requires_local_token_and_reports_true_outcome() {
     use super::sessions::{ActiveSessionGuard, SessionKind};
     use std::sync::atomic::AtomicBool;
 
+    let _term_lock = super::terminal::terminal_test_lock();
     let token = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string();
     let peer_fp = "A".repeat(64);
     let mut server = CompanionServer::start(
@@ -739,6 +741,7 @@ fn display_select_consumes_smart_super_screen_with_backward_compatibility() {
             height: 1080,
         },
         scale_percent: None,
+        exact_scale: None,
         transform: None,
         modes: vec![DisplayMode {
             width: 1920,
@@ -852,4 +855,67 @@ fn display_select_consumes_smart_super_screen_with_backward_compatibility() {
     );
 
     server_no_virt.stop();
+}
+
+#[test]
+fn transfer_pair_returns_standard_metadata_and_http_upload_streams_body() {
+    let host_fp = "A5".repeat(32);
+    let mut server = CompanionServer::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        CompanionServerConfig {
+            host_fingerprint: host_fp.clone(),
+            allow_insecure_loopback: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = server.local_addr();
+
+    // 1. POST /v1/transfer/pair returns full cross-platform metadata fields
+    let pair_body = r#"{"transport":"tls-v2","deviceId":"android_dev_01","deviceName":"Pixel 9","receiverPort":48012}"#;
+    let pair_req = format!(
+        "POST /v1/transfer/pair HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+        pair_body.len(),
+        pair_body
+    );
+    let mut s_pair = TcpStream::connect(addr).unwrap();
+    s_pair.write_all(pair_req.as_bytes()).unwrap();
+    let mut pair_resp = String::new();
+    s_pair.read_to_string(&mut pair_resp).unwrap();
+    assert!(pair_resp.starts_with("HTTP/1.1 200 OK"), "{pair_resp}");
+    let pair_json: serde_json::Value =
+        serde_json::from_str(pair_resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(pair_json["status"], "ready");
+    assert_eq!(pair_json["transport"], "tls-v2");
+    assert_eq!(pair_json["protocol"], "tls-v2");
+    assert_eq!(pair_json["tls"], true);
+    assert_eq!(pair_json["directoryV1"], true);
+    assert_eq!(pair_json["paired"], true);
+    assert_eq!(pair_json["hostFingerprint"], host_fp);
+    assert_eq!(pair_json["receiverPort"], 48012);
+    assert!(pair_json["token"].as_str().unwrap().len() >= 32);
+
+    // 2. POST /v1/transfer/upload?name=... accepts payloads > MAX_BODY_BYTES (8192)
+    let unique_name = format!("upload_test_{}.bin", uuid::Uuid::new_v4().simple());
+    let payload = vec![b'X'; 20_000];
+    let upload_hdr = format!(
+        "POST /v1/transfer/upload?name={unique_name} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+        payload.len()
+    );
+    let mut s_up = TcpStream::connect(addr).unwrap();
+    s_up.write_all(upload_hdr.as_bytes()).unwrap();
+    s_up.write_all(&payload).unwrap();
+    let mut up_resp = String::new();
+    s_up.read_to_string(&mut up_resp).unwrap();
+    assert!(up_resp.starts_with("HTTP/1.1 200 OK"), "{up_resp}");
+    let up_json: serde_json::Value =
+        serde_json::from_str(up_resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(up_json["ok"], true);
+    assert_eq!(up_json["fileName"], unique_name);
+    assert_eq!(up_json["size"], 20_000);
+    if let Some(saved) = up_json["savedPath"].as_str() {
+        let _ = std::fs::remove_file(saved);
+    }
+
+    server.stop();
 }

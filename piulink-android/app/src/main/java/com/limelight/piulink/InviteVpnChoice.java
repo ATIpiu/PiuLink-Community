@@ -20,6 +20,7 @@ public final class InviteVpnChoice {
 
     public static boolean offer(Activity activity, Runnable connect) {
         if (!NetHelper.isActiveNetworkVpn(activity) || NetHelper.preferPhysicalInviteNetwork(activity) ||
+                PreferenceManager.getDefaultSharedPreferences(activity).getBoolean(CHOICE_MADE, false) ||
                 !ReminderPreferences.shouldShow(activity, R.string.invite_vpn_choice_title)) return false;
         TouchDialog builder = new TouchDialog(activity).setTitle(R.string.invite_vpn_choice_title);
         CheckBox choice = ReminderPreferences.addCheckbox(activity, builder);

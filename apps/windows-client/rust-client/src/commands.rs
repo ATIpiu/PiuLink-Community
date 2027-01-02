@@ -204,6 +204,8 @@ pub enum Reply {
 
 #[derive(Deserialize)]
 pub struct Prompt {
+    #[serde(skip)]
+    pub clipboard_privacy_filter: Option<bool>,
     pub id: u64,
     pub kind: String,
     #[serde(default)]
@@ -442,7 +444,7 @@ impl Backend {
                         resolve()
                     },
                     |route, is_reconnect, reconnect_to, connected_at| {
-                        crate::stream::run(
+                        let result = crate::stream::run(
                             crate::stream::StreamRequest {
                                 address: &route.address,
                                 app,
@@ -492,7 +494,13 @@ impl Backend {
                             },
                             cancelled,
                             &prompt,
-                        )
+                        );
+                        if matches!(result, Ok(Reply::StreamInterrupted(_) | Reply::StreamRouteUnavailable(_))) {
+                            if let Some(invite) = &route.tunnel {
+                                invite.retire_unreachable(cancelled);
+                            }
+                        }
+                        result
                     },
                 );
             }

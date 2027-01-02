@@ -27,7 +27,8 @@ import java.util.Locale;
 import java.util.TimeZone;
 
 public class AndroidCryptoProvider implements LimelightCryptoProvider {
-    private static final Object globalCryptoLock = new Object();
+    // Rust initialization opens the same client.key and client.crt under this monitor.
+    private static final Object globalCryptoLock = AndroidCryptoProvider.class;
 
     private final AtomicFile certFile;
     private final AtomicFile keyFile;

@@ -185,8 +185,8 @@ fn build_cli_search_dirs(user_home: Option<&Path>) -> Vec<PathBuf> {
 }
 
 fn find_cli_in_dirs(names: &[&str], dirs: &[PathBuf]) -> Option<PathBuf> {
-    // 仅探测原生 .exe 或无扩展名二进制，避免通过 cmd.exe / PowerShell 脚本包装器触发注入风险
-    const EXTS: &[&str] = &[".exe", ""];
+    // Windows npm also installs extensionless POSIX shell shims.
+    const EXTS: &[&str] = &[".exe"];
     for dir in dirs {
         for name in names {
             for ext in EXTS {
@@ -217,6 +217,17 @@ fn probe_local_openai_service(agent: &ureq::Agent, base_url: &str) -> Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skips_posix_shims_in_windows_tool_search() {
+        let temp = std::env::temp_dir().join(format!("piulink-cli-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&temp).unwrap();
+        std::fs::write(temp.join("tool"), "#!/bin/sh").unwrap();
+        assert!(find_cli_in_dirs(&["tool"], std::slice::from_ref(&temp)).is_none());
+        std::fs::write(temp.join("tool.exe"), b"MZ").unwrap();
+        assert_eq!(find_cli_in_dirs(&["tool"], std::slice::from_ref(&temp)), Some(temp.join("tool.exe")));
+        std::fs::remove_dir_all(temp).unwrap();
+    }
 
     #[test]
     fn parses_cc_switch_modes_without_touching_secrets() {

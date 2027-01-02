@@ -24,6 +24,16 @@ func TestWebInviteRolesAndExpiry(t *testing.T) {
 	if landing.Code != 200 || landing.Header().Get("X-PiuLink-Presentation") != "1" || landing.Body.Len() != 0 {
 		t.Fatal("presentation capability must be visible without opening an invite")
 	}
+	imShared := httptest.NewRecorder()
+	d.ServeHTTP(imShared, httptest.NewRequest("GET", prefix+"web?from=singlemessage&isappinstalled=0", nil))
+	if imShared.Code != 200 || !strings.Contains(imShared.Body.String(), `id="fullscreen"`) {
+		t.Fatalf("GET %sweb with IM share query params returned %d", prefix, imShared.Code)
+	}
+	apiWithQuery := httptest.NewRecorder()
+	d.ServeHTTP(apiWithQuery, httptest.NewRequest("POST", prefix+"web/v1/connect?from=singlemessage", nil))
+	if apiWithQuery.Code != 404 {
+		t.Fatalf("POST %sweb/v1/connect with query params returned %d, want 404", prefix, apiWithQuery.Code)
+	}
 	owner := strings.Repeat("a", 64)
 	sum := sha256.Sum256([]byte("piulink-web-room\n" + owner))
 	room := hex.EncodeToString(sum[:])

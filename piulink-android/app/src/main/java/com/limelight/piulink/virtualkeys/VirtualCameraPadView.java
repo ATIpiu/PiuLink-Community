@@ -95,7 +95,7 @@ public final class VirtualCameraPadView extends View {
         subtitlePaint.setTextSize(dp(12f));
 
         handleFillPaint.setStyle(Paint.Style.FILL);
-        handleFillPaint.setColor(0xFF38BDF8);
+        handleFillPaint.setColor(0xFFF4C77B);
 
         handleStrokePaint.setStyle(Paint.Style.STROKE);
         handleStrokePaint.setStrokeWidth(dp(1.6f));
@@ -186,7 +186,7 @@ public final class VirtualCameraPadView extends View {
                 touchVisualX = x;
                 touchVisualY = y;
                 if (lookGesture.update(x, y, item.cameraSensitivity, item.cameraInvertX, item.cameraInvertY)) {
-                    dispatcher.sendMouseMove(lookGesture.getDeltaX(), lookGesture.getDeltaY());
+                    dispatcher.sendCameraMove(lookGesture.getDeltaX(), lookGesture.getDeltaY());
                 }
                 invalidate();
                 return true;
@@ -235,8 +235,8 @@ public final class VirtualCameraPadView extends View {
                 int pw = parent != null ? parent.getWidth() : 0;
                 int ph = parent != null ? parent.getHeight() : 0;
                 if (pw <= 0 || ph <= 0) return true;
-                float dx = event.getRawX() - dragStartRawX;
-                float dy = event.getRawY() - dragStartRawY;
+                float dx = event.getRawX() + event.getX(idx) - event.getX() - dragStartRawX;
+                float dy = event.getRawY() + event.getY(idx) - event.getY() - dragStartRawY;
                 if (resizingInEdit) {
                     float nextW = VirtualKeyItem.clamp(
                             resizeStartWidthPercent + (dx / pw),
@@ -258,6 +258,9 @@ public final class VirtualCameraPadView extends View {
                 }
                 return true;
             }
+            case MotionEvent.ACTION_POINTER_UP:
+                if (event.getPointerId(event.getActionIndex()) != dragPointerId) return true;
+                // The edit gesture belongs to this pointer only.
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
                 if (dragPointerId != MotionEvent.INVALID_POINTER_ID) {

@@ -3,6 +3,19 @@ use super::*;
 use crate::models::{ComponentHealth, ComponentState, GpuInfo, HostSnapshot};
 
 #[test]
+fn denial_drains_only_bounded_bodies_and_preserves_the_next_byte() {
+    for size in [0, MAX_HTTP_BODY_BYTES, 64_000, MAX_CLIPBOARD_BODY_BYTES] {
+        let bytes = vec![0; size + 1];
+        let mut remaining = bytes.as_slice();
+        drain_bounded_body(&mut remaining, size);
+        assert_eq!(remaining.len(), 1);
+    }
+    let mut untouched = &b"upload"[..];
+    drain_bounded_body(&mut untouched, MAX_CLIPBOARD_BODY_BYTES + 1);
+    assert_eq!(untouched, b"upload");
+}
+
+#[test]
 fn sanitize_diag_token_enforces_allowlist_and_length() {
     assert_eq!(sanitize_diag_token("  req_01.a-Z  ", "fb"), "req_01.a-Z");
     assert_eq!(
@@ -169,6 +182,7 @@ fn prepare_selected_output_retries_http_400_and_resolves_canonical_stream_id() {
     ctx.test_get_stream_state = Some(Arc::new(move || {
         Ok(crate::stream_admin::StreamHostState {
             active_streams: 0,
+            active_stream_fingerprints: Vec::new(),
             current_application_id: 0,
             launch_pending: false,
             display_prepared: false,

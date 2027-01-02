@@ -117,7 +117,6 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
     self.centerY = kPLWasdDefaultCenterY;
     self.scale = kPLWasdDefaultScale;
     self.opacity = kPLWasdDefaultOpacity;
-    [self save];
 }
 
 @end
@@ -137,6 +136,7 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
 @property (nonatomic, strong) UISlider *opacitySlider;
 @property (nonatomic, strong) UILabel *scaleValueLabel;
 @property (nonatomic, strong) UILabel *opacityValueLabel;
+@property (nonatomic, strong) NSLayoutConstraint *editToolbarTopConstraint;
 @property (nonatomic, strong, nullable) UITouch *activeTouch;
 @property (nonatomic, assign) CGPoint dragStartTouch;
 @property (nonatomic, assign) CGPoint dragStartCenter;
@@ -242,7 +242,7 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
     _editToolbar = [[UIVisualEffectView alloc] initWithEffect:solid ? nil :
         [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterial]];
     _editToolbar.translatesAutoresizingMaskIntoConstraints = NO;
-    _editToolbar.layer.cornerRadius = 20;
+    _editToolbar.layer.cornerRadius = 16;
     _editToolbar.layer.cornerCurve = kCACornerCurveContinuous;
     _editToolbar.layer.borderWidth = 1;
     _editToolbar.clipsToBounds = YES;
@@ -251,10 +251,41 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
     [self addSubview:_editToolbar];
 
     UILabel *title = [UILabel new];
-    title.text = PLWasdText(@"Drag WASD to reposition", @"拖动虚拟方向盘调整位置");
-    title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
+    title.text = PLWasdText(@"Drag WASD to reposition", @"拖动方向盘调整位置");
+    title.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
     title.textColor = PLClientInk();
-    title.textAlignment = NSTextAlignmentCenter;
+    [title setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+
+    UIButton *resetBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [resetBtn setTitle:PLWasdText(@"Reset", @"重置") forState:UIControlStateNormal];
+    resetBtn.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+    [resetBtn setTitleColor:PLClientInk() forState:UIControlStateNormal];
+    resetBtn.backgroundColor = PLClientControl();
+    resetBtn.layer.cornerRadius = 8;
+    resetBtn.layer.cornerCurve = kCACornerCurveContinuous;
+    resetBtn.layer.borderWidth = 1;
+    resetBtn.contentEdgeInsets = UIEdgeInsetsMake(4, 10, 4, 10);
+    [resetBtn.heightAnchor constraintEqualToConstant:28].active = YES;
+    [resetBtn addTarget:self action:@selector(resetTapped) forControlEvents:UIControlEventTouchUpInside];
+    _resetButton = resetBtn;
+
+    UIButton *doneBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [doneBtn setTitle:PLWasdText(@"Done", @"完成") forState:UIControlStateNormal];
+    doneBtn.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    [doneBtn setTitleColor:PLClientPrimaryInk() forState:UIControlStateNormal];
+    doneBtn.backgroundColor = PLClientPrimaryFill();
+    doneBtn.layer.cornerRadius = 8;
+    doneBtn.layer.cornerCurve = kCACornerCurveContinuous;
+    doneBtn.contentEdgeInsets = UIEdgeInsetsMake(4, 12, 4, 12);
+    [doneBtn.heightAnchor constraintEqualToConstant:28].active = YES;
+    [doneBtn addTarget:self action:@selector(doneTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    UIView *headerSpacer = [UIView new];
+    [headerSpacer setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    UIStackView *topRow = [[UIStackView alloc] initWithArrangedSubviews:@[title, headerSpacer, resetBtn, doneBtn]];
+    topRow.axis = UILayoutConstraintAxisHorizontal;
+    topRow.alignment = UIStackViewAlignmentCenter;
+    topRow.spacing = 6;
 
     _editDivider = [UIView new];
     _editDivider.translatesAutoresizingMaskIntoConstraints = NO;
@@ -263,9 +294,9 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
 
     UILabel *sizeTitle = [UILabel new];
     sizeTitle.text = PLWasdText(@"Size", @"大小");
-    sizeTitle.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    sizeTitle.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium];
     sizeTitle.textColor = PLClientInk();
-    [sizeTitle.widthAnchor constraintEqualToConstant:52].active = YES;
+    [sizeTitle setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
 
     _scaleSlider = [UISlider new];
     _scaleSlider.minimumValue = (float)kPLWasdMinScale;
@@ -275,20 +306,16 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
     [_scaleSlider addTarget:self action:@selector(scaleSliderChanged:) forControlEvents:UIControlEventValueChanged];
 
     _scaleValueLabel = [UILabel new];
-    _scaleValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    _scaleValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightSemibold];
     _scaleValueLabel.textColor = PLClientAccent();
     _scaleValueLabel.textAlignment = NSTextAlignmentRight;
-    [_scaleValueLabel.widthAnchor constraintEqualToConstant:44].active = YES;
-
-    UIStackView *sizeRow = [[UIStackView alloc] initWithArrangedSubviews:@[sizeTitle, _scaleSlider, _scaleValueLabel]];
-    sizeRow.spacing = 10;
-    sizeRow.alignment = UIStackViewAlignmentCenter;
+    [_scaleValueLabel.widthAnchor constraintEqualToConstant:36].active = YES;
 
     UILabel *opTitle = [UILabel new];
-    opTitle.text = PLWasdText(@"Opacity", @"透明");
-    opTitle.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    opTitle.text = PLWasdText(@"Alpha", @"透明");
+    opTitle.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium];
     opTitle.textColor = PLClientInk();
-    [opTitle.widthAnchor constraintEqualToConstant:52].active = YES;
+    [opTitle setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
 
     _opacitySlider = [UISlider new];
     _opacitySlider.minimumValue = (float)kPLWasdMinOpacity;
@@ -298,60 +325,39 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
     [_opacitySlider addTarget:self action:@selector(opacitySliderChanged:) forControlEvents:UIControlEventValueChanged];
 
     _opacityValueLabel = [UILabel new];
-    _opacityValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    _opacityValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightSemibold];
     _opacityValueLabel.textColor = PLClientAccent();
     _opacityValueLabel.textAlignment = NSTextAlignmentRight;
-    [_opacityValueLabel.widthAnchor constraintEqualToConstant:44].active = YES;
+    [_opacityValueLabel.widthAnchor constraintEqualToConstant:36].active = YES;
 
-    UIStackView *opRow = [[UIStackView alloc] initWithArrangedSubviews:@[opTitle, _opacitySlider, _opacityValueLabel]];
-    opRow.spacing = 10;
-    opRow.alignment = UIStackViewAlignmentCenter;
+    UIStackView *sliderRow = [[UIStackView alloc] initWithArrangedSubviews:@[
+        sizeTitle, _scaleSlider, _scaleValueLabel, opTitle, _opacitySlider, _opacityValueLabel
+    ]];
+    sliderRow.axis = UILayoutConstraintAxisHorizontal;
+    sliderRow.spacing = 6;
+    sliderRow.alignment = UIStackViewAlignmentCenter;
+    [_scaleSlider.widthAnchor constraintEqualToAnchor:_opacitySlider.widthAnchor].active = YES;
 
-    UIButton *resetBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [resetBtn setTitle:PLWasdText(@"Reset", @"重置") forState:UIControlStateNormal];
-    resetBtn.titleLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightMedium];
-    [resetBtn setTitleColor:PLClientInk() forState:UIControlStateNormal];
-    resetBtn.backgroundColor = PLClientControl();
-    resetBtn.layer.cornerRadius = 10;
-    resetBtn.layer.cornerCurve = kCACornerCurveContinuous;
-    resetBtn.layer.borderWidth = 1;
-    [resetBtn.heightAnchor constraintEqualToConstant:38].active = YES;
-    [resetBtn addTarget:self action:@selector(resetTapped) forControlEvents:UIControlEventTouchUpInside];
-    _resetButton = resetBtn;
-
-    UIButton *doneBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [doneBtn setTitle:PLWasdText(@"Done", @"完成") forState:UIControlStateNormal];
-    doneBtn.titleLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
-    [doneBtn setTitleColor:PLClientPrimaryInk() forState:UIControlStateNormal];
-    doneBtn.backgroundColor = PLClientPrimaryFill();
-    doneBtn.layer.cornerRadius = 10;
-    doneBtn.layer.cornerCurve = kCACornerCurveContinuous;
-    [doneBtn.heightAnchor constraintEqualToConstant:38].active = YES;
-    [doneBtn addTarget:self action:@selector(doneTapped) forControlEvents:UIControlEventTouchUpInside];
-
-    UIStackView *btnRow = [[UIStackView alloc] initWithArrangedSubviews:@[resetBtn, doneBtn]];
-    btnRow.spacing = 10;
-    btnRow.distribution = UIStackViewDistributionFillEqually;
-
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[title, _editDivider, sizeRow, opRow, btnRow]];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[topRow, _editDivider, sliderRow]];
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 10;
+    stack.spacing = 6;
     [_editToolbar.contentView addSubview:stack];
 
     UILayoutGuide *safe = self.safeAreaLayoutGuide;
-    NSLayoutConstraint *preferredWidth = [_editToolbar.widthAnchor constraintEqualToConstant:320];
+    NSLayoutConstraint *preferredWidth = [_editToolbar.widthAnchor constraintEqualToConstant:410];
     preferredWidth.priority = UILayoutPriorityDefaultHigh;
+    _editToolbarTopConstraint = [_editToolbar.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8];
     [NSLayoutConstraint activateConstraints:@[
         preferredWidth,
-        [_editToolbar.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
+        _editToolbarTopConstraint,
         [_editToolbar.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
         [_editToolbar.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:12],
         [_editToolbar.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-12],
-        [stack.topAnchor constraintEqualToAnchor:_editToolbar.contentView.topAnchor constant:14],
-        [stack.bottomAnchor constraintEqualToAnchor:_editToolbar.contentView.bottomAnchor constant:-14],
-        [stack.leadingAnchor constraintEqualToAnchor:_editToolbar.contentView.leadingAnchor constant:16],
-        [stack.trailingAnchor constraintEqualToAnchor:_editToolbar.contentView.trailingAnchor constant:-16],
+        [stack.topAnchor constraintEqualToAnchor:_editToolbar.contentView.topAnchor constant:8],
+        [stack.bottomAnchor constraintEqualToAnchor:_editToolbar.contentView.bottomAnchor constant:-8],
+        [stack.leadingAnchor constraintEqualToAnchor:_editToolbar.contentView.leadingAnchor constant:12],
+        [stack.trailingAnchor constraintEqualToAnchor:_editToolbar.contentView.trailingAnchor constant:-12],
     ]];
     [self updateToolbarAppearance];
 }
@@ -387,6 +393,32 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
     [self updatePadCenterFromConfig];
 }
 
+- (void)setTopReservedHeight:(CGFloat)topReservedHeight {
+    if (fabs(_topReservedHeight - topReservedHeight) < 0.5) return;
+    _topReservedHeight = MAX(0.0, topReservedHeight);
+    [self syncEditToolbarTopOffset];
+    [self updatePadCenterFromConfig];
+}
+
+- (void)setBottomReservedHeight:(CGFloat)bottomReservedHeight {
+    if (fabs(_bottomReservedHeight - bottomReservedHeight) < 0.5) return;
+    _bottomReservedHeight = MAX(0.0, bottomReservedHeight);
+    [self updatePadCenterFromConfig];
+}
+
+- (void)setLeftObstacleRect:(CGRect)leftObstacleRect {
+    if (CGRectEqualToRect(_leftObstacleRect, leftObstacleRect)) return;
+    _leftObstacleRect = leftObstacleRect;
+    [self updatePadCenterFromConfig];
+}
+
+- (void)syncEditToolbarTopOffset {
+    if (!_editToolbarTopConstraint) return;
+    CGFloat safeTop = self.safeAreaInsets.top;
+    CGFloat extra = MAX(0.0, self.topReservedHeight - safeTop);
+    _editToolbarTopConstraint.constant = 8.0 + extra;
+}
+
 - (void)updatePadCenterFromConfig {
     CGSize size = self.bounds.size;
     if (size.width < 1.0 || size.height < 1.0) return;
@@ -394,17 +426,24 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
     UIEdgeInsets insets = self.safeAreaInsets;
     CGFloat minX = insets.left + half + 6.0;
     CGFloat maxX = size.width - insets.right - half - 6.0;
-    CGFloat minY = insets.top + half + 6.0;
-    CGFloat maxY = size.height - insets.bottom - half - 6.0;
+    CGFloat minY = MAX(insets.top, self.topReservedHeight) + half + 6.0;
+    CGFloat maxY = size.height - insets.bottom - MIN(self.bottomReservedHeight, size.height * 0.35) - half - 6.0;
     if (maxX < minX) maxX = minX = size.width * 0.5;
     if (maxY < minY) maxY = minY = size.height * 0.5;
     CGFloat cx = PLWasdClamp(self.config.centerX * size.width, minX, maxX);
     CGFloat cy = PLWasdClamp(self.config.centerY * size.height, minY, maxY);
+    if (!self.editing && !CGRectIsEmpty(self.leftObstacleRect)) {
+        CGRect padRect = CGRectMake(cx - half, cy - half, half * 2.0, half * 2.0);
+        if (CGRectIntersectsRect(padRect, CGRectInset(self.leftObstacleRect, -4.0, -4.0))) {
+            cx = PLWasdClamp(CGRectGetMaxX(self.leftObstacleRect) + half + 6.0, minX, maxX);
+        }
+    }
     _padContainer.center = CGPointMake(cx, cy);
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
+    [self syncEditToolbarTopOffset];
     CGSize sz = self.bounds.size;
     if (sz.width >= 1.0 && sz.height >= 1.0) {
         BOOL landscape = sz.width >= sz.height;
@@ -538,8 +577,8 @@ static CGFloat PLWasdClamp(CGFloat val, CGFloat lo, CGFloat hi) {
         UIEdgeInsets insets = self.safeAreaInsets;
         CGFloat minX = insets.left + half + 6.0;
         CGFloat maxX = size.width - insets.right - half - 6.0;
-        CGFloat minY = insets.top + half + 6.0;
-        CGFloat maxY = size.height - insets.bottom - half - 6.0;
+        CGFloat minY = MAX(insets.top, self.topReservedHeight) + half + 6.0;
+        CGFloat maxY = size.height - insets.bottom - MIN(self.bottomReservedHeight, size.height * 0.35) - half - 6.0;
         if (maxX < minX) maxX = minX = size.width * 0.5;
         if (maxY < minY) maxY = minY = size.height * 0.5;
         CGFloat nx = PLWasdClamp(self.dragStartCenter.x + (pt.x - self.dragStartTouch.x), minX, maxX);

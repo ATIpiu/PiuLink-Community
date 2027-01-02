@@ -41,6 +41,9 @@ zeroize = { version = "1", features = ["derive"] }
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+shlex = "2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 piulink-macos-capture = { path = "../integration/macos-host" }
 

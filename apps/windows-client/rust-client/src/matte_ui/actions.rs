@@ -158,7 +158,8 @@ pub(super) fn spawn_background_receiver(mut state: Signal<MatteUiState>, target:
             )?;
             Ok(ActiveFileReceiver {
                 listener,
-                _route: route,
+                route,
+                target,
             })
         })();
         if cancel.load(Ordering::Acquire) {
@@ -213,6 +214,10 @@ pub(super) fn spawn_probe_host_codecs_for(
     std::thread::spawn(move || {
         let cancel = AtomicBool::new(false);
         let route = crate::devices::routes::resolve_for_stream(&device_key, &cancel).ok();
+        // A recycled loopback port can now belong to the local host.
+        let route = route.filter(|r| {
+            r.paired_peer.is_some() || r.tunnel.is_some() || !loopback_probe(&r.address)
+        });
         let mut probed_displays: Option<Vec<Display>> = None;
         let mut probed_name: Option<String> = None;
         let gamepad_modes = route.as_ref().and_then(|route| {
@@ -241,32 +246,20 @@ pub(super) fn spawn_probe_host_codecs_for(
             }
             crate::stream::launch::gamepad_modes(peer, &cancel).ok()
         });
-        let adv_probe = route.and_then(|route| {
-                route
-                    .paired_peer
-                    .as_ref()
-                    .map(|peer| (peer.advertisement().server_codec_modes, peer.advertisement().hostname.clone()))
-                    .or_else(|| {
-                        crate::native_session::stream_advertisement_cancellable(
-                            &route.address,
-                            Some(&cancel),
-                        )
-                        .ok()
-                        .map(|adv| (adv.server_codec_modes, adv.hostname))
-                    })
-            })
-            .or_else(|| {
-                crate::native_session::stream_advertisement_cancellable(&address, Some(&cancel))
-                    .ok()
-                    .map(|adv| (adv.server_codec_modes, adv.hostname))
-            });
-        let codec_modes = adv_probe.as_ref().and_then(|(c, _)| *c);
-        if probed_name.is_none() {
-            probed_name = adv_probe
-                .and_then(|(_, n)| n)
-                .map(|n| n.trim().to_owned())
-                .filter(|n| !n.is_empty());
-        }
+        // Only the verified peer above may rename a profile. An unpaired
+        // codec query can reach a different computer at a recycled address.
+        let codec_probe = |addr: &str| {
+            if loopback_probe(addr) {
+                return None;
+            }
+            crate::native_session::stream_advertisement_cancellable(addr, Some(&cancel))
+                .ok().map(|adv| adv.server_codec_modes)
+        };
+        let codec_modes = route.as_ref().and_then(|route| {
+            route.paired_peer.as_ref()
+                .map(|peer| peer.advertisement().server_codec_modes)
+                .or_else(|| codec_probe(&route.address))
+        }).or_else(|| codec_probe(&address)).flatten();
         let _ = tx.send(UiEvent::HostCodecModesLoaded {
             device_key,
             codec_modes,
@@ -285,6 +278,21 @@ pub(super) fn local_machine_display_name() -> String {
         .unwrap_or_else(|| "本机".to_string())
 }
 
+// An older build could learn the local hostname through a stopped P2P
+// listener. Disambiguate these cards without touching paired identities,
+// the user’s custom labels or the underlying route history.
+pub(super) fn p2p_card_alias(device: &crate::commands::Device, local: &str) -> Option<String> {
+    if device.custom_name
+        || local.trim().is_empty()
+        || !device.name.trim().eq_ignore_ascii_case(local.trim())
+        || !crate::devices::routes::is_p2p_loopback_address(&device.address)
+    {
+        return None;
+    }
+    let id = uuid::Uuid::parse_str(device.id.as_deref()?).ok()?;
+    Some(format!("P2P 设备 · {:06X}", id.as_u128() & 0xff_ffff))
+}
+
 pub(super) fn is_local_machine_device(device: &crate::commands::Device) -> bool {
     let addr = device.address.trim();
     if !addr.is_empty() && crate::devices::matches_self_host_address(addr) {
@@ -300,6 +308,16 @@ pub(super) fn is_local_machine_device(device: &crate::commands::Device) -> bool 
         }
     }
     false
+}
+
+pub(super) fn loopback_probe(address: &str) -> bool {
+    use std::net::{IpAddr, SocketAddr};
+    let raw = address.trim();
+    let host = raw.split(':').next().unwrap_or_default().trim_end_matches('.');
+    host.eq_ignore_ascii_case("localhost")
+        || raw.parse::<SocketAddr>().map(|s| s.ip())
+            .or_else(|_| raw.trim_matches(['[', ']']).parse::<IpAddr>())
+            .is_ok_and(|ip| ip.to_canonical().is_loopback() || ip.is_unspecified())
 }
 
 pub(super) fn spawn_probe_devices_reachability(
@@ -321,13 +339,8 @@ pub(super) fn spawn_probe_devices_reachability(
             std::thread::spawn(move || {
                 // Loopback addresses (127.0.0.0/8) would otherwise connect to the local
                 // Host bound on 0.0.0.0:48989 and falsely report a remote card online.
-                let is_loopback = addr_owned
-                    .split(':')
-                    .next()
-                    .and_then(|host| host.parse::<std::net::Ipv4Addr>().ok())
-                    .is_some_and(|ip| ip.octets()[0] == 127);
-                let online = if is_loopback {
-                    false
+                let online = if loopback_probe(&addr_owned) {
+                    crate::invite::live_loopback(&addr_owned)
                 } else {
                     crate::native_session::probe_port(&addr_owned, Duration::from_millis(800))
                         .is_ok()
@@ -452,15 +465,9 @@ pub(super) fn start_stream_inner(
     if s.busy {
         return;
     }
-    let mut i = 0;
-    while i < s.live_streams.len() {
-        if s.live_streams[i].dest.target == target {
-            let existing = s.live_streams.remove(i);
-            existing.cancel.store(true, Ordering::Release);
-            existing.reconfigure.request_stop();
-        } else {
-            i += 1;
-        }
+    if s.is_target_streaming(&target) {
+        s.error = "此设备正在串流，请先结束当前会话再连接。".into();
+        return;
     }
     let dev = s.devices.iter().find(|d| d.target() == target).cloned();
     let has_settings_override = settings_override.is_some();
@@ -474,7 +481,6 @@ pub(super) fn start_stream_inner(
             .unwrap_or_else(crate::devices::load_default_stream_settings)
     });
     let mut display = display_override.unwrap_or_else(|| dev.as_ref().and_then(|d| d.display_id.clone()));
-    let mut initialized_from_host_display = false;
     if !has_settings_override && !had_saved_settings {
         // Never carry a stale resolution/fps from global default-stream-settings.json
         // onto a brand-new host; adopt the remote host's primary display instead.
@@ -482,7 +488,8 @@ pub(super) fn start_stream_inner(
         settings.frames_per_second = 60;
         if let Some(primary) = s.host_displays.get(&target).and_then(|list| {
             list.iter()
-                .find(|d| d.is_primary)
+                .find(|d| display.as_deref() == Some(d.device_id.as_str()))
+                .or_else(|| list.iter().find(|d| d.is_primary))
                 .or_else(|| list.first())
         }) {
             if let (Some(w), Some(h)) = (primary.width, primary.height) {
@@ -495,7 +502,6 @@ pub(super) fn start_stream_inner(
                         s.draft_settings.resolution = settings.resolution.clone();
                         s.draft_display = display.clone();
                     }
-                    initialized_from_host_display = true;
                 }
             }
         }
@@ -525,6 +531,17 @@ pub(super) fn start_stream_inner(
         .and_then(|id| id.parse::<Uuid>().ok());
     if !has_settings_override {
         if let Some(profile_id) = saved_profile_uuid {
+            if let Some(mode) = crate::devices::sync_player_key_mode(profile_id) {
+                settings.extras.capture_system_keys = mode.clone();
+                if s.selected_id == target && !s.draft_dirty {
+                    s.draft_settings.extras.capture_system_keys = mode.clone();
+                }
+                if let Some(entry) = s.devices.iter_mut().find(|d| d.target() == target) {
+                    if let Some(ref mut stgs) = entry.stream_settings {
+                        stgs.extras.capture_system_keys = mode;
+                    }
+                }
+            }
             if let Some(player_mode) = crate::devices::sync_player_display_mode(profile_id) {
                 settings.display_mode = player_mode.clone();
                 if s.selected_id == target {
@@ -549,11 +566,10 @@ pub(super) fn start_stream_inner(
             }
         }
     }
-    // Persist settings when explicitly overridden or once initialized from the remote
-    // host's primary display (avoid locking in a stale local default before display probe).
+    // A probe describes this session only. Keep inherited profiles unset until an explicit override.
     if let Some(ref id) = saved_device_id {
         if let Some(entry) = s.devices.iter_mut().find(|d| d.id.as_deref() == Some(id.as_str())) {
-            if has_settings_override || initialized_from_host_display {
+            if has_settings_override {
                 entry.stream_settings = Some(settings.clone());
                 entry.display_id = display.clone();
                 let persist_id = id.clone();
@@ -610,7 +626,6 @@ pub(super) fn start_stream_inner(
     s.modal = ModalKind::None;
     s.menu_open = false;
 
-    let dev_name_for_pwd = dev.as_ref().map(|d| d.name.clone());
     let initial_password: Option<Zeroizing<String>> = {
         let hero_matches = s
             .hero_pending_target
@@ -630,11 +645,7 @@ pub(super) fn start_stream_inner(
             crate::devices::password_store::PasswordStore::local()
                 .ok()
                 .and_then(|store| {
-                    store.load(&target).or_else(|| {
-                        dev_name_for_pwd
-                            .as_deref()
-                            .and_then(|name| store.load(name))
-                    })
+                    store.load(&target)
                 })
         }
     };
@@ -679,10 +690,12 @@ pub(super) fn start_stream_inner(
             if let Some(profile_id) = saved_profile_uuid {
                 let display_mode = crate::devices::sync_player_display_mode(profile_id);
                 let hud_mode = crate::devices::sync_player_hud_mode(profile_id);
-                if display_mode.is_some() || hud_mode.is_some() {
+                let key_mode = crate::devices::sync_player_key_mode(profile_id);
+                if display_mode.is_some() || hud_mode.is_some() || key_mode.is_some() {
                     let _ = tx.send(UiEvent::PlayerPrefsSynced {
                         target: sync_target,
                         device_id: profile_id.to_string(),
+                        key_mode,
                         display_mode,
                         hud_mode,
                     });
@@ -709,6 +722,9 @@ pub(super) fn spawn_action(mut state: Signal<MatteUiState>, action: Action, stat
         let mut s = state.write();
         if s.busy {
             return;
+        }
+        if matches!(&action, Action::Remove(_) | Action::Edit(..) | Action::Save(..)) {
+            s.stop_receiver();
         }
         let apps_target = match &action {
             Action::Apps(target) => Some(target.clone()),
@@ -793,11 +809,7 @@ pub(super) fn spawn_connect_by_remote_code(
             "正在连接远程主机…".to_string()
         };
         s.connect_serial = s.connect_serial.wrapping_add(1);
-        let servers = if !s.local_host.rendezvous_servers.is_empty() {
-            s.local_host.rendezvous_servers.clone()
-        } else {
-            piulink_host_core::access_authority::default_rendezvous_servers()
-        };
+        let servers = crate::devices::load_rendezvous_servers();
         (s.tx.clone(), cancel, s.connect_serial, servers)
     };
     std::thread::spawn(move || {
@@ -849,6 +861,7 @@ pub(super) fn spawn_save_remote_code(
             return;
         }
         s.hero_history_open = false;
+        s.stop_receiver();
         let hist_label = if name_input.trim().is_empty() {
             format!("远程设备 {}", piulink_tunnel::mobile_compat::format_remote_code(&code))
         } else {
@@ -863,11 +876,7 @@ pub(super) fn spawn_save_remote_code(
         s.new_addr_error.clear();
         s.connection_text = "正在查询远控码并连接主机…".to_string();
         s.connect_serial = s.connect_serial.wrapping_add(1);
-        let servers = if !s.local_host.rendezvous_servers.is_empty() {
-            s.local_host.rendezvous_servers.clone()
-        } else {
-            piulink_host_core::access_authority::default_rendezvous_servers()
-        };
+        let servers = crate::devices::load_rendezvous_servers();
         (s.tx.clone(), cancel, s.connect_serial, servers)
     };
     std::thread::spawn(move || {

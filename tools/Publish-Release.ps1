@@ -147,20 +147,72 @@ function Resolve-LinuxSuiteVersion {
     throw "Cannot parse version from $cargoToml."
 }
 
+function Set-CargoTomlPackageVersion([string]$RelPath, [string]$NewVersion) {
+    $full = Join-Path $RepoRoot ($RelPath -replace '/', '\')
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+        throw "Missing Cargo.toml for version bump: $RelPath"
+    }
+    $raw = Get-Content -LiteralPath $full -Raw
+    $pkgName = if ($raw -match '(?m)^name\s*=\s*"([^"]+)"') { $Matches[1].Trim() } else { $null }
+    $updated = [regex]::Replace($raw, '(?m)^(version\s*=\s*")([^"]+)(")', "`${1}$NewVersion`$3", 1)
+    [IO.File]::WriteAllText($full, $updated, [System.Text.UTF8Encoding]::new($false))
+    return $pkgName
+}
+
+function Sync-CargoLockPackageVersions([string]$RelLockPath, [hashtable]$PackageVersions) {
+    if (-not $PackageVersions -or $PackageVersions.Count -eq 0) { return $false }
+    $full = Join-Path $RepoRoot ($RelLockPath -replace '/', '\')
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { return $false }
+    $raw = Get-Content -LiteralPath $full -Raw
+    $updated = $raw
+    foreach ($entry in $PackageVersions.GetEnumerator()) {
+        $escapedName = [regex]::Escape([string]$entry.Key)
+        $ver = [string]$entry.Value
+        $pattern = "(?m)(^\[\[package\]\]\r?\nname\s*=\s*""$escapedName""\r?\nversion\s*=\s*"")([^""]+)("")"
+        $updated = [regex]::Replace($updated, $pattern, "`${1}$ver`$3")
+    }
+    if ($updated -ne $raw) {
+        [IO.File]::WriteAllText($full, $updated, [System.Text.UTF8Encoding]::new($false))
+        return $true
+    }
+    return $false
+}
+
 function Invoke-BumpSelectedVersions([switch]$BumpWin, [switch]$BumpAnd, [switch]$BumpLin) {
     $bumpedFiles = @()
+    $rootLockUpdates = @{}
     if ($BumpWin) {
         $curHost = Resolve-HostVersion
         $nextHost = Step-PatchVersion $curHost
-        $hostCargo = Join-Path $RepoRoot 'apps\windows-host\rust-host\Cargo.toml'
-        $raw = Get-Content -LiteralPath $hostCargo -Raw
-        $updated = [regex]::Replace($raw, '(?m)^(version\s*=\s*")([^"]+)(")', "`${1}$nextHost`$3", 1)
-        [IO.File]::WriteAllText($hostCargo, $updated, [System.Text.UTF8Encoding]::new($false))
-        $bumpedFiles += 'apps/windows-host/rust-host/Cargo.toml'
+        foreach ($cargoRel in @(
+            'crates/piulink-host-core/Cargo.toml',
+            'apps/windows-host/rust-host/Cargo.toml',
+            'apps/windows-client/rust-client/Cargo.toml'
+        )) {
+            $pkgName = Set-CargoTomlPackageVersion $cargoRel $nextHost
+            $bumpedFiles += $cargoRel
+            if ($pkgName) { $rootLockUpdates[$pkgName] = $nextHost }
+        }
 
         $clientVerFile = Join-Path $RepoRoot 'apps\windows-client\rust-client\installer-version.txt'
         [IO.File]::WriteAllText($clientVerFile, "$nextHost`n", [System.Text.UTF8Encoding]::new($false))
         $bumpedFiles += 'apps/windows-client/rust-client/installer-version.txt'
+
+        $wixProjRel = 'apps/windows-host/installers/PiuLink.Host.Setup/PiuLink.Host.Setup.wixproj'
+        $wixProjFull = Join-Path $RepoRoot ($wixProjRel -replace '/', '\')
+        if (Test-Path -LiteralPath $wixProjFull -PathType Leaf) {
+            $wixRaw = Get-Content -LiteralPath $wixProjFull -Raw
+            $wixUpdated = [regex]::Replace(
+                $wixRaw,
+                '(<PiuLinkRustHostVersion[^>]*>)[^<]+(</PiuLinkRustHostVersion>)',
+                "`${1}$nextHost`$2",
+                1
+            )
+            if ($wixUpdated -ne $wixRaw) {
+                [IO.File]::WriteAllText($wixProjFull, $wixUpdated, [System.Text.UTF8Encoding]::new($false))
+                $bumpedFiles += $wixProjRel
+            }
+        }
     }
     if ($BumpAnd) {
         $curAnd = Resolve-AndroidVersion
@@ -176,18 +228,35 @@ function Invoke-BumpSelectedVersions([switch]$BumpWin, [switch]$BumpAnd, [switch
     if ($BumpLin) {
         $curLin = Resolve-LinuxSuiteVersion
         $nextLin = Step-PatchVersion $curLin
-        $linCargo = Join-Path $RepoRoot 'apps\linux-suite\rust-suite\Cargo.toml'
-        $raw = Get-Content -LiteralPath $linCargo -Raw
-        $updated = [regex]::Replace($raw, '(?m)^(version\s*=\s*")([^"]+)(")', "`${1}$nextLin`$3", 1)
-        [IO.File]::WriteAllText($linCargo, $updated, [System.Text.UTF8Encoding]::new($false))
-        $bumpedFiles += 'apps/linux-suite/rust-suite/Cargo.toml'
+        $linSuiteLockUpdates = @{}
+        foreach ($cargoRel in @(
+            'apps/linux-host/rust-host/Cargo.toml',
+            'apps/linux-client/rust-client/Cargo.toml',
+            'apps/linux-suite/rust-suite/Cargo.toml'
+        )) {
+            $pkgName = Set-CargoTomlPackageVersion $cargoRel $nextLin
+            $bumpedFiles += $cargoRel
+            if ($pkgName) {
+                if ($cargoRel -eq 'apps/linux-suite/rust-suite/Cargo.toml') {
+                    $linSuiteLockUpdates[$pkgName] = $nextLin
+                } else {
+                    $rootLockUpdates[$pkgName] = $nextLin
+                }
+            }
+        }
+        if (Sync-CargoLockPackageVersions 'apps/linux-suite/rust-suite/Cargo.lock' $linSuiteLockUpdates) {
+            $bumpedFiles += 'apps/linux-suite/rust-suite/Cargo.lock'
+        }
         $linVerFile = Join-Path $RepoRoot 'apps\linux-suite\VERSION'
         if (Test-Path -LiteralPath $linVerFile -PathType Leaf) {
             [IO.File]::WriteAllText($linVerFile, "$nextLin`n", [System.Text.UTF8Encoding]::new($false))
             $bumpedFiles += 'apps/linux-suite/VERSION'
         }
     }
-    return $bumpedFiles
+    if (Sync-CargoLockPackageVersions 'Cargo.lock' $rootLockUpdates) {
+        $bumpedFiles += 'Cargo.lock'
+    }
+    return @($bumpedFiles | Select-Object -Unique)
 }
 
 function Resolve-OptionalDir([string[]]$Candidates) {
@@ -581,6 +650,12 @@ function Deploy-VpsDelta([string]$SiteDist, [string]$HostName, [string]$ReleaseS
     $removeTargets = @('"$rel/piulink/assets"', '"$rel/piulink/index.html"')
     if ($hasHelp) { $removeTargets += '"$rel/piulink/help"' }
     if ($hasSitemap) { $removeTargets += '"$rel/piulink/sitemap.xml"' }
+    foreach ($asset in @('announcements.json', 'assist.sh')) {
+        if (Test-Path -LiteralPath (Join-Path $SiteDist $asset) -PathType Leaf) {
+            $includeItems += $asset
+            $removeTargets += ('"$rel/piulink/' + $asset + '"')
+        }
+    }
     $removeCmd = "rm -rf $($removeTargets -join ' ')"
 
     $deltaTgz = Join-Path ([IO.Path]::GetTempPath()) "piulink-delta-$ReleaseSlug.tgz"
@@ -601,6 +676,8 @@ tar -xzf "$remoteTgz" -C "`$rel/piulink"
 chmod -R a+rX "`$rel/piulink/assets"
 [ -d "`$rel/piulink/help" ] && chmod -R a+rX "`$rel/piulink/help"
 chmod 644 "`$rel/piulink/index.html"
+[ -f "`$rel/piulink/announcements.json" ] && chmod 644 "`$rel/piulink/announcements.json"
+[ -f "`$rel/piulink/assist.sh" ] && chmod 644 "`$rel/piulink/assist.sh"
 [ -f "`$rel/piulink/sitemap.xml" ] && chmod 644 "`$rel/piulink/sitemap.xml"
 ln -sfn "`$rel" /var/www/atipiu-blog/current_tmp
 mv -Tf /var/www/atipiu-blog/current_tmp /var/www/atipiu-blog/current

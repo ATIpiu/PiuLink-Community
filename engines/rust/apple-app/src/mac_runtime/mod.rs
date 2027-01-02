@@ -57,6 +57,7 @@ pub struct MacRuntime {
     pub(super) approval_child: Option<Child>,
     pub(super) approval_cancel: Arc<AtomicBool>,
     pub(super) clipboard_cancel: Arc<AtomicBool>,
+    pub(super) active_companion: Option<crate::client_companion::CompanionTarget>,
     pub stream_child: Option<Child>,
 }
 
@@ -76,6 +77,7 @@ impl MacRuntime {
             approval_child: None,
             approval_cancel: Arc::new(AtomicBool::new(false)),
             clipboard_cancel: Arc::new(AtomicBool::new(false)),
+            active_companion: None,
             stream_child: None,
         }
     }
@@ -102,6 +104,16 @@ impl MacRuntime {
     pub fn sync_from_shared(&self, state: &mut AppleAppState) {
         let should_refresh = {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            // A manual check always wins over the startup job, including a failed check.
+            if let Some(release) = g.startup_update.take() {
+                let updates = &mut state.updates;
+                if updates.status.is_none() && updates.error.is_none() && !updates.has_offered {
+                    updates.has_offered = true;
+                    updates.offered_version = Some(release.version);
+                    updates.offered_tag = Some(release.tag);
+                    updates.offered_sha256 = Some(release.sha256);
+                }
+            }
             state.host_settings.running = g.ready;
             if let Some(ref err) = g.last_error {
                 state.host_summary.error = Some(err.clone());

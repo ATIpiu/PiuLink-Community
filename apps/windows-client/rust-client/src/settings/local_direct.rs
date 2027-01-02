@@ -732,6 +732,7 @@ fn ensure_invite_link(rotate: bool) -> Result<(), String> {
     let arc = shared_authority()?;
     {
         let mut guard = arc.lock().map_err(|_| "邀请状态锁异常。".to_string())?;
+        guard.reload_from_disk();
         if rotate {
             guard.rotate_invite()
         } else {
@@ -747,6 +748,7 @@ fn ensure_invite_link(rotate: bool) -> Result<(), String> {
 fn disable_invite_link() -> Result<(), String> {
     let arc = shared_authority()?;
     let mut guard = arc.lock().map_err(|_| "邀请状态锁异常。".to_string())?;
+    guard.reload_from_disk();
     guard
         .disable_invite()
         .map_err(|e| format!("关闭邀请失败：{e}"))?;

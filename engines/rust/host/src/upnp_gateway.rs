@@ -5,6 +5,7 @@ use std::{
     fmt::Write,
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, UdpSocket},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use ureq::{config::Config, http::Uri, Agent};
@@ -29,6 +30,7 @@ pub struct Endpoint {
     agent: Agent,
     control: Uri,
     service: &'static str,
+    deadline: Option<Instant>,
 }
 
 pub fn config() -> Config {
@@ -170,57 +172,128 @@ fn is_transient_ssdp_recv_error(error: &std::io::Error) -> bool {
     ) || error.raw_os_error() == Some(10040)
 }
 
-impl Gateway {
-    pub fn discover(agent: &Agent, source: Ipv4Addr, target: SocketAddrV4) -> Result<Self> {
-        let socket = UdpSocket::bind((source, 0))?;
-        socket.set_multicast_ttl_v4(2)?;
-        if target.ip().is_multicast() && !source.is_unspecified() {
-            socket2::SockRef::from(&socket).set_multicast_if_v4(&source)?;
+fn discovery_sources(source: Ipv4Addr, target: SocketAddrV4) -> Result<Vec<Ipv4Addr>> {
+    if !source.is_unspecified() || !target.ip().is_multicast() {
+        return Ok(vec![source]);
+    }
+    use windows_sys::Win32::Networking::WinSock::{IpDadStatePreferred, AF_INET};
+    let mut preferred = std::collections::HashSet::new();
+    for row in crate::windows_addresses::unicast_rows(AF_INET)? {
+        if row.InterfaceIndex == 0 || row.SkipAsSource || row.DadState != IpDadStatePreferred {
+            continue;
         }
-        for version in [1, 2] {
-            let search = format!("M-SEARCH * HTTP/1.1\r\nHOST: {target}\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {IGD}{version}\r\n\r\n");
-            socket.send_to(search.as_bytes(), target)?;
-        }
-        let deadline = Instant::now() + DISCOVERY_TIMEOUT;
-        let mut packet = [0u8; 8192];
-        loop {
-            let timeout = deadline.saturating_duration_since(Instant::now());
-            ensure!(!timeout.is_zero(), "UPnP gateway discovery timed out");
-            socket.set_read_timeout(Some(timeout))?;
-            let (read, responder) = match socket.recv_from(&mut packet) {
-                Ok(response) => response,
-                Err(error) if is_transient_ssdp_recv_error(&error) => continue,
-                Err(error) => return Err(error).context("UPnP gateway discovery"),
-            };
-            let SocketAddr::V4(responder) = responder else {
-                continue;
-            };
-            let ip = *responder.ip();
-            if ip.is_unspecified()
-                || ip.is_multicast()
-                || ip.is_broadcast()
-                || ip.is_loopback() != source.is_loopback()
-            {
+        let ip = unsafe {
+            if row.Address.si_family != AF_INET {
                 continue;
             }
-            let Ok(description) = description_url(&packet[..read], ip.into()) else {
-                continue;
-            };
-            let Ok(endpoint) = Endpoint::discover(agent, &description, ip.into(), &SERVICES) else {
-                continue;
-            };
-            socket.connect(responder)?;
-            let SocketAddr::V4(local) = socket.local_addr()? else {
-                unreachable!("IPv4 UDP socket")
-            };
-            ensure!(
-                !local.ip().is_unspecified(),
-                "missing gateway-facing local IPv4 address"
-            );
-            return Ok(Self {
-                endpoint,
-                local: *local.ip(),
-            });
+            Ipv4Addr::from(row.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes())
+        };
+        preferred.insert((ip, row.InterfaceIndex));
+    }
+    let targets = crate::mdns::physical_lan_targets(true, |ip, idx| preferred.contains(&(ip, idx)));
+    Ok(targets
+        .into_iter()
+        .filter_map(|(ip, _)| match ip {
+            IpAddr::V4(ip) => Some(ip),
+            IpAddr::V6(_) => None,
+        })
+        .collect())
+}
+
+fn search(source: Ipv4Addr, target: SocketAddrV4) -> Result<UdpSocket> {
+    let socket = UdpSocket::bind((source, 0))?;
+    socket.set_multicast_ttl_v4(2)?;
+    if target.ip().is_multicast() {
+        socket2::SockRef::from(&socket).set_multicast_if_v4(&source)?;
+    }
+    socket.set_nonblocking(true)?;
+    for version in [1, 2] {
+        let search = format!("M-SEARCH * HTTP/1.1\r\nHOST: {target}\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {IGD}{version}\r\n\r\n");
+        socket.send_to(search.as_bytes(), target)?;
+    }
+    Ok(socket)
+}
+
+impl Gateway {
+    pub fn limit_cleanup(&mut self, deadline: Instant) {
+        self.endpoint.deadline = Some(deadline);
+    }
+
+    pub fn discover(
+        agent: &Agent,
+        source: Ipv4Addr,
+        target: SocketAddrV4,
+        stop: &AtomicBool,
+    ) -> Result<Self> {
+        let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+        let mut sockets = Vec::new();
+        for ip in discovery_sources(source, target)? {
+            ensure!(!stop.load(Ordering::Acquire), "UPnP discovery cancelled");
+            if let Ok(socket) = search(ip, target) {
+                sockets.push((ip, socket));
+            }
+        }
+        ensure!(!sockets.is_empty(), "no available UPnP IPv4 interface");
+        let mut packet = [0u8; 8192];
+        let mut attempted = std::collections::HashSet::new();
+        loop {
+            for (source, socket) in &sockets {
+                ensure!(!stop.load(Ordering::Acquire), "UPnP discovery cancelled");
+                ensure!(
+                    Instant::now() < deadline,
+                    "UPnP gateway discovery timed out"
+                );
+                let (read, responder) = match socket.recv_from(&mut packet) {
+                    Ok(response) => response,
+                    Err(error)
+                        if error.kind() == ErrorKind::WouldBlock
+                            || is_transient_ssdp_recv_error(&error) =>
+                    {
+                        continue
+                    }
+                    Err(error) => {
+                        // One disappearing NIC must not hide replies on the others.
+                        if sockets.len() == 1 {
+                            return Err(error).context("UPnP gateway discovery");
+                        }
+                        continue;
+                    }
+                };
+                let SocketAddr::V4(responder) = responder else {
+                    continue;
+                };
+                let ip = *responder.ip();
+                if ip.is_unspecified()
+                    || ip.is_multicast()
+                    || ip.is_broadcast()
+                    || ip.is_loopback() != source.is_loopback()
+                {
+                    continue;
+                }
+                let Ok(description) = description_url(&packet[..read], ip.into()) else {
+                    continue;
+                };
+                if !attempted.insert((*source, description.clone())) {
+                    continue;
+                }
+                let Ok(endpoint) = Endpoint::discover(agent, &description, ip.into(), &SERVICES)
+                else {
+                    continue;
+                };
+                socket.connect(responder)?;
+                let SocketAddr::V4(local) = socket.local_addr()? else {
+                    unreachable!("IPv4 UDP socket")
+                };
+                ensure!(
+                    !local.ip().is_unspecified(),
+                    "missing gateway-facing local IPv4 address"
+                );
+                return Ok(Self {
+                    endpoint,
+                    local: *local.ip(),
+                });
+            }
+            std::thread::sleep(Duration::from_millis(15));
         }
     }
 
@@ -253,6 +326,7 @@ impl Endpoint {
             agent: agent.clone(),
             control,
             service,
+            deadline: None,
         })
     }
 
@@ -261,9 +335,17 @@ impl Endpoint {
         let body = format!("<?xml version=\"1.0\"?>\
             <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
             <s:Body><u:{name} xmlns:u=\"{service}\">{args}</u:{name}></s:Body></s:Envelope>");
+        let timeout = self.deadline.map_or(REQUEST_TIMEOUT, |end| {
+            end.saturating_duration_since(Instant::now())
+                .min(REQUEST_TIMEOUT)
+        });
+        ensure!(!timeout.is_zero(), "UPnP cleanup deadline reached");
         let mut response = self
             .agent
             .post(&self.control)
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
             .header("Content-Type", "text/xml; charset=\"utf-8\"")
             .header("SOAPAction", format!("\"{service}#{name}\""))
             .send(body)?;
@@ -377,6 +459,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn upnp_wildcard_uses_physical_sources_without_sending_discovery() {
+        let sources = discovery_sources(Ipv4Addr::UNSPECIFIED, SSDP).unwrap();
+        eprintln!("Eligible Windows IPv4 UPnP interfaces: {}", sources.len());
+        for ip in sources {
+            assert!(!crate::mdns::is_virtual_or_vpn_adapter(6, "", "", ip));
+            let socket = UdpSocket::bind((ip, 0)).unwrap();
+            let sock = socket2::SockRef::from(&socket);
+            sock.set_multicast_if_v4(&ip).unwrap();
+            assert_eq!(sock.multicast_if_v4().unwrap(), ip);
+        }
+        let explicit = Ipv4Addr::new(192, 0, 2, 48);
+        assert_eq!(discovery_sources(explicit, SSDP).unwrap(), [explicit]);
+    }
+
+    #[test]
+    fn upnp_cleanup_budget_is_shared_across_unresponsive_soap_requests() {
+        let sink = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut gateway = Gateway {
+            local: Ipv4Addr::LOCALHOST,
+            endpoint: Endpoint {
+                agent: agent(),
+                control: format!("http://{}/control", sink.local_addr().unwrap())
+                    .parse()
+                    .unwrap(),
+                service: SERVICES[0],
+                deadline: None,
+            },
+        };
+        // The kernel accepts connections, but the simulated gateway never reads.
+        let start = Instant::now();
+        gateway.limit_cleanup(start + Duration::from_millis(240));
+        for mapping in crate::upnp_policy::mappings(48989) {
+            assert!(gateway.lookup(mapping).is_err());
+        }
+        eprintln!(
+            "Eight stalled SOAP lookups bounded to {:?}",
+            start.elapsed()
+        );
+        assert!(start.elapsed() < Duration::from_millis(900));
+        sink.set_nonblocking(true).unwrap();
+        assert!(sink.accept().is_ok());
+    }
+
+    #[test]
+    fn upnp_discovery_cancels_during_silent_ssdp_wait() {
+        let sink = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let SocketAddr::V4(target) = sink.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let task = scope
+                .spawn(|| Gateway::discover(&agent(), Ipv4Addr::LOCALHOST, target, &stop).is_err());
+            sink.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            sink.recv_from(&mut [0; 512]).unwrap();
+            let start = Instant::now();
+            stop.store(true, Ordering::Release);
+            assert!(task.join().unwrap());
+            eprintln!("Stopped silent SSDP in {:?}", start.elapsed());
+            assert!(start.elapsed() < Duration::from_millis(500));
+        });
+    }
+
+    #[test]
     fn upnp_description_and_control_must_stay_on_the_advertising_address() {
         let responder = Ipv4Addr::new(192, 0, 2, 2).into();
         let base = validated_uri("http://192.0.2.2:123/service/desc.xml", responder).unwrap();
@@ -407,9 +553,15 @@ mod tests {
         ] {
             assert!(is_transient_ssdp_recv_error(&std::io::Error::from(kind)));
         }
-        assert!(is_transient_ssdp_recv_error(&std::io::Error::from_raw_os_error(10040)));
-        assert!(!is_transient_ssdp_recv_error(&std::io::Error::from(ErrorKind::TimedOut)));
-        assert!(!is_transient_ssdp_recv_error(&std::io::Error::from(ErrorKind::WouldBlock)));
+        assert!(is_transient_ssdp_recv_error(
+            &std::io::Error::from_raw_os_error(10040)
+        ));
+        assert!(!is_transient_ssdp_recv_error(&std::io::Error::from(
+            ErrorKind::TimedOut
+        )));
+        assert!(!is_transient_ssdp_recv_error(&std::io::Error::from(
+            ErrorKind::WouldBlock
+        )));
     }
 
     #[test]

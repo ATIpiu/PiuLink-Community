@@ -196,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn display_companion_tcp_server_serves_fingerprint_and_inventory() {
+    fn display_companion_tcp_server_serves_fingerprint_and_refuses_plaintext_inventory() {
         let fp = "CD".repeat(32);
         let mut server =
             companion::DisplayCompanionServer::start("127.0.0.1:0".parse().unwrap(), fp.clone())
@@ -210,18 +210,15 @@ mod tests {
         s1.read_exact(&mut got).unwrap();
         assert_eq!(std::str::from_utf8(&got).unwrap(), fp);
 
-        // Marker 3: Display inventory JSON
+        // The standalone server has no paired identity to authorize display access.
         let mut s2 = TcpStream::connect(addr).unwrap();
+        s2.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
         s2.write_all(&[3]).unwrap();
-        let mut len_buf = [0u8; 4];
-        s2.read_exact(&mut len_buf).unwrap();
-        let len = u32::from_be_bytes(len_buf) as usize;
-        let mut body = vec![0u8; len];
-        s2.read_exact(&mut body).unwrap();
-        let inv: companion::DisplayInventoryResponse = serde_json::from_slice(&body).unwrap();
-        assert_eq!(inv.version, 1);
-        assert_eq!(inv.host_fingerprint, fp);
-        assert!(!inv.displays.is_empty());
+        match s2.read(&mut [0u8; 4]) {
+            Ok(0) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            result => panic!("plaintext display request was not closed: {result:?}"),
+        }
 
         server.stop();
     }

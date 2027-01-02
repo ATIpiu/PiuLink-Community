@@ -53,7 +53,24 @@ void pl_tunnel_free_string(char *output) { free(output); }
 // Objective-C retains these instance methods when the linker discards the remaining bridge calls.
 int pl_tunnel_alive(const PLMobileSession *session) { abort(); }
 int pl_tunnel_file_transfer_port(const PLMobileSession *session) { abort(); }
-void pl_tunnel_stop(PLMobileSession *session) { abort(); }
+static NSString *testBindings;
+char *pl_tunnel_stats_json(const PLMobileSession *session) {
+    if (session != (PLMobileSession *)&testBindings) abort();
+    return strdup(testBindings.UTF8String);
+}
+void pl_tunnel_stop(PLMobileSession *session) {
+    if (session != (PLMobileSession *)&testBindings) abort();
+}
+PLMobileCancelToken *pl_mobile_cancel_token_new(void) { abort(); }
+void pl_mobile_cancel_token_cancel(const PLMobileCancelToken *token) { abort(); }
+void pl_mobile_cancel_token_free(PLMobileCancelToken *token) { abort(); }
+char *pl_mobile_transfer_roots(const char *host, uint16_t port, const char *pin, const uint8_t *cert,
+    size_t certLen, const uint8_t *key, size_t keyLen, char **error) { abort(); }
+char *pl_mobile_transfer_list(const char *host, uint16_t port, const char *pin, const uint8_t *cert,
+    size_t certLen, const uint8_t *key, size_t keyLen, const char *path, char **error) { abort(); }
+int pl_mobile_transfer_download(const char *host, uint16_t port, const char *pin, const uint8_t *cert,
+    size_t certLen, const uint8_t *key, size_t keyLen, const char *remotePath, const char *localPath,
+    PLRemoteDownloadActive active, PLRemoteDownloadProgress progress, void *ctx, char **error) { abort(); }
 
 static void equal(uint16_t actual, uint16_t expected) {
     if (actual != expected) {
@@ -64,6 +81,38 @@ static void equal(uint16_t actual, uint16_t expected) {
 
 int main(void) {
     @autoreleasepool {
+        MobileSession *tunnel = [[MobileSession alloc] initWithSession:(PLMobileSession *)&testBindings];
+        testBindings = @"{\"listenHost\":\"127.7.8.9\",\"tcpPortMap\":{\"48989\":59900}}";
+        if (![[tunnel localAddressForTCPPort:48989] isEqualToString:@"127.7.8.9:59900"]) abort();
+        if ([tunnel localAddressForTCPPort:48011]) abort();
+        testBindings = @"{\"listenHost\":\"::1\",\"tcpPortMap\":{\"48989\":48989}}";
+        if (![[tunnel localAddressForTCPPort:48989] isEqualToString:@"[::1]:48989"]) abort();
+        testBindings = @"{\"listenHost\":\"192.0.2.1\",\"tcpPortMap\":{\"48989\":59900}}";
+        if ([tunnel localAddressForTCPPort:48989]) abort();
+        testBindings = @"{\"listenHost\":\"127.0.0.1\",\"tcpPortMap\":{\"48989\":70000}}";
+        if ([tunnel localAddressForTCPPort:48989]) abort();
+        testBindings = @"{}";
+        if ([tunnel localAddressForTCPPort:48989]) abort();
+        testBindings = @"{\"listenHost\":\"127.7.8.9\",\"tcpPortMap\":{\"48989\":59000,\"48984\":59003,\"49010\":59001,\"48011\":59004},\"udpPortMap\":{\"48998\":54141,\"48999\":54142,\"49000\":54143}}";
+        if (PLTunnelLoopback(@"127.example.org") || PLTunnelLoopback(@"127.0.0.256")) abort();
+        if (!PLTunnelLoopback(@"127.7.8.9") || !PLTunnelLoopback(@"[::1]")) abort();
+        equal(PLTunnelHTTPSPort(@"127.7.8.9", 59000, 48984), 59003);
+        equal(PLTunnelHTTPSPort(@"127.7.8.9", 59005, 48984), 0);
+        equal(PLTunnelHTTPSPort(@"127.7.8.8", 59000, 48984), 0);
+        equal(PLTunnelHTTPSPort(@"192.168.1.1", 48989, 48984), 48984);
+        NSString *fixturePin = [@"" stringByPaddingToLength:64 withString:@"A" startingAtIndex:0];
+        equal(PLResolveCompanionPort(@"127.7.8.9", 59003, @"test", fixturePin, nil, nil, NULL), 59004);
+        equal(PLResolveCompanionPort(@"127.7.8.9", 59002, @"test", fixturePin, nil, nil, NULL), 0);
+        uint16_t rtsp = 0, audio = 0, video = 0, control = 0;
+        if (PLTunnelMediaPorts("127.7.8.9", &rtsp, &audio, &video, &control) != 1) abort();
+        equal(rtsp, 59001); equal(audio, 54143); equal(video, 54141); equal(control, 54142);
+        if (PLTunnelMediaPorts("192.168.1.24", &rtsp, &audio, &video, &control) != 0) abort();
+        testBindings = @"{\"listenHost\":\"127.7.8.9\",\"tcpPortMap\":{\"48989\":true}}";
+        if ([tunnel localAddressForTCPPort:48989]) abort();
+        if (PLTunnelMediaPorts("127.7.8.9", &rtsp, &audio, &video, &control) != -1) abort();
+        [tunnel stop];
+        if ([tunnel localAddressForTCPPort:48989]) abort();
+        puts("tunnel endpoint checks passed");
         NSString *host = @"192.0.2.14";
         NSString *idValue = @"12345678-1234-1234-1234-123456789abc";
         NSString *pin = [@"" stringByPaddingToLength:64 withString:@"A" startingAtIndex:0];

@@ -26,6 +26,7 @@ public class AndroidAudioRenderer implements AudioRenderer {
     private java.nio.ByteBuffer legacyWriteBuffer;
 
     public static void setNoisyMuted(boolean muted) {
+        com.limelight.piulink.PiuLinkRustBridge.muteDisconnectedAudio(muted);
         noisyMuted = muted;
         AndroidAudioRenderer current = activeInstance;
         if (current != null) {
@@ -209,7 +210,6 @@ public class AndroidAudioRenderer implements AudioRenderer {
                 // Couldn't create any audio track for playback
                 return -2;
             }
-            noisyMuted = false;
             activeInstance = this;
             applyVolume();
         }

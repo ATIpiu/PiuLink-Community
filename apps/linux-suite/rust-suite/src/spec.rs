@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 pub const SUITE_PACKAGE_NAME: &str = "piulink-suite";
-pub const DEFAULT_SUITE_VERSION: &str = "0.2.9";
+pub const DEFAULT_SUITE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SYSTEMD_UNIT_NAME: &str = "piulink-host.service";
 pub const DESKTOP_ENTRY_NAME: &str = "piulink.desktop";
 pub const ICON_NAME: &str = "piulink";
@@ -151,7 +151,7 @@ pub fn render_systemd_unit(host_exec: &str) -> String {
          UMask=0077\n\
          \n\
          [Install]\n\
-         WantedBy=default.target\n"
+         WantedBy=graphical-session.target\n"
     )
 }
 
@@ -166,6 +166,11 @@ pub fn read_suite_version(repo_root: Option<&Path>) -> String {
         }
     }
     DEFAULT_SUITE_VERSION.to_string()
+}
+
+#[test]
+fn installed_suite_reports_package_version_without_a_checkout() {
+    assert_eq!(read_suite_version(None), env!("CARGO_PKG_VERSION"));
 }
 
 pub fn discover_repo_root() -> Option<PathBuf> {

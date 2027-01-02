@@ -38,6 +38,10 @@
 
 ---
 
+### 3. Linux 会话接管
+
+从 v0.8.8 开始，Linux 被控端默认关闭跨设备接管。需要由另一台已授权的 Linux 客户端接手时，在被控电脑本地运行 `piulink-linux-host session-takeover on`，再由新客户端在启动串流时明确指定 `--replace-session`。接管会中断旧设备的串流，请先与当前使用者确认。用完可在被控端运行 `piulink-linux-host session-takeover off` 关闭接管。
+
 ## 三、设备证书、访问密码与永久信任安全模型
 
 - **访问密码规则**：8–128 字符，Host 侧采用 **PBKDF2 100,000 次迭代 + 16B 随机盐** 哈希存储，明文永不落盘。

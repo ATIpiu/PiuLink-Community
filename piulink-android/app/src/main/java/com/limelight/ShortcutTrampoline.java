@@ -63,7 +63,7 @@ public class ShortcutTrampoline extends ThemedActivity {
                         if (details.state == ComputerDetails.State.OFFLINE && details.macAddress != null && wakeHostTries.getAndDecrement() > 0) {
                             new Thread(() -> {
                                 try {
-                                    WakeOnLanSender.sendWolPacket(details);
+                                    WakeOnLanSender.sendWolPacket(ShortcutTrampoline.this, details);
                                     if (managerBinder == binder) binder.invalidateStateForComputer(saved.uuid);
                                 } catch (IOException ignored) {
                                     runOnUiThread(() -> openLibrary(binder, details));
