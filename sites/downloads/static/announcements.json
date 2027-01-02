@@ -2,17 +2,17 @@
   "version": 1,
   "items": [
     {
-      "id": "release-0.8.7",
-      "title": "PiuLink v0.8.7 已发布（macOS 音爆修复与被控默认静音、Mac↔Win 快捷键与麦克风回传修复、V6.7 界面优化与陀螺仪鼠标）",
-      "body": "Windows（x64 整合版）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）与 iOS（arm64）已更新至 0.8.7：修复连接局域网 macOS 时的 5 ms 音频周期性音爆，macOS 被控端现默认在串流期间自动静音本机扬声器（CoreAudio 原生 Tap，无需虚拟声卡，断开即恢复）；修复 Windows 窗口/无边框模式下系统键与 Alt+F4/PrintScreen 转发并持久化拦截开关，修复 macOS 播放器 Cmd 组合键与系统键拦截；修复 macOS 被控端自动探测并启用虚拟麦克风、兼容 VB-Cable/Loopback/Soundflower、补齐 PiuLinkStream 麦克风权限与先采集后握手流程；同步六端 V6.7 界面打磨、移动端陀螺仪鼠标、Windows 自动适配分辨率开关及 B521–B530 跨端稳定性修复。HarmonyOS 与 macOS x64 源码已同步至 0.8.7，本次暂未重打二进制。",
+      "id": "release-0.8.8",
+      "title": "PiuLink v0.8.8 已发布",
+      "body": "Windows 会核对主机身份。与本机同名的旧 P2P 卡片会显示不同的短标签，已有配对和手动名称会保留。Linux 改进了 X11 多屏切换和鼠标定位。本次还改善了网络切换后的重连、Android 文件传输以及 Mac 多声道音频。",
       "locales": {
         "en": {
-          "title": "PiuLink v0.8.7: macOS Audio Pop Fix & Default Host Mute, Mac↔Win Shortcuts & Mic Fixes, V6.7 UI & Gyro Mouse",
-          "body": "Windows (x64 Suite), Android (Universal + arm64-v8a), macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.8.7: eliminates 5 ms LAN audio popping when streaming from macOS and mutes macOS host speakers by default via native CoreAudio process tap (auto-unmutes on disconnect, no virtual audio driver required); enables Windows system-key capture by default when focused (including borderless, Alt+F4, PrintScreen) with persistent toggle and fixes macOS player Cmd+<key> forwarding plus CGEventTap system-key capture; wires macOS host virtual mic auto-detection (supporting BlackHole/VB-Cable/Loopback/Soundflower), adds PiuLinkStream microphone TCC entitlements, and waits for local capture readiness before opening /v1/microphone; includes six-platform V6.7 UI polish, mobile gyro mouse, Windows auto-fit display toggle, and B521–B530 stability fixes. HarmonyOS and macOS x64 source synced to 0.8.7."
+          "title": "PiuLink v0.8.8 is available",
+          "body": "Windows checks host identity and gives older P2P entries that share your PC’s name distinct labels. Pairings and custom names are preserved. Linux improves X11 display switching and pointer positioning. This release also improves reconnection after network changes, Android file transfers and multichannel audio on Mac."
         },
         "zh-TW": {
-          "title": "PiuLink v0.8.7 已發布（macOS 音爆修復與被控預設靜音、Mac↔Win 快捷鍵與麥克風回傳修復、V6.7 介面優化與陀螺儀滑鼠）",
-          "body": "Windows（x64 整合版）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）與 iOS（arm64）已更新至 0.8.7：修復連線區域網路 macOS 時的 5 ms 音訊週期性音爆，macOS 被控端現預設在串流期間自動靜音本機揚聲器（CoreAudio 原生 Tap，無需虛擬音效卡，斷開即恢復）；修復 Windows 視窗/無邊框模式下系統鍵與 Alt+F4/PrintScreen 轉發並持久化攔截開關，修復 macOS 播放器 Cmd 組合鍵與系統鍵攔截；修復 macOS 被控端自動偵測並啟用虛擬麥克風、相容 VB-Cable/Loopback/Soundflower、補齊 PiuLinkStream 麥克風權限與先擷取後握手流程；同步六端 V6.7 介面打磨、行動端陀螺儀滑鼠、Windows 自動適配解析度開關及 B521–B530 跨端穩定性修復。HarmonyOS 與 macOS x64 原始碼已同步至 0.8.7，本次暫未重打二進位檔。"
+          "title": "PiuLink v0.8.8 已發布",
+          "body": "Windows 會核對主機身分。與本機同名的舊 P2P 卡片會顯示不同的短標籤，既有配對和手動名稱會保留。Linux 改善了 X11 多螢幕切換和滑鼠定位。本次也改善了切換網路後的重新連線、Android 檔案傳輸和 Mac 多聲道音訊。"
         }
       }
     }
