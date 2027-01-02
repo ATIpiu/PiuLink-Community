@@ -1398,10 +1398,12 @@ def main():
             ).replace(
                 'value:_streamMenuWarnings action:@selector(changeStreamMenuWarnings:)];',
                 'value:_streamMenuWarnings action:@selector(changeStreamMenuWarnings:)];\n'
-                '            UILabel *hudTip = [self streamMenuLabel:PLClientText(@"Off: unobstructed remote screen (turn on when diagnosing stutter)", @"关闭：远端画面零遮挡（排查卡顿时可开启）")];\n'
-                '            hudTip.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];\n'
-                '            hudTip.textColor = PLStreamColor(0x96a7bf, 1);\n'
-                '            [_streamMenuContent addArrangedSubview:hudTip];',
+                '            {\n'
+                '                UILabel *hudTip = [self streamMenuLabel:PLClientText(@"Off: unobstructed remote screen (turn on when diagnosing stutter)", @"关闭：远端画面零遮挡（排查卡顿时可开启）")];\n'
+                '                hudTip.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];\n'
+                '                hudTip.textColor = PLStreamColor(0x96a7bf, 1);\n'
+                '                [_streamMenuContent addArrangedSubview:hudTip];\n'
+                '            }',
                 1,
             )
             stream_vc.write_bytes(vc_text.encode("utf-8"))
