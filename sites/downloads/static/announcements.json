@@ -2,17 +2,17 @@
   "version": 1,
   "items": [
     {
-      "id": "release-0.8.6",
-      "title": "PiuLink v0.8.6 已发布（P2P 打洞与发包节流增强、六端超时预算统一、混合 GPU 采集修复与更新签名恢复）",
-      "body": "Windows（x64 整合版）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）与 iOS（arm64）已更新至 0.8.6：P2P 打洞放行 SymPortPreserve 场景 Stage 3 角色互换，增加 256 KiB Socket 缓冲、SO_NOSIGPIPE 与 400 pps 节流并扩展国内加速器/虚拟网卡过滤；Windows 整合版补齐客户端 UDP 防火墙规则、修复跨厂商混合 GPU 采集、缺失虚拟屏自动回退主屏、奇数分辨率偶数对齐、WAN 低码率 P 帧 pacing 与 1 帧紧队列及 DPI 自动钳制；统一将 RTSP 与六端伴随服务显示准备超时提升至 25s，修复 Android 5s 超时误报 EOF 与重复 POST、触控笔压力值钳制，修复 Windows/macOS/Android 回环地址误显局域网，补齐 macOS 串流子进程局域网权限声明与 iOS 快捷栏 24 上限提示及非 UUID 显示器路径兼容，并重新离线签署更新目录（含远程诊断助手 0.2.2）。HarmonyOS 与 macOS x64 源码已同步至 0.8.6，本次暂未重打二进制。",
+      "id": "release-0.8.7",
+      "title": "PiuLink v0.8.7 已发布（macOS 音爆修复与被控默认静音、Mac↔Win 快捷键与麦克风回传修复、V6.7 界面优化与陀螺仪鼠标）",
+      "body": "Windows（x64 整合版）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）与 iOS（arm64）已更新至 0.8.7：修复连接局域网 macOS 时的 5 ms 音频周期性音爆，macOS 被控端现默认在串流期间自动静音本机扬声器（CoreAudio 原生 Tap，无需虚拟声卡，断开即恢复）；修复 Windows 窗口/无边框模式下系统键与 Alt+F4/PrintScreen 转发并持久化拦截开关，修复 macOS 播放器 Cmd 组合键与系统键拦截；修复 macOS 被控端自动探测并启用虚拟麦克风、兼容 VB-Cable/Loopback/Soundflower、补齐 PiuLinkStream 麦克风权限与先采集后握手流程；同步六端 V6.7 界面打磨、移动端陀螺仪鼠标、Windows 自动适配分辨率开关及 B521–B530 跨端稳定性修复。HarmonyOS 与 macOS x64 源码已同步至 0.8.7，本次暂未重打二进制。",
       "locales": {
         "en": {
-          "title": "PiuLink v0.8.6: P2P Punch & Pacing Hardening, Unified 25s Timeout Budgets, Hybrid GPU Capture & Signed Update Catalog",
-          "body": "Windows (x64 Suite), Android (Universal + arm64-v8a), macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.8.6: enables Stage 3 role-swap for SymPortPreserve NATs, adds 256 KiB punch socket buffers, SO_NOSIGPIPE, 400 pps spray pacing, and broader VPN/accelerator interface filtering; adds Windows Client UDP firewall rules, fixes cross-vendor hybrid GPU capture, missing virtual display fallback, odd-dimension even alignment, WAN P-frame pacing with a 1-frame transmit queue, and DPI scale clamping; aligns RTSP and companion display timeouts to 25s across all clients, fixes Android 5s EOF timeout and duplicate POST retries, clamps stylus pressure to [0, 1], prevents 127.0.0.0/8 loopback LAN probes, adds macOS PiuLinkStream Local Network usage description, fixes iOS 24-shortcut limit alert and non-UUID display paths, and re-signs the update catalog (including Remote Assist 0.2.2). HarmonyOS and macOS x64 source synced to 0.8.6."
+          "title": "PiuLink v0.8.7: macOS Audio Pop Fix & Default Host Mute, Mac↔Win Shortcuts & Mic Fixes, V6.7 UI & Gyro Mouse",
+          "body": "Windows (x64 Suite), Android (Universal + arm64-v8a), macOS (Apple Silicon), Linux (amd64), and iOS (arm64) are updated to 0.8.7: eliminates 5 ms LAN audio popping when streaming from macOS and mutes macOS host speakers by default via native CoreAudio process tap (auto-unmutes on disconnect, no virtual audio driver required); enables Windows system-key capture by default when focused (including borderless, Alt+F4, PrintScreen) with persistent toggle and fixes macOS player Cmd+<key> forwarding plus CGEventTap system-key capture; wires macOS host virtual mic auto-detection (supporting BlackHole/VB-Cable/Loopback/Soundflower), adds PiuLinkStream microphone TCC entitlements, and waits for local capture readiness before opening /v1/microphone; includes six-platform V6.7 UI polish, mobile gyro mouse, Windows auto-fit display toggle, and B521–B530 stability fixes. HarmonyOS and macOS x64 source synced to 0.8.7."
         },
         "zh-TW": {
-          "title": "PiuLink v0.8.6 已發布（P2P 打洞與發包節流強化、六端逾時預算統一、混合 GPU 擷取修復與更新簽章恢復）",
-          "body": "Windows（x64 整合版）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）與 iOS（arm64）已更新至 0.8.6：P2P 打洞放行 SymPortPreserve 場景 Stage 3 角色互換，增加 256 KiB Socket 緩衝、SO_NOSIGPIPE 與 400 pps 節流並擴展加速器/虛擬網卡過濾；Windows 整合版補齊用戶端 UDP 防火牆規則、修復跨廠商混合 GPU 擷取、缺失虛擬螢幕自動回退主螢幕、奇數解析度偶數對齊、WAN 低碼率 P 幀 pacing 與 1 幀緊佇列及 DPI 自動鉗制；統一將 RTSP 與六端伴隨服務顯示準備逾時提升至 25s，修復 Android 5s 逾時誤報 EOF 與重複 POST、觸控筆壓力值鉗制，修復 Windows/macOS/Android 迴環位址誤顯區域網路，補齊 macOS 串流子程序區域網路權限宣告與 iOS 快捷列 24 上限提示及非 UUID 顯示器路徑相容，並重新離線簽署更新目錄（含遠端診斷助手 0.2.2）。HarmonyOS 與 macOS x64 原始碼已同步至 0.8.6，本次暫未重打二進位檔。"
+          "title": "PiuLink v0.8.7 已發布（macOS 音爆修復與被控預設靜音、Mac↔Win 快捷鍵與麥克風回傳修復、V6.7 介面優化與陀螺儀滑鼠）",
+          "body": "Windows（x64 整合版）、Android（Universal + arm64-v8a）、macOS（Apple Silicon）、Linux（amd64）與 iOS（arm64）已更新至 0.8.7：修復連線區域網路 macOS 時的 5 ms 音訊週期性音爆，macOS 被控端現預設在串流期間自動靜音本機揚聲器（CoreAudio 原生 Tap，無需虛擬音效卡，斷開即恢復）；修復 Windows 視窗/無邊框模式下系統鍵與 Alt+F4/PrintScreen 轉發並持久化攔截開關，修復 macOS 播放器 Cmd 組合鍵與系統鍵攔截；修復 macOS 被控端自動偵測並啟用虛擬麥克風、相容 VB-Cable/Loopback/Soundflower、補齊 PiuLinkStream 麥克風權限與先擷取後握手流程；同步六端 V6.7 介面打磨、行動端陀螺儀滑鼠、Windows 自動適配解析度開關及 B521–B530 跨端穩定性修復。HarmonyOS 與 macOS x64 原始碼已同步至 0.8.7，本次暫未重打二進位檔。"
         }
       }
     }
